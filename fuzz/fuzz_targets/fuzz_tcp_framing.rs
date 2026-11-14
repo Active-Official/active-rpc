@@ -31,6 +31,7 @@ use active_rpc::transport::{
 };
 use active_rpc::wire::{Envelope, Kind, WireLimits};
 use active_rpc::Value;
+use active_rpc_fuzz::control_connect;
 
 #[path = "common.rs"]
 mod common;
@@ -69,15 +70,13 @@ fuzz_target!(|data: &[u8]| {
     {
         let (listener, address) = bind_loopback().expect("the control listener binds");
         let served = std::thread::spawn(move || serve_two(listener));
-        let mut client = TcpTransport::connect_with_timeout(&address, Duration::from_secs(2))
-            .expect("the control client connects");
+        let mut client = control_connect(&address, "the control client connects");
         let response = client
             .call(&Envelope::request(1, "ping", vec![]))
             .expect("the control call answers");
         assert_eq!(response.first_value(), Some(&Value::text("pong")));
         drop(client);
-        let mut second = TcpTransport::connect_with_timeout(&address, Duration::from_secs(2))
-            .expect("the control second client connects");
+        let mut second = control_connect(&address, "the control second client connects");
         let response = second
             .call(&Envelope::request(2, "ping", vec![]))
             .expect("the control second call answers");
