@@ -2092,7 +2092,18 @@ impl ReceiptLog {
         let total = observed
             .checked_add(out.len() as u64)
             .ok_or_else(|| Error::receipt("the receipt log is too large"))?;
-        self.write_all(&out, &lock)?;
+        // One verified handle across the whole append (R2-R13-02): the
+        // validation above read the log by path and the encode took a while,
+        // so a path swapped in between used to hand the write a fresh open of
+        // a decoy while the append returned `Ok` and claimed the batch
+        // landed. The handle below is verified against the validated state
+        // before anything is written: a swap before the open is refused, and
+        // a swap after it cannot redirect the write, because the handle still
+        // names the validated file.
+        refuse_writable_regular(&self.path)?;
+        let mut file = open_log_write(&self.path, true, false)?;
+        verify_append_handle(&file, &state)?;
+        self.write_all(&out, &lock, &mut file)?;
         state.bytes = total;
         state.count = count;
         state.head = previous;
@@ -2119,7 +2130,15 @@ impl ReceiptLog {
         Ok(())
     }
 
-    fn write_all(&self, bytes: &[u8], lock: &LogLock) -> Result<()> {
+    /// Append `bytes` through the handle the caller opened and verified
+    /// (R2-R13-02).
+    ///
+    /// The handle is opened and verified in `append_inner` against the state
+    /// the append was validated from, so the write cannot be redirected by a
+    /// path swap between the validation and the open: `write_all` never opens
+    /// by path. The lock is still re-checked here and before every chunk, as
+    /// before.
+    fn write_all(&self, bytes: &[u8], lock: &LogLock, file: &mut std::fs::File) -> Result<()> {
         use std::io::Write;
         // Ownership is re-checked **here**, immediately before the write: the
         // acquire-time check is followed by a state walk (and, on a repaired
@@ -2131,8 +2150,6 @@ impl ReceiptLog {
                 "the receipt log lock was displaced by another process",
             ));
         }
-        refuse_writable_regular(&self.path)?;
-        let mut file = open_log_write(&self.path, true, false)?;
         // A batch larger than the stale ceiling on slow storage must not look
         // abandoned while it is being written: refresh the lock between bounded
         // chunks. The crash semantics are unchanged — a partial trailing record
@@ -2603,6 +2620,99 @@ fn same_identity(path: &std::path::Path, identity: Option<(u64, u64)>) -> bool {
         let _ = (path, identity);
         true
     }
+}
+
+/// The identity of an open handle: `(dev, ino)` on unix, volume serial plus
+/// file index on Windows (R2-R13-02). `None` where the platform supplies no
+/// stable identity.
+#[cfg(any(unix, windows))]
+fn open_handle_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        file_identity(file)
+    }
+    #[cfg(windows)]
+    {
+        active_rpc_file_identity::file_identity(file)
+    }
+}
+
+/// Whether the opened handle is the file the append was validated from
+/// (R2-R13-02).
+///
+/// The validation reads the log by path and the encode takes a while, so a
+/// path swapped in between used to hand the write a fresh open of a decoy
+/// while the append returned `Ok` and claimed the batch landed. The handle
+/// is verified against the validated state before anything is written: a swap
+/// before the open is refused, and a swap after it cannot redirect the write,
+/// because the handle still names the validated file.
+fn verify_append_handle(file: &std::fs::File, state: &LogState) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    {
+        if let Some(pinned) = state.identity {
+            if open_handle_identity(file) == Some(pinned) {
+                return Ok(());
+            }
+            return Err(Error::receipt(
+                "the receipt log file was replaced since this handle opened it; reopen the log before appending",
+            ));
+        }
+        // No pinned identity (a state refreshed without a handle, or a
+        // filesystem that supplies none): fall through to the content check.
+    }
+    if handle_matches_state(file, state) {
+        Ok(())
+    } else {
+        Err(Error::receipt(
+            "the receipt log file changed since it was validated; reopen the log before appending",
+        ))
+    }
+}
+
+/// Length, header and trailing head of the opened handle against the validated
+/// state (R2-R13-02).
+///
+/// Only the fallback where no stable identity exists: on unix and Windows the
+/// handle's `(dev, ino)` / volume-plus-index pins the file exactly, so this is
+/// reached only when the state carries no identity at all. The reads go through
+/// a clone of the handle, so the write handle's position is untouched. A
+/// replacement that kept the length and the trailing head (a byte-identical
+/// copy) is indistinguishable here; that residual is the one ADR-0021 records
+/// for platforms without an identity primitive.
+fn handle_matches_state(file: &std::fs::File, state: &LogState) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    if length != state.bytes {
+        return false;
+    }
+    let Ok(mut probe) = file.try_clone() else {
+        return false;
+    };
+    if state.count == 0 {
+        // No tail exists yet: the header is what distinguishes one empty log
+        // from another, so it is read from the handle, not the path.
+        let mut header = [0u8; LOG_HEADER_LEN];
+        if probe.seek(SeekFrom::Start(0)).is_err() || probe.read_exact(&mut header).is_err() {
+            return false;
+        }
+        if &header[..4] != LOG_MAGIC || header[4] != LOG_VERSION || header[5..8] != [0, 0, 0] {
+            return false;
+        }
+        return u64::from_le_bytes(header[8..16].try_into().expect("8 bytes")) == state.start;
+    }
+    if length < (LOG_HEADER_LEN + 32) as u64 {
+        return false;
+    }
+    if probe.seek(SeekFrom::End(-32)).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 32];
+    if probe.read_exact(&mut head).is_err() {
+        return false;
+    }
+    head == state.head
 }
 
 /// The bytes read, and the identity of the handle that read them.
@@ -3718,9 +3828,12 @@ mod lock_tests {
         std::fs::remove_file(&lock_path).expect("remove");
         std::fs::write(&lock_path, b"other-1 pid 4294967294 started 1").expect("replacement");
 
-        // The same `ReceiptLog::write_all` the append uses must refuse.
+        // The same `ReceiptLog::write_all` the append uses must refuse. The
+        // handle is opened by the caller since R2-R13-02; the displaced-lock
+        // check itself still lives in `write_all`.
+        let mut file = super::open_log_write(&path, true, false).expect("open for write");
         let err = log
-            .write_all(b"x", &lock)
+            .write_all(b"x", &lock, &mut file)
             .expect_err("a displaced lock cannot write");
         assert_eq!(err.code(), "rpc/receipt", "{err}");
         assert!(err.to_string().contains("displaced"), "{err}");
