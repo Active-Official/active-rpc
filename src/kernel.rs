@@ -667,6 +667,12 @@ pub struct Kernel {
     channel_ceiling: usize,
     /// Drops whose provider was checked out for a call.
     deferred_drops: Vec<(ProviderId, u64, CapId)>,
+    /// Records whose last handle died during a dispatch batch.
+    ///
+    /// The removal is deferred to the batch tail so the in-flight job's
+    /// egress charge still sees the grant it was admitted under
+    /// (R2-BUDGET-02); see `HandleControl::apply`.
+    deferred_record_drops: Vec<CapId>,
     /// Reverse index: for each capability, the capabilities derived from it.
     ///
     /// Maintained on attenuation and on drop so revocation walks the subtree
@@ -794,7 +800,18 @@ impl HandleControl {
         let last = record.refs == 0;
         kernel.push_event(Event::CapReleased(id));
         if last {
-            Kernel::drop_record(kernel, id);
+            if kernel.dispatching {
+                // The batch owns the egress charge: the record and its meter
+                // stay until the batch finishes, so the in-flight response
+                // is still charged against the grant it was admitted under
+                // (R2-BUDGET-02). The removal (and the provider's `on_drop`)
+                // is deferred to the batch tail, like the notification.
+                if !kernel.deferred_record_drops.contains(&id) {
+                    kernel.deferred_record_drops.push(id);
+                }
+            } else {
+                Kernel::drop_record(kernel, id);
+            }
         }
     }
 }
@@ -932,6 +949,21 @@ fn deliver_pending_drops(cell: &KernelCell, parked: &ParkedCell) {
     // `on_drop` with nothing on the tape (F-2/F-3).
     if !drain_parked(cell, parked) {
         return;
+    }
+
+    // Records whose last handle died during a dispatch are removed only
+    // once the batch is over: the in-flight job's egress charge must still
+    // see the grant it was admitted under (R2-BUDGET-02). The removal
+    // queues the provider's `on_drop`, which the loop below delivers in
+    // this same call. Skipped while a batch runs — the tail flush is what
+    // drains the queue.
+    if let Ok(mut kernel) = cell.try_borrow_mut() {
+        if !kernel.dispatching {
+            let doomed: Vec<CapId> = std::mem::take(&mut kernel.deferred_record_drops);
+            for id in doomed {
+                Kernel::drop_record(&mut kernel, id);
+            }
+        }
     }
 
     for _ in 0..65_536 {
@@ -1325,6 +1357,7 @@ impl Agent {
             queue_ceiling: MAX_PROMISES,
             channel_ceiling: crate::channel::MAX_QUEUED_PER_CHANNEL,
             deferred_drops: Vec::new(),
+            deferred_record_drops: Vec::new(),
             dispatching: false,
             delivering: BTreeSet::new(),
             queued_channel_bytes: 0,
@@ -6475,11 +6508,14 @@ impl Agent {
         if total > lane_record.budget.max_bytes {
             return Err(Error::BudgetExceeded("lane byte"));
         }
-        let mut chain: Vec<CapId> = kernel
+        // A capability whose record is gone cannot bound the response: fail
+        // closed rather than deliver it against the lane alone (R2-BUDGET-02).
+        let lineage = kernel
             .caps
             .get(&cap)
             .map(|record| record.lineage.clone())
-            .unwrap_or_default();
+            .ok_or(Error::UnknownCapability(cap_token(cap)))?;
+        let mut chain: Vec<CapId> = lineage;
         chain.push(cap);
         for id in &chain {
             if let Some(meter) = meter_for(&kernel, *id)? {
@@ -6738,6 +6774,13 @@ impl Agent {
                     // path that inserts without revoking.
                     Some(record) if kernel.revoked_records.contains(&record.record_id) => {
                         Some(Error::Revoked(record_token(&record.record_id)))
+                    }
+                    // A record whose last handle died during this batch is
+                    // a zombie: its removal is deferred so the in-flight
+                    // job's egress charge can still see its grant, but no
+                    // new job may be admitted on it (R2-BUDGET-02).
+                    Some(record) if record.refs == 0 => {
+                        Some(Error::UnknownCapability(cap_token(job.cap)))
                     }
                     Some(record) => {
                         if record.expires_at.is_some_and(|expires_at| {
