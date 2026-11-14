@@ -952,6 +952,28 @@ fn deliver_pending_drops(cell: &KernelCell, parked: &ParkedCell) {
         let mut requeued = 0usize;
         while let Some(entry) = pending.pop_front() {
             let (provider_id, object, cap) = entry;
+            // R2-R07-01: a drop means "the last capability on this object
+            // is gone". A re-mint (or a fresh export pin) after the drop was
+            // queued makes that false again, so the entry is stale and must
+            // not reach the provider: delivering it would delete state a live
+            // capability depends on. Re-validate the queue-time condition at
+            // delivery time, the one choke point every provider shares, and
+            // drop the entry instead of delivering it.
+            let stale = match cell.try_borrow_mut() {
+                Ok(kernel) => {
+                    kernel.object_records.contains_key(&(provider_id, object))
+                        || kernel.pin_counts.contains_key(&(provider_id, object))
+                }
+                Err(_) => {
+                    // The borrow is held: park the entry and retry later
+                    // rather than guessing about liveness.
+                    requeue(cell, parked, entry, pending);
+                    return;
+                }
+            };
+            if stale {
+                continue;
+            }
             // Take the marker before the provider: an early return must not
             // leave a provider marked as delivering for ever (that wedged it)
             // and must not abandon the entries after this one (R-17 round 6,
