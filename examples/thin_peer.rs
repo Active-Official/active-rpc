@@ -13,6 +13,13 @@
 //! a method outside the grant with `rpc/method-not-granted`, so the test
 //! exercises the real registry rather than a hard-coded answer.
 //!
+//! The agent secret is fresh operating-system randomness on every run
+//! (`Agent::new`): the minted capability id is unpredictable until this peer
+//! prints it, and the `cap <hex>` line above is the only distribution channel.
+//! Never mint here under a fixed secret (`Agent::with_secret`): a published
+//! secret makes every minted id computable from the source alone, so holding
+//! the id would no longer prove it was given (R2-FACADE-09).
+//!
 //! Run: `cargo run --example thin_peer`
 
 use std::io::Write;
@@ -68,7 +75,7 @@ fn dispatch(agent: &Agent, lane: active_rpc::LaneId, envelope: &Envelope) -> Res
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let agent = Agent::with_secret([0x5a; 32]);
+    let agent = Agent::new();
     let provider = agent.register(Box::new(Echo)).expect("register provider");
     let cap = agent.mint(provider, 0, CapAttrs::new(&["echo"]))?;
     let lane = agent.create_lane("thin", Budget::default())?;
