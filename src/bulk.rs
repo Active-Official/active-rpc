@@ -1557,29 +1557,51 @@ struct FinishedTransfer {
 /// The content address of a body, if the body has one.
 ///
 /// `(None, Some("wall"))` means the grant was spent before the classification
-/// started; `(None, None)` means the body is not an image;
-/// `(None, Some("parser"))` means it is an image the redaction refuses. A panic
-/// in the Infinity parser must not leave the object without a digest reply: the
-/// content address is optional, the record is not (round 8, L2). The probe runs
-/// inside `catch_unwind` because the caller releases the chunks, so an unwind
-/// would leave a transfer that can never finish (round 11, L-3).
-fn classify_body(body: &[u8]) -> (Option<[u8; 32]>, Option<&'static str>) {
+/// started, or expired while it ran; `(None, None)` means the body is not an
+/// image; `(None, Some("parser"))` means it is an image the redaction
+/// refuses. A panic in the Infinity parser must not leave the object without
+/// a digest reply: the content address is optional, the record is not
+/// (round 8, L2). The probe runs inside `catch_unwind` because the caller
+/// releases the chunks, so an unwind would leave a transfer that can never
+/// finish (round 11, L-3).
+///
+/// The deadline is checked between the phases -- after the redaction, before
+/// the address hash -- and inside the redaction itself (see
+/// `security::redact_module_within`): the Infinity calls cannot be
+/// interrupted mid-phase, so the overrun is bounded to a single phase, not
+/// to zero (R2-R10-02). A `None` deadline classifies exactly as before.
+fn classify_body(
+    body: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> (Option<[u8; 32]>, Option<&'static str>) {
     let classified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match crate::security::redact_module(body) {
-            Ok(redacted) => match active_infinity::content_hash(&redacted) {
-                Ok(address) => Ok(Some(address)),
-                // The image redacted but its address failed: a parser fault
-                // unless it does not even claim to be an image (R-16 round 6, #4).
-                Err(_) => Err(crate::security::claims_infinity_image(body)),
-            },
-            Err(_) => Err(crate::security::claims_infinity_image(body)),
+        match crate::security::redact_module_within(body, deadline) {
+            Ok(redacted) => {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    Err(Some("wall"))
+                } else {
+                    match active_infinity::content_hash(&redacted) {
+                        Ok(address) => Ok(Some(address)),
+                        // The image redacted but its address failed: a parser fault
+                        // unless it does not even claim to be an image (R-16 round 6, #4).
+                        Err(_) => {
+                            Err(crate::security::claims_infinity_image(body).then_some("parser"))
+                        }
+                    }
+                }
+            }
+            // The deadline expired inside the redaction: the address was not
+            // computed, and the reply says so (R2-R10-02).
+            Err(crate::error::Error::BudgetExceeded(_)) => Err(Some("wall")),
+            // Any other failure is a parser fault unless the body does not
+            // even claim to be an image (R-16 round 6, #4).
+            Err(_) => Err(crate::security::claims_infinity_image(body).then_some("parser")),
         }
     }));
     match classified {
         Ok(Ok(Some(address))) => (Some(address), None),
         Ok(Ok(None)) => (None, None),
-        Ok(Err(true)) => (None, Some("parser")),
-        Ok(Err(false)) => (None, None),
+        Ok(Err(error)) => (None, error),
         Err(_) => (None, Some("parser")),
     }
 }
@@ -2162,6 +2184,16 @@ impl BulkProvider {
                     done.body.body().len() as u64
                 ))
                 .max(1);
+            // The recompute is a body-sized classification, so it runs under
+            // the same deadline the initial finish uses: the replay's own
+            // grant, clamped to the absolute lifetime (R2-R10-02). The
+            // `needed_ms` gate stays as the admission floor; the deadline is
+            // what bounds the pass it admits.
+            let recompute_deadline = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(
+                    call.budget.max_wall_ms.min(MAX_TRANSFER_LIFETIME_MS),
+                ))
+                .unwrap_or_else(std::time::Instant::now);
             if !done.recomputed
                 && done.body.content_hash().is_none()
                 && matches!(done.body.content_error(), Some("wall") | Some("memory"))
@@ -2181,8 +2213,15 @@ impl BulkProvider {
                         last.content_error = Some("memory");
                     }
                 } else {
-                    let (content, content_error) = classify_body(done.body.body());
-                    done.recomputed = true;
+                    let (content, content_error) =
+                        classify_body(done.body.body(), Some(recompute_deadline));
+                    // A recompute that degraded to `wall` did not finish, so
+                    // the one shot stays unspent: a later replay that can pay
+                    // still recomputes the address (R2-R10-02). A parser
+                    // verdict or an address is final.
+                    if !matches!(content_error, Some("wall")) {
+                        done.recomputed = true;
+                    }
                     done.body.content = content;
                     done.body.content_error = content_error;
                     if let Some(last) = self.last_finished.get_mut(&object) {
@@ -2239,9 +2278,10 @@ impl BulkProvider {
         // released by `finish_within` on success, but a panic in the parser
         // below must not leave the object with no record at all (round 7, L7).
         // The wall grant bounds the assembly, the verification and the
-        // redaction: a grant that has run out refuses before the work, and a
-        // spent grant after assembly skips the content address instead of
-        // running an unbounded pass (round 5, F4; round 7, L3).
+        // redaction: a grant that has run out refuses before the work, a
+        // spent grant after assembly skips the content address, and a grant
+        // that expires mid-classification degrades it to `wall` instead of
+        // running an unbounded pass (round 5, F4; round 7, L3; R2-R10-02).
         // A wall grant that cannot be added (u64::MAX) must fail closed rather
         // than disable the check (round 9, L1). The instant is the same one the
         // attempt counter compares below, so "did this attempt have time to
@@ -2368,7 +2408,7 @@ impl BulkProvider {
         } else if !classify_room {
             (None, Some("memory"))
         } else {
-            classify_body(&body)
+            classify_body(&body, Some(deadline))
         };
         self.transfers.remove(&object);
         // The window starts when the work ended, not when the call was stamped
@@ -2620,8 +2660,8 @@ mod receiver_tests {
 #[cfg(test)]
 mod throttle_tests {
     use super::{
-        throttle, BulkBody, BulkFinish, BulkPlan, BulkProvider, BulkReceiver, CompletedTransfer,
-        Throttle, FUNDED_ASSEMBLY_LIMIT, WALL_REFUSAL_LIMIT,
+        throttle, BulkBody, BulkFinish, BulkPlan, BulkProvider, BulkReceiver, BulkTransfer,
+        CompletedTransfer, Throttle, FUNDED_ASSEMBLY_LIMIT, WALL_REFUSAL_LIMIT,
     };
     use crate::kernel::Provider;
     use crate::value::{Call, Response, Value};
@@ -3082,6 +3122,233 @@ mod throttle_tests {
         assert!(
             provider.completed.get(&0).expect("record").recomputed,
             "the paying replay recomputes"
+        );
+    }
+
+    /// A dense image the estimator prices but the classifier cannot finish
+    /// in-grant (R2-R10-02 probe fixture: 2,000 one-byte secret nodes).
+    ///
+    /// The redaction is node-bound, not byte-bound: `redact_image` over this
+    /// image takes ~2.3 s while `assembly_wall_ms` grants ~132 ms (probe
+    /// `f1-r2r1002-probe2-native.log`: 2.64 s for a 132 ms grant, 20x).
+    fn dense_secret_image(count: usize) -> Vec<u8> {
+        use active_infinity::{encode, InfinityModule, Inode};
+        let mut module = InfinityModule::new();
+        let mut fields = Vec::new();
+        for index in 0..count {
+            let secret = module.push(Inode::Secret(format!("s{index}").as_str().into()));
+            fields.push((format!("f{index}"), secret));
+        }
+        let root = module.push(Inode::Table { fields });
+        module.set_root(Some(root));
+        encode(&module).expect("encode")
+    }
+
+    /// Drive a whole transfer through the provider and time the finish.
+    fn drive_finish(image: &[u8], wall_ms: u64) -> (std::time::Duration, Response, BulkProvider) {
+        let transfer = BulkTransfer::new(image.to_vec(), 256 * 1024).expect("transfer");
+        let mut provider = BulkProvider::new();
+        provider
+            .invoke(
+                0,
+                &Call::new("plan", Vec::new()).with_payload(transfer.plan_frame()),
+            )
+            .expect("plan");
+        for index in 0..transfer.plan().chunk_count() {
+            provider
+                .invoke(
+                    0,
+                    &Call::new("put", Vec::new())
+                        .with_payload(transfer.chunk_frame(index).expect("chunk")),
+                )
+                .expect("chunk");
+        }
+        let mut finish = Call::new("finish", Vec::new()).with_payload(transfer.finish_frame());
+        finish.now_ms = 1;
+        finish.budget.max_wall_ms = wall_ms;
+        let started = std::time::Instant::now();
+        let reply = provider.invoke(0, &finish).expect("finish");
+        (started.elapsed(), reply, provider)
+    }
+
+    /// Classification runs with no deadline: a finish granted a 100 ms wall
+    /// over a dense image must degrade to `wall`, not run the whole ~2.3 s
+    /// redaction past its grant (R2-R10-02).
+    ///
+    /// Pre-fix this fails: the reply carries the content address after ~2.6 s,
+    /// 26x the grant. The elapsed bound is deliberately loose (one redaction
+    /// phase): the deadline is observed between phases, so the overrun is
+    /// bounded to a single phase, not to zero.
+    #[test]
+    fn a_classification_past_its_deadline_degrades_to_wall() {
+        let image = dense_secret_image(2_000);
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let estimate = plan.assembly_wall_ms();
+        let (elapsed, reply, provider) = drive_finish(&image, 100);
+        println!(
+            "R2-R10-02 initial finish: bytes={} estimate={estimate}ms grant=100ms elapsed={elapsed:?}",
+            image.len()
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall")),
+            "a finish whose grant expires mid-classification degrades: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "no address when the classification did not finish: {entries:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the deadline bounds classification to one phase, not the whole pass: {elapsed:?}"
+        );
+        let done = provider.completed.get(&0).expect("record");
+        assert_eq!(
+            done.body.content_error(),
+            Some("wall"),
+            "the record says the reply degraded"
+        );
+        assert!(
+            !done.recomputed,
+            "a wall-degraded reply stays recomputable for a later grant"
+        );
+    }
+
+    /// The completed-branch recompute is gated only by `needed_ms` and then
+    /// runs the same unbounded pass (R2-R10-02): a replay whose grant pays
+    /// the gate but expires mid-classification must degrade to `wall` and
+    /// stay recomputable, not consume the one shot on a pass it could not
+    /// finish.
+    #[test]
+    fn a_recompute_past_its_deadline_degrades_and_stays_recomputable() {
+        let image = dense_secret_image(2_000);
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let needed_ms = plan
+            .total()
+            .div_ceil(crate::bulk::FINISH_BYTES_PER_MS)
+            .saturating_add(plan.classification_wall_ms())
+            .max(1);
+        let mut provider = BulkProvider::new();
+        provider.completed.insert(
+            0,
+            CompletedTransfer {
+                body: BulkBody {
+                    body_hash: *blake3::hash(&image).as_bytes(),
+                    body: image,
+                    content: None,
+                    content_error: Some("wall"),
+                },
+                root: plan.root(),
+                total: plan.total(),
+                at_ms: 0,
+                recomputed: false,
+            },
+        );
+        let marker = BulkFinish::new(&plan).encode();
+        let mut tight = Call::new("finish", Vec::new()).with_payload(marker.clone());
+        tight.now_ms = 1;
+        tight.budget.max_wall_ms = needed_ms;
+        let started = std::time::Instant::now();
+        let reply = provider.invoke(0, &tight).expect("the replay answers");
+        let elapsed = started.elapsed();
+        println!("R2-R10-02 recompute: needed_ms={needed_ms} elapsed={elapsed:?}");
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall")),
+            "a recompute whose grant expires mid-classification degrades: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "no address when the recompute did not finish: {entries:?}"
+        );
+        assert!(
+            !provider.completed.get(&0).expect("record").recomputed,
+            "a wall-degraded recompute does not consume the one shot"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the deadline bounds the recompute to one phase: {elapsed:?}"
+        );
+
+        // A later replay that can pay still recomputes the address once.
+        let mut paid = Call::new("finish", Vec::new()).with_payload(marker);
+        paid.now_ms = 1;
+        paid.budget.max_wall_ms = 60_000;
+        let reply = provider.invoke(0, &paid).expect("the paying replay");
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert!(
+            entries.contains_key("content"),
+            "the paying replay recomputes the address: {entries:?}"
+        );
+        assert!(
+            provider.completed.get(&0).expect("record").recomputed,
+            "the paying replay records the recompute"
+        );
+    }
+
+    /// The audit's fixture (r10_probes.rs `measure_classify_wall_vs_grants`):
+    /// 20,000 plain string entries, 1,727,152 bytes, 7 chunks.
+    fn audit_plain_image() -> Vec<u8> {
+        let mut source = String::from("[app]\nname = \"bulk-r10-measure\"\n[data]\n");
+        for index in 0..20_000 {
+            source.push_str(&format!("k{index} = \"v{index} value {index}\"\n"));
+        }
+        let module =
+            crate::domain::module_from_source(&source, "bulk-r10-measure.active").expect("module");
+        active_infinity::encode(&module).expect("encode")
+    }
+
+    /// The audit's own fixture exercises the secret-free branch of the
+    /// redaction: decode, the own-address hash and the canonical proof,
+    /// with no `redact_image`. A 50 ms grant must still degrade to `wall`
+    /// rather than run the ~0.5 s pass to completion past the deadline
+    /// (R2-R10-02; probe `f1-r2r1002-probe3-native.log`: 521 ms, 5.2x
+    /// against a 100 ms grant). The grant sits far above the ~6 ms
+    /// assembly and far below the ~90 ms decode alone, so the deadline
+    /// expires inside the first phase on any hardware in this class.
+    #[test]
+    fn a_plain_dense_image_past_its_deadline_degrades_to_wall() {
+        let image = audit_plain_image();
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let estimate = plan.assembly_wall_ms();
+        let (elapsed, reply, provider) = drive_finish(&image, 50);
+        println!(
+            "R2-R10-02 plain finish: bytes={} estimate={estimate}ms grant=50ms elapsed={elapsed:?}",
+            image.len()
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall")),
+            "a finish whose grant expires mid-classification degrades: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "no address when the classification did not finish: {entries:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the deadline bounds classification to one phase, not the whole pass: {elapsed:?}"
+        );
+        let done = provider.completed.get(&0).expect("record");
+        assert_eq!(
+            done.body.content_error(),
+            Some("wall"),
+            "the record says the reply degraded"
+        );
+        assert!(
+            !done.recomputed,
+            "a wall-degraded reply stays recomputable for a later grant"
         );
     }
 }

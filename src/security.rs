@@ -278,17 +278,48 @@ pub fn redact_value(value: Value) -> Value {
 /// (R-16 round 17, F14). A mid-redaction failure is reported as a payload error;
 /// the domain provider maps it to `provider/redaction` (F15).
 pub fn redact_module(bytes: &[u8]) -> Result<Vec<u8>> {
+    redact_module_within(bytes, None)
+}
+
+/// Whether a classification deadline has expired: `None` means no deadline.
+///
+/// A check is one `Instant` read. It goes between phases, never inside one:
+/// the Infinity calls cannot be interrupted mid-phase, so the overrun a
+/// deadline bounds is a single phase, not zero (R2-R10-02).
+fn deadline_expired(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+}
+
+/// The same pass as [`redact_module`], with a deadline threaded through it.
+///
+/// Between phases -- after the decode, after the own-address hash, after
+/// the redaction, after the second decode, after the sanitise, after the
+/// encode and after each proof -- an expired deadline returns
+/// `BudgetExceeded("wall")` instead of running the next phase, so a caller
+/// that sizes its grant from the documented estimate degrades instead of
+/// overrunning it (R2-R10-02). A `None` deadline behaves exactly like
+/// [`redact_module`].
+pub fn redact_module_within(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>> {
     let module =
         active_infinity::decode(bytes).map_err(|error| Error::Payload(error.code().to_string()))?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     // The raw image's own content address: a provider can copy it into a text,
     // and it is an equality oracle over the secret heap just like a blob's
     // (R-16 round 13, F2).
     let own = active_infinity::content_hash(bytes).ok();
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     if !module_holds_secret(&module) {
         // Nothing to rewrite. The bytes go back untouched, so a non-secret
         // streamed module keeps its flag and its identity (R-16 round 7, L-4),
         // after the canonical proof the egress owes the caller (L-2).
         check_module_payload(bytes)?;
+        if deadline_expired(deadline) {
+            return Err(Error::BudgetExceeded("wall"));
+        }
         return Ok(bytes.to_vec());
     }
     // One implementation, in the library that holds the secret heap: it
@@ -300,6 +331,9 @@ pub fn redact_module(bytes: &[u8]) -> Result<Vec<u8>> {
     // miss every copy the library itself redacts in its projections.
     let redacted = active_infinity::interop::redact_image(bytes)
         .map_err(|error| Error::Payload(error.code().to_string()))?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     // Provenance names the pre-redaction image: `parent` is its content
     // address and a `Hash` entry is another one. The library drops an entry
     // that *is* a secret literal, not the address of the secret-bearing
@@ -308,6 +342,9 @@ pub fn redact_module(bytes: &[u8]) -> Result<Vec<u8>> {
     // every secret-bearing reply (R-16 round 7, M-1; R-07 round 13, H2).
     let mut module = active_infinity::decode(&redacted)
         .map_err(|error| Error::Payload(error.code().to_string()))?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     // The decoded provenance names its parent and Hash entries; both are
     // sticky oracles even though the provenance is about to be dropped
     // (R-16 round 17, F1).
@@ -315,11 +352,23 @@ pub fn redact_module(bytes: &[u8]) -> Result<Vec<u8>> {
     extra_vec.extend(provenance_addresses(&module));
     module.set_provenance(None);
     let addresses = sanitize_tainted_blobs(&mut module, &extra_vec)?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
 
     let redacted = active_infinity::encode(&module)
         .map_err(|error| Error::Payload(error.code().to_string()))?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     check_module_payload(&redacted)?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     assert_no_address_bytes(&redacted, &addresses)?;
+    if deadline_expired(deadline) {
+        return Err(Error::BudgetExceeded("wall"));
+    }
     Ok(redacted)
 }
 
