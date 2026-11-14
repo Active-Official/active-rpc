@@ -4571,7 +4571,9 @@ fn has_nul(path: &std::path::Path) -> bool {
 /// The allowlist is the program plus its permitted argument prefixes. The child
 /// gets a scrubbed environment (only what the caller allows), no shell, a pinned
 /// working directory and a byte-bounded stdout. Anything else is
-/// `rpc/tool-policy`.
+/// `rpc/tool-policy`. With [`LocalProcess::allow_sequences`] configured the
+/// allowlist also pins the order: a call is admitted only when its whole
+/// argv matches one ordered template (R2-R08B-04).
 ///
 /// A bare `"*"` rule is not a prefix: it is a grant to pass any argument, and
 /// it admits nothing unless the operator opts in explicitly with
@@ -4597,7 +4599,33 @@ pub struct LocalProcess {
     /// A bare `"*"` rule is inert unless [`LocalProcess::allow_any_arg`] is
     /// set: it matches no argument on its own (RPC-40). A non-empty prefix
     /// (`"echo*"`) is unaffected by the opt-in.
+    ///
+    /// This is a *set* of tokens: it grants the listed arguments in any
+    /// order, any count, any position. It cannot tell an input operand
+    /// from an output operand, so for a program whose operands have roles
+    /// (`cp src dst`, `mv`, `dd if=/of=`, compilers with `-o`) configure
+    /// [`LocalProcess::allow_sequences`] as well: with at least one ordered
+    /// template configured, a call is admitted only when its whole argv
+    /// matches one template in order (R2-R08B-04).
     pub allow_args: Vec<String>,
+    /// Ordered argument templates the caller may pass (R2-R08B-04).
+    ///
+    /// Each entry is one allowed argv, in order: a list of slots, each an
+    /// exact match or a prefix when it ends with `*`, under the same rules
+    /// as `allow_args` (a bare `"*"` slot is inert unless
+    /// [`LocalProcess::allow_any_arg`] is set). Empty by default: with no
+    /// template configured the token allowlist alone decides, so a call
+    /// may pass the allowed tokens in any order. With at least one
+    /// template configured, a call is admitted only when its whole argv
+    /// matches one template — same tokens, same count, same positions —
+    /// and is refused before anything spawns.
+    ///
+    /// A template narrows the token allowlist; it never widens it. Every
+    /// argument must still be permitted on its own by `allow_args`, so a
+    /// slot naming a token outside the allowlist admits nothing. Configure
+    /// with [`LocalProcess::with_allow_sequence`], or assign the field
+    /// directly like `allow_args`.
+    pub allow_sequences: Vec<Vec<String>>,
     /// Whether a bare `"*"` argument rule admits any argument (RPC-40).
     ///
     /// Off by default. A bare `"*"` rule is a prefix of `""`, so without
@@ -4650,21 +4678,27 @@ impl std::fmt::Debug for LocalProcess {
         // An exact allowlist entry is the natural home of a fixed credential
         // ("--api-key", "sk-...") while a prefix rule is configuration: only the
         // rule's shape and an entry's length are printed (round 47, L-5).
-        let allow: Vec<String> = self
-            .allow_args
+        // The same rule applies to every slot of an ordered template
+        // (R2-R08B-04): an exact slot may name a credential or a path, so
+        // only its length prints; a prefix slot prints verbatim.
+        let redact = |rule: &str| {
+            if rule.ends_with('*') {
+                rule.to_string()
+            } else {
+                format!("<{} bytes>", rule.len())
+            }
+        };
+        let allow: Vec<String> = self.allow_args.iter().map(|rule| redact(rule)).collect();
+        let sequences: Vec<Vec<String>> = self
+            .allow_sequences
             .iter()
-            .map(|rule| {
-                if rule.ends_with('*') {
-                    rule.clone()
-                } else {
-                    format!("<{} bytes>", rule.len())
-                }
-            })
+            .map(|sequence| sequence.iter().map(|slot| redact(slot)).collect())
             .collect();
         formatter
             .debug_struct("LocalProcess")
             .field("program", &self.program)
             .field("allow_args", &allow)
+            .field("allow_sequences", &sequences)
             .field("allow_any_arg", &self.allow_any_arg)
             .field("env", &env)
             .field("workdir", &self.workdir)
@@ -4717,6 +4751,7 @@ impl LocalProcess {
         Ok(Self {
             program,
             allow_args: allow_args.iter().map(|arg| arg.to_string()).collect(),
+            allow_sequences: Vec::new(),
             allow_any_arg: false,
             env: BTreeMap::new(),
             workdir,
@@ -4793,6 +4828,24 @@ impl LocalProcess {
         self
     }
 
+    /// Allow one ordered argument template (R2-R08B-04).
+    ///
+    /// Each entry of `sequence` is one argv slot, in order: an exact
+    /// match, or a prefix when it ends with `*`, under the same rules as
+    /// [`LocalProcess::allow_args`]. Call once per allowed ordering; a
+    /// call is admitted only when its whole argv matches one configured
+    /// template — same tokens, same count, same positions — so `cp dst
+    /// src` is refused against a template of `cp src dst` while `cp src
+    /// dst` still runs. A template narrows the token allowlist; it never
+    /// widens it: every argument must still be permitted on its own.
+    /// With no template configured the token allowlist alone decides,
+    /// exactly as before.
+    pub fn with_allow_sequence(mut self, sequence: &[&str]) -> Self {
+        self.allow_sequences
+            .push(sequence.iter().map(|slot| slot.to_string()).collect());
+        self
+    }
+
     /// Policy for a capability: process execution must be granted explicitly.
     /// Mint attaches this policy by default when the minter supplies none
     /// (RPC-41).
@@ -4804,21 +4857,41 @@ impl LocalProcess {
         }
     }
 
+    /// Whether one allowlist rule admits `arg`: an exact match, or a
+    /// prefix match when the rule ends with `*`. A bare `"*"` rule is a
+    /// prefix of `""`, so it would admit every argument. It is inert
+    /// unless the operator opted in explicitly (RPC-40): the check runs
+    /// here, at invoke time, so a rule assigned to a public field after
+    /// construction is bound by the same opt-in. One rule for tokens and
+    /// template slots alike (R2-R08B-04), so the two can never disagree.
+    fn rule_matches(&self, rule: &str, arg: &str) -> bool {
+        if rule == "*" && !self.allow_any_arg {
+            return false;
+        }
+        if let Some(prefix) = rule.strip_suffix('*') {
+            arg.starts_with(prefix)
+        } else {
+            rule == arg
+        }
+    }
+
     fn permitted(&self, arg: &str) -> bool {
-        self.allow_args.iter().any(|allowed| {
-            // A bare `"*"` rule is a prefix of `""`, so it would admit
-            // every argument. It is inert unless the operator opted in
-            // explicitly (RPC-40): the check runs here, at invoke time,
-            // so a rule assigned to the public `allow_args` field after
-            // construction is bound by the same opt-in.
-            if allowed == "*" && !self.allow_any_arg {
-                return false;
-            }
-            if let Some(prefix) = allowed.strip_suffix('*') {
-                arg.starts_with(prefix)
-            } else {
-                allowed == arg
-            }
+        self.allow_args
+            .iter()
+            .any(|allowed| self.rule_matches(allowed, arg))
+    }
+
+    /// Whether the whole argv matches one configured template, in order
+    /// (R2-R08B-04): same length, and every slot admits the argument in
+    /// its position. Only consulted when `allow_sequences` is non-empty;
+    /// with no template configured the token allowlist alone decides.
+    fn sequence_permitted(&self, args: &[String]) -> bool {
+        self.allow_sequences.iter().any(|sequence| {
+            sequence.len() == args.len()
+                && sequence
+                    .iter()
+                    .zip(args.iter())
+                    .all(|(slot, arg)| self.rule_matches(slot, arg))
         })
     }
 
@@ -4966,6 +5039,17 @@ impl Provider for LocalProcess {
                 ));
             }
             args.push(text.clone());
+        }
+        if !self.allow_sequences.is_empty() && !self.sequence_permitted(&args) {
+            // The token allowlist grants a set; a configured template
+            // grants an order. With a template configured, a call whose
+            // argv is a permutation of allowed tokens — `cp dst src`
+            // against a template of `cp src dst` — is refused here,
+            // before the program-hash check and before anything spawns
+            // (R2-R08B-04).
+            return Err(Error::ToolPolicy(
+                "arguments do not match any allowed sequence",
+            ));
         }
         // The fields are public, so the pinning is checked again here: a caller
         // that assigned a relative directory would have it resolved against the
