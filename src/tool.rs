@@ -1692,7 +1692,9 @@ impl<T: McpTransport> McpSession<T> {
             calls: 0,
             after_send: false,
         };
-        let initialize = session.request_within(
+        // The handshake runs before any lane exists, so bytes skipped here
+        // have no meter to charge (R2-R08B-09).
+        let (initialize, _) = session.request_within(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -1735,7 +1737,7 @@ impl<T: McpTransport> McpSession<T> {
             });
         }
         session.notify_within("notifications/initialized", json!({}), deadline)?;
-        let list = session.request_within("tools/list", json!({}), deadline, None)?;
+        let (list, _) = session.request_within("tools/list", json!({}), deadline, None)?;
         if let Some(error) = list.get("error") {
             // A failed list was reported as a missing array and the server's
             // code was lost. `initialize` keeps its own class
@@ -1848,7 +1850,7 @@ impl<T: McpTransport> McpSession<T> {
         params: Json,
         deadline: Option<std::time::Instant>,
         grant: Option<usize>,
-    ) -> Result<Json> {
+    ) -> Result<(Json, u64)> {
         if self.poisoned {
             return Err(Error::Provider {
                 code: "mcp/desync".to_string(),
@@ -1981,6 +1983,13 @@ impl<T: McpTransport> McpSession<T> {
         // this call pays for, and sixteen of them under a small grant held
         // 16 MiB (round 35, N1).
         let mut spent = sent_bytes;
+        // Bytes of skipped notification frames: read from the wire and
+        // discarded, so they never become the returned value — but they
+        // moved through the capability, and the kernel's cumulative meter
+        // must charge them (R2-R08B-09). The request line itself is not
+        // dropped: it was charged at queue time. The answer line is not
+        // dropped either: it becomes the value.
+        let mut dropped: u64 = 0;
         loop {
             let line = match self.transport.recv_line_within(deadline) {
                 Ok(line) => line,
@@ -2109,7 +2118,9 @@ impl<T: McpTransport> McpSession<T> {
                             code: "mcp/bad-response".to_string(),
                         });
                     }
-                    return Ok(response);
+                    // The answer is the value; the skipped frames are the
+                    // bytes the meter must still charge (R2-R08B-09).
+                    return Ok((response, dropped));
                 }
                 // A notification has no `id` and is not an answer to this
                 // request. Skip a bounded number so progress and log
@@ -2120,6 +2131,7 @@ impl<T: McpTransport> McpSession<T> {
                     // before the parse, so this only reaches the grant itself
                     // and never passes it (round 41, F1).
                     spent = spent.saturating_add(line.len());
+                    dropped = dropped.saturating_add(line.len() as u64);
                     skipped += 1;
                     if skipped > MAX_MCP_NOTIFICATIONS {
                         self.poisoned = true;
@@ -2335,13 +2347,13 @@ impl<T: McpTransport> Provider for McpSession<T> {
         // Count admitted calls only: a zero-grant or policy refusal is not a
         // served call (round 31, F7).
         self.calls += 1;
-        let response = match self.request_within(
+        let (response, dropped_bytes) = match self.request_within(
             "tools/call",
             json!({ "name": tool.name, "arguments": Json::Object(arguments) }),
             Some(deadline),
             Some(max_line),
         ) {
-            Ok(response) => response,
+            Ok((response, dropped_bytes)) => (response, dropped_bytes),
             // The request left, so the peer may have run the tool: the class
             // says the reply was withheld; a send failure keeps its own code
             // (round 42, M-1).
@@ -2405,7 +2417,10 @@ impl<T: McpTransport> Provider for McpSession<T> {
                 !call.read_only,
             ));
         }
-        Ok(Response::Value(value))
+        Ok(Response::Counted {
+            value,
+            dropped_bytes,
+        })
     }
 }
 
@@ -3224,7 +3239,7 @@ impl HttpTool {
         ceiling_ms: u64,
         static_ceiling: usize,
         grant: usize,
-    ) -> Result<(u16, Vec<u8>)> {
+    ) -> Result<(u16, Vec<u8>, u64)> {
         // A cap-derived refusal is a budget exhaustion when the capability's
         // grant set the cap, and a provider framing fault otherwise
         // (round 25, #7).
@@ -3583,14 +3598,18 @@ impl HttpTool {
         // describe one: `content-length` there belongs to the representation,
         // not to this message. Reading it would block until the ceiling.
         if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
-            return Ok((status, Vec::new()));
+            // No body, but the head was read: it is reported so the meter
+            // can charge it (R2-R08B-09).
+            return Ok((status, Vec::new(), header_bytes as u64));
         }
         // A non-2xx answer is a refusal: the adapter returns `http/<status>`
         // and never hands the body to the caller, so a hostile endpoint cannot
         // force up to the grant of buffering per 404 (round 29, F3). The
         // connection is `close`, so abandoning the body is safe.
         if !(200..300).contains(&status) {
-            return Ok((status, Vec::new()));
+            // The body is abandoned, but the head was read: it is reported
+            // so the meter can charge it (R2-R08B-09).
+            return Ok((status, Vec::new(), header_bytes as u64));
         }
         // The head already spent part of the grant; the body may use the rest
         // (round 22, F-F).
@@ -3600,7 +3619,7 @@ impl HttpTool {
             // grant boundary while the same empty answer without a
             // `content-length` succeeded let the peer choose the outcome by
             // choosing a framing (round 41, F5).
-            return Ok((status, Vec::new()));
+            return Ok((status, Vec::new(), header_bytes as u64));
         }
         let body = match content_length {
             Some(length) => {
@@ -3635,7 +3654,7 @@ impl HttpTool {
                 )?
             }
         };
-        Ok((status, body))
+        Ok((status, body, header_bytes as u64))
     }
 }
 
@@ -3949,7 +3968,7 @@ impl Provider for HttpTool {
         // Count admitted calls only (round 31, F7).
         self.calls += 1;
         self.after_send = false;
-        let (status, response) = match self.perform(
+        let (status, response, header_bytes) = match self.perform(
             &method,
             &path,
             body.as_deref(),
@@ -3988,7 +4007,12 @@ impl Provider for HttpTool {
         // `from_utf8` returns the bytes on failure, so no clone is needed.
         let text = match String::from_utf8(response) {
             Ok(text) => text,
-            Err(error) => return Ok(Response::Value(Value::Module(error.into_bytes()))),
+            Err(error) => {
+                return Ok(Response::Counted {
+                    value: Value::Module(error.into_bytes()),
+                    dropped_bytes: header_bytes,
+                });
+            }
         };
         // RFC 8259 lets a parser ignore a leading byte-order mark; serde_json
         // does not, and an unstripped one would hide a huge array from the size
@@ -4075,7 +4099,10 @@ impl Provider for HttpTool {
             }
             Err(_) => Value::Text(text),
         };
-        Ok(Response::Value(value))
+        Ok(Response::Counted {
+            value,
+            dropped_bytes: header_bytes,
+        })
     }
 }
 

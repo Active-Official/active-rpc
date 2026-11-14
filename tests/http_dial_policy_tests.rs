@@ -58,8 +58,11 @@ fn a_loopback_name_still_dials_by_default() {
     let mut tool = HttpTool::new(format!("http://localhost:{port}"), &[("GET", "/health")]);
     let response = tool.invoke(0, &get_call()).expect("localhost dials");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "the stub was hit once");
-    match response {
-        active_rpc::value::Response::Value(Value::Text(text)) => assert_eq!(text, "ok"),
+    // The HTTP adapter reports the response head as dropped bytes
+    // (R2-R08B-09), so the response is a `Counted`, not a plain `Value`:
+    // compare the value it carries.
+    match response.into_value() {
+        Value::Text(text) => assert_eq!(text, "ok"),
         other => panic!("unexpected response {other:?}"),
     }
 }

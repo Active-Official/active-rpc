@@ -112,8 +112,10 @@ fn a_get_request_has_no_body() {
         "a GET must not send a content-length: {head}"
     );
     assert_eq!(body, 0, "a GET carried a body: {head}");
-    match response {
-        Response::Value(Value::Text(text)) => assert_eq!(text, "ok"),
+    // The HTTP adapter reports the response head as dropped bytes
+    // (R2-R08B-09), so the response is a `Counted`: compare the value.
+    match response.into_value() {
+        Value::Text(text) => assert_eq!(text, "ok"),
         other => panic!("unexpected response {other:?}"),
     }
 }
@@ -470,8 +472,9 @@ fn a_slow_server_within_a_large_grant_is_not_cut_off_at_ten_seconds() {
         elapsed < Duration::from_secs(60),
         "an 11 s server took {elapsed:?}"
     );
-    match response {
-        Response::Value(Value::Text(text)) => assert_eq!(text, "ok"),
+    // As above: the response is a `Counted` (R2-R08B-09) — compare the value.
+    match response.into_value() {
+        Value::Text(text) => assert_eq!(text, "ok"),
         other => panic!("unexpected response {other:?}"),
     }
 }
@@ -536,8 +539,9 @@ fn a_head_response_has_no_body() {
     let started = Instant::now();
     let response = tool.invoke(0, &call).expect("a HEAD reply is bodyless");
     assert!(started.elapsed() < Duration::from_millis(800));
-    match response {
-        Response::Value(Value::Text(text)) => assert!(text.is_empty(), "{text:?}"),
+    // As above: the response is a `Counted` (R2-R08B-09) — compare the value.
+    match response.into_value() {
+        Value::Text(text) => assert!(text.is_empty(), "{text:?}"),
         other => panic!("unexpected response {other:?}"),
     }
 }
@@ -589,8 +593,9 @@ fn a_json_body_with_an_unrepresentable_number_is_refused() {
         let response = tool
             .invoke(0, &http_get("/text", 2_000))
             .expect("plain text answers");
-        match response {
-            Response::Value(Value::Text(text)) => assert_eq!(text, body),
+        // As above: the response is a `Counted` (R2-R08B-09) — compare the value.
+        match response.into_value() {
+            Value::Text(text) => assert_eq!(text, body),
             other => panic!("unexpected response {other:?}"),
         }
     }
@@ -694,8 +699,10 @@ fn a_json_body_past_the_token_ceiling_is_too_complex() {
     let response = tool
         .invoke(0, &http_get("/bom-small", 2_000))
         .expect("a BOM-prefixed object answers");
-    match response {
-        Response::Value(Value::Map(entries)) => assert_eq!(entries.len(), 1),
+    // The HTTP adapter reports the response head as dropped bytes
+    // (R2-R08B-09), so the response is a `Counted`: compare the value.
+    match response.into_value() {
+        Value::Map(entries) => assert_eq!(entries.len(), 1),
         other => panic!("a BOM-prefixed object became {other:?}"),
     }
 
@@ -719,8 +726,9 @@ fn a_json_body_past_the_token_ceiling_is_too_complex() {
     let response = tool
         .invoke(0, &http_get("/csv", 20_000))
         .expect("a CSV answer is text");
-    match response {
-        Response::Value(Value::Text(text)) => assert_eq!(text.len(), csv.len()),
+    // As above: the response is a `Counted` (R2-R08B-09) — compare the value.
+    match response.into_value() {
+        Value::Text(text) => assert_eq!(text.len(), csv.len()),
         other => panic!("a CSV answer became {other:?}"),
     }
 }
@@ -2843,7 +2851,8 @@ fn a_bare_date_answer_is_text_not_a_bad_number() {
     let mut call = Call::new("get", vec![Arg::Value(Value::path("/date"))]);
     call.tool_allows_process = true;
     let response = tool.invoke(0, &call).expect("a date is text");
-    assert_eq!(response, Response::Value(Value::text(body)));
+    // The response is a `Counted` (R2-R08B-09) — compare the value it carries.
+    assert_eq!(response.into_value(), Value::text(body));
 }
 
 /// A request target must be an absolute path: a relative or single-slash form
@@ -2973,7 +2982,8 @@ fn a_zero_padded_number_is_text_not_a_bad_number() {
         let mut call = Call::new("get", vec![Arg::Value(Value::path("/p"))]);
         call.tool_allows_process = true;
         let response = tool.invoke(0, &call).expect("a padded number is text");
-        assert_eq!(response, Response::Value(Value::text(body)), "{body}");
+        // The response is a `Counted` (R2-R08B-09) — compare the value it carries.
+        assert_eq!(response.into_value(), Value::text(body), "{body}");
     }
 }
 
@@ -2997,7 +3007,8 @@ fn a_malformed_number_group_is_text_not_a_bad_number() {
         let mut call = Call::new("get", vec![Arg::Value(Value::path("/p"))]);
         call.tool_allows_process = true;
         let response = tool.invoke(0, &call).expect("not a number");
-        assert_eq!(response, Response::Value(Value::text(body)), "{body}");
+        // The response is a `Counted` (R2-R08B-09) — compare the value it carries.
+        assert_eq!(response.into_value(), Value::text(body), "{body}");
     }
 }
 
@@ -3340,7 +3351,8 @@ fn a_dangling_fraction_point_is_text_not_a_bad_number() {
         let mut call = Call::new("get", vec![Arg::Value(Value::path("/n"))]);
         call.tool_allows_process = true;
         let response = tool.invoke(0, &call).expect("not a number");
-        assert_eq!(response, Response::Value(Value::text(body)), "{body}");
+        // The response is a `Counted` (R2-R08B-09) — compare the value it carries.
+        assert_eq!(response.into_value(), Value::text(body), "{body}");
     }
 }
 

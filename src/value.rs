@@ -647,6 +647,23 @@ pub enum Response {
     Module(Vec<u8>),
     /// An ordered list of labels (why/impact answers).
     Labels(Vec<String>),
+    /// A plain value plus bytes the provider moved on the wire but did
+    /// not return (R2-R08B-09).
+    ///
+    /// MCP notification frames skipped while waiting for the answer and
+    /// HTTP response headers are read and discarded by the adapters: they
+    /// are charged to the per-call grant inside the adapter, but the
+    /// kernel's cumulative meter only ever saw the returned value's
+    /// `wire_size()`, so a lane ceiling did not bound what the peer
+    /// actually moved. The kernel charges `dropped_bytes` to the meter
+    /// alongside the value. A provider that returns plain `Value` reports
+    /// zero dropped bytes.
+    Counted {
+        /// The returned value.
+        value: Value,
+        /// Bytes the provider moved on the wire but did not return.
+        dropped_bytes: u64,
+    },
 }
 
 impl std::fmt::Debug for Response {
@@ -658,6 +675,14 @@ impl std::fmt::Debug for Response {
             Response::Value(value) => f.debug_tuple("Value").field(value).finish(),
             Response::Module(bytes) => f.debug_struct("Module").field("len", &bytes.len()).finish(),
             Response::Labels(labels) => f.debug_tuple("Labels").field(labels).finish(),
+            Response::Counted {
+                value,
+                dropped_bytes,
+            } => f
+                .debug_struct("Counted")
+                .field("value", value)
+                .field("dropped_bytes", dropped_bytes)
+                .finish(),
         }
     }
 }
@@ -669,6 +694,18 @@ impl Response {
             Response::Value(value) => value,
             Response::Module(bytes) => Value::Module(bytes),
             Response::Labels(labels) => Value::List(labels.into_iter().map(Value::Text).collect()),
+            Response::Counted { value, .. } => value,
+        }
+    }
+
+    /// Bytes the provider moved on the wire but did not return (R2-R08B-09):
+    /// skipped MCP notifications, HTTP response headers. Zero for every
+    /// other variant: a provider that returns plain `Value` reports nothing
+    /// dropped, and the kernel charges the returned value alone.
+    pub fn dropped_bytes(&self) -> u64 {
+        match self {
+            Response::Counted { dropped_bytes, .. } => *dropped_bytes,
+            _ => 0,
         }
     }
 }

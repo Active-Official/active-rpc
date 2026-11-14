@@ -29,8 +29,11 @@ fn get_call() -> Call {
 }
 
 fn text_of(response: active_rpc::value::Response) -> String {
-    match response {
-        active_rpc::value::Response::Value(Value::Text(text)) => text,
+    // The HTTP adapter reports the response head as dropped bytes
+    // (R2-R08B-09), so the response is a `Counted`, not a plain `Value`:
+    // compare the value it carries.
+    match response.into_value() {
+        Value::Text(text) => text,
         other => panic!("unexpected response {other:?}"),
     }
 }

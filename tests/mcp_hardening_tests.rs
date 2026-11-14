@@ -12,7 +12,7 @@ use active_rpc::kernel::Provider;
 use active_rpc::tool::{
     McpSession, McpTransport, MAX_MCP_LINE_BYTES, UNTRUSTED_MCP_DESCRIPTION_PREFIX,
 };
-use active_rpc::value::{Arg, Call, Response, Value};
+use active_rpc::value::{Arg, Call, Value};
 use active_rpc::{Agent, Budget};
 
 struct Scripted {
@@ -234,7 +234,9 @@ fn tool_output_is_carried_as_a_value() {
     let response = session
         .invoke(0, &Call::new("read", Vec::new()))
         .expect("call");
-    assert!(matches!(response, Response::Value(Value::Map(_))));
+    // The MCP adapter reports skipped notifications as dropped bytes
+    // (R2-R08B-09), so the response is a `Counted`: compare the value.
+    assert!(matches!(response.into_value(), Value::Map(_)));
 }
 
 fn tool_list_response(names: &str) -> String {
@@ -453,7 +455,9 @@ fn exactly_the_notification_ceiling_is_skipped() {
     let response = session
         .invoke(0, &Call::new("read", Vec::new()))
         .expect("the answer after the ceiling is accepted");
-    assert!(matches!(response, Response::Value(Value::Map(_))));
+    // As above: the skipped notifications arrive as dropped bytes, so the
+    // response is a `Counted` — compare the value it carries.
+    assert!(matches!(response.into_value(), Value::Map(_)));
 }
 
 /// A server-initiated request carries its own `id` and a `method`. It is not an

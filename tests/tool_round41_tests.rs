@@ -188,10 +188,8 @@ fn a_zero_length_http_body_fits_the_exact_grant() {
         let answer = tool
             .invoke(0, &call)
             .unwrap_or_else(|error| panic!("{response:?}: {error}"));
-        assert_eq!(
-            answer,
-            active_rpc::value::Response::Value(Value::Text(String::new()))
-        );
+        // The response is a `Counted` (R2-R08B-09) — compare the value it carries.
+        assert_eq!(answer.into_value(), Value::Text(String::new()));
         drop(server);
     }
 }

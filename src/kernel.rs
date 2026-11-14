@@ -6915,6 +6915,11 @@ impl Agent {
                 .get(&provider_id)
                 .is_some_and(|facts| facts.mutates(&job.call.method));
             let mut provider_succeeded = false;
+            // Bytes the provider moved on the wire but did not return on
+            // this call (R2-R08B-09): skipped MCP notifications, HTTP
+            // response headers. Charged with the value at the egress gate
+            // below; zero unless the response carries a count.
+            let mut dropped_bytes = 0u64;
             let outcome = match failure {
                 Some(error) => Err(error),
                 None => {
@@ -6935,6 +6940,7 @@ impl Agent {
                     })) {
                         Ok(Ok(response)) => {
                             provider_succeeded = true;
+                            dropped_bytes = response.dropped_bytes();
                             let value = response.into_value();
                             // Settlement hashes and walks the value; an
                             // unbounded one would abort the process where no
@@ -7019,9 +7025,19 @@ impl Agent {
                                 if resolved_out_of_band {
                                     Ok(value)
                                 } else {
-                                    match self.charge_egress(&job, value.wire_size()) {
-                                        Ok(()) => Ok(value),
-                                        Err(error) => Err(error),
+                                    // The meter bounds what the peer actually
+                                    // moved (R2-R08B-09): the returned value
+                                    // plus the bytes the adapter read and
+                                    // dropped. One charge keeps the
+                                    // lane-and-capability check atomic, and an
+                                    // impossible sum refuses rather than wraps.
+                                    let egress = value.wire_size().checked_add(dropped_bytes);
+                                    match egress {
+                                        Some(total) => match self.charge_egress(&job, total) {
+                                            Ok(()) => Ok(value),
+                                            Err(error) => Err(error),
+                                        },
+                                        None => Err(Error::BudgetExceeded("byte")),
                                     }
                                 }
                             }
