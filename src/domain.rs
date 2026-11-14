@@ -2180,21 +2180,20 @@ fn evaluate_for_caller(
             _ => None,
         })
         .collect();
-    let placeholders = if placeholders.is_empty() {
-        // A patch can remove the last secret node, so the source may name none
-        // while the install-time redactor still hides literals. Both strings
-        // the redactor can write for a secret map back to `Value::Secret`;
-        // marking an empty public string as hidden is the documented
-        // fail-closed direction (round 15, #6; round 27, critical).
-        [
-            active_infinity::interop::SECRET_MARKER.to_string(),
-            String::new(),
-        ]
-        .into_iter()
-        .collect()
-    } else {
-        placeholders
-    };
+    // No fallback: when the source names no secret node, the redactor wrote
+    // nothing for a secret here, so there is nothing to map back. Inventing
+    // `{"***SECRET***", ""}` reported public empty text, a public literal
+    // spelling the marker, and whole tables with a marker-named field as
+    // `Value::Secret` on secret-free modules (R2-R06-01): a slot whose
+    // secret was patched away (sticky install-time redactor and addresses)
+    // and a module whose only secret material is a tainted blob (non-empty
+    // `extra`, empty redactor) both took this path. The fail-closed
+    // direction is preserved where it is real: when a secret node exists
+    // and redacts to `""` (secret `"*"`), `""` is in `placeholders` above
+    // (round 10, #5; round 15, #6), and a plaintext copy of a removed
+    // install-time secret is still rewritten to the marker by the redactor
+    // itself, so no secret content is ever served (round 27, critical).
+    // An empty set below means "skip marking".
     let (value, diagnostics) = active_infinity::interop::evaluate(&redacted, budget)?;
     // The marking walk is recursive; the depth gate is iterative and must run
     // first, or a deep value aborts instead of being refused (round 12, F5).
@@ -2202,6 +2201,12 @@ fn evaluate_for_caller(
     // `rpc/budget-exceeded`, which is the code every other depth refusal uses
     // (round 14, L3).
     if security::active_value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
+        return Ok((value, diagnostics));
+    }
+    if placeholders.is_empty() {
+        // No secret node in the source, so nothing was redacted into the
+        // value for a secret: it goes back exactly as the evaluator wrote
+        // it (R2-R06-01).
         return Ok((value, diagnostics));
     }
     Ok((mark_secret_texts(value, &placeholders), diagnostics))
