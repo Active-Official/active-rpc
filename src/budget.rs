@@ -4,7 +4,13 @@
 //! kernel charges calls and bytes: the request when the call is queued, the
 //! resolved arguments when a promise grows at dispatch, and the response before
 //! it is delivered. `max_wall_ms` is enforced by the adapters that can measure
-//! time (`LocalProcess` and `WasmTool` today). Domain operations translate the same budget into
+//! time (`LocalProcess` and `WasmTool` today), and by the kernel backstop in
+//! dispatch -- but only under the ADR-0022 wall-clock opt-in
+//! (`Agent::use_wall_clock`): a provider that returns after its wall grant
+//! has expired has its result refused with `BudgetExceeded("wall")`
+//! (R2-BUDGET-01). In the default deterministic mode the kernel does not
+//! enforce the wall ceiling at all; a plain provider there is unbounded
+//! unless it self-enforces. Domain operations translate the same budget into
 //! the Active evaluator's limits, so a call cannot spend more than the caller
 //! granted even inside the evaluator.
 
@@ -22,7 +28,10 @@ pub struct Budget {
     /// envelope (RPC-52); without it a peer could move a descriptor table
     /// past a meter that only counted arguments.
     pub max_bytes: u64,
-    /// Maximum wall-clock milliseconds for one call.
+    /// Maximum wall-clock milliseconds for one call. Enforced by the
+    /// adapters that can measure time, and by the kernel backstop under
+    /// the wall-clock opt-in only; unenforced by the kernel in the
+    /// default deterministic mode.
     pub max_wall_ms: u64,
     /// Maximum Active IR nodes an evaluation may visit.
     pub max_nodes: u64,

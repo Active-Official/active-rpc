@@ -178,8 +178,11 @@ capability whose `ToolPolicy` grants them.
 ## 7. Timing and side channels
 
 The kernel is a deterministic state machine with a logical clock; it performs no
-I/O and takes no wall-clock measurement on the dispatch path. The observable
-timing differences that remain are:
+I/O and, in the default virtual mode, takes no wall-clock measurement on the
+dispatch path. Under the ADR-0022 wall-clock opt-in, dispatch reads a wall
+clock for one purpose only: the R2-BUDGET-01 backstop, which refuses a
+provider result that returns after its `max_wall_ms` grant has expired. The
+observable timing differences that remain are:
 
 - **Budget exhaustion is visible.** A caller learns that a ceiling fired from
   the error code. This is intended: budgets are policy, not secrets.

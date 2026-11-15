@@ -206,7 +206,16 @@ pub trait Provider {
     /// a provider-layer monotonic-clock check exactly as `domain.rs` does
     /// (`check_wall_budget`), which is the ADR-0022-blessed place to read
     /// a clock -- and answer `Error::BudgetExceeded("wall")` promptly, so
-    /// the caller is refused without waiting out the whole call.
+    /// the caller is refused without waiting out the whole call. That
+    /// answer is only safe *before* the provider has applied its effect:
+    /// a mutating method that may already have applied its effect must
+    /// instead answer `Error::Provider` with code
+    /// `provider/reply-withheld` (round 31), so the receipt says the
+    /// write was admitted and an idempotent retry does not run the
+    /// mutation a second time. Answering `BudgetExceeded("wall")` after
+    /// the effect landed would seal a `Refused` receipt on a write that
+    /// already happened, and the retry would execute it twice
+    /// (R2-BUDGET-01 review finding 1).
     fn invoke(&mut self, object: u64, call: &Call) -> Result<Response>;
     /// Called when the last capability referencing `object` is dropped.
     ///
@@ -7247,15 +7256,25 @@ impl Agent {
                             // `domain.rs` uses. A mutating provider that ran
                             // keeps the round-31 treatment below: the
                             // refusal becomes `provider/reply-withheld`,
-                            // because the effect already landed. Phase 3
-                            // turns the `BudgetExceeded("wall")` into
-                            // `CallRefused` + `BudgetExhausted` with
-                            // dimension `"wall"`.
+                            // because the effect already landed -- and that
+                            // conversion happens before phase 3, so there is
+                            // NO `CallRefused` receipt and NO
+                            // `BudgetExhausted` event or
+                            // `budget_exhaustions` increment for the
+                            // mutating case; the receipt says the write was
+                            // admitted (round 31). Phase 3 turns the
+                            // `BudgetExceeded("wall")` into `CallRefused` +
+                            // `BudgetExhausted` with dimension `"wall"`
+                            // only for a non-mutating provider (R2-BUDGET-01
+                            // review finding 6).
                             if value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
                                 Err(Error::BudgetExceeded("depth"))
                             } else if wall_start_ms.is_some_and(|start_ms| {
-                                wall_now_ms().saturating_sub(start_ms)
-                                    > effective_budget.max_wall_ms.max(1)
+                                wall_grant_exceeded(
+                                    start_ms,
+                                    wall_now_ms(),
+                                    effective_budget.max_wall_ms,
+                                )
                             }) {
                                 Err(Error::BudgetExceeded("wall"))
                             } else {
@@ -8173,6 +8192,51 @@ fn check_subscriber(kernel: &Kernel, lane: LaneId, channel: ChannelId) -> Result
     match kernel.channels.get(&channel) {
         Some(record) if record.subscribers.contains(&lane.0) => Ok(()),
         _ => Err(Error::UnknownChannel(channel.0)),
+    }
+}
+
+/// Whether a wall grant has expired between two `wall_now_ms()` readings.
+///
+/// Fail-closed on a backwards clock step: `end_ms < start_ms` means the
+/// clock moved backwards (NTP correction, VM snapshot/restore), and the
+/// elapsed time is unknowable, so the grant is treated as expired rather
+/// than as zero elapsed (R2-BUDGET-01 review finding 3). A forward step can
+/// still refuse a call that was inside its grant; that is the safe
+/// direction, the same as the pre-existing deadline behaviour (ADR-0022).
+/// This stays on the gated `wall_now_ms()` path: no `Instant`, no ungated
+/// clock read, so the default deterministic mode is unchanged.
+fn wall_grant_exceeded(start_ms: u64, end_ms: u64, grant_ms: u64) -> bool {
+    end_ms < start_ms || end_ms.saturating_sub(start_ms) > grant_ms.max(1)
+}
+
+#[cfg(test)]
+mod wall_grant_exceeded_tests {
+    use super::*;
+
+    /// The boundary is strict: exactly the grant is inside, one millisecond
+    /// past it is expired.
+    #[test]
+    fn a_grant_expires_one_millisecond_past_the_ceiling() {
+        assert!(!wall_grant_exceeded(1_000, 1_050, 50));
+        assert!(wall_grant_exceeded(1_000, 1_051, 50));
+        assert!(!wall_grant_exceeded(1_000, 1_000, 50));
+    }
+
+    /// A backwards clock step must fail closed: the elapsed time is
+    /// unknowable, so the grant is expired rather than zero elapsed.
+    #[test]
+    fn a_backwards_clock_step_fails_closed() {
+        assert!(wall_grant_exceeded(2_000, 1_500, 50));
+        assert!(wall_grant_exceeded(2_000, 1_999, 50));
+    }
+
+    /// The `.max(1)` floor matches `domain.rs`: even a zero grant allows
+    /// one millisecond before it expires.
+    #[test]
+    fn a_zero_grant_still_allows_one_millisecond() {
+        assert!(!wall_grant_exceeded(0, 0, 0));
+        assert!(!wall_grant_exceeded(0, 1, 0));
+        assert!(wall_grant_exceeded(0, 2, 0));
     }
 }
 

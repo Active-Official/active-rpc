@@ -15,12 +15,25 @@
 //!
 //! A mutating provider that ran keeps the round-31 treatment: the effect
 //! already landed, so the refusal is reported as `provider/reply-withheld`
-//! rather than as a call that did not happen.
+//! rather than as a call that did not happen. That conversion happens
+//! before phase 3, so the mutating case emits no `BudgetExhausted` event
+//! and increments no `budget_exhaustions` -- the receipt says the write
+//! was admitted (review finding 6, pinned by the mutating test).
+//!
+//! The wall grant is judged by the pure helper `wall_grant_exceeded`, which
+//! fails closed on a backwards clock step: `end < start` is expired, not
+//! zero elapsed (review finding 3; unit tests in `src/kernel.rs`). The
+//! `Provider::invoke` docs advise self-enforcement only as a PRE-effect
+//! check: a mutating method that may already have applied its effect must
+//! answer `provider/reply-withheld`, not `BudgetExceeded("wall")`, or an
+//! idempotent retry runs the mutation twice (review finding 1, pinned by
+//! the pre-effect retry test).
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use active_rpc::cap::CapAttrs;
 use active_rpc::kernel::{Event, Provider};
+use active_rpc::receipts::Decision;
 use active_rpc::value::{Call, Response, Value};
 use active_rpc::{Agent, Budget, Error};
 
@@ -205,6 +218,7 @@ fn wall_clock_optin_mutating_provider_that_overruns_reports_a_withheld_reply() {
         ..Budget::default()
     };
     let (agent, cap, lane, calls) = agent_with_slow(budget, true, true);
+    agent.enable_receipts(true);
     let (outcome, _) = do_call(&agent, lane, &cap);
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -216,5 +230,112 @@ fn wall_clock_optin_mutating_provider_that_overruns_reports_a_withheld_reply() {
         error.provider_code(),
         Some("provider/reply-withheld"),
         "the effect landed, so the refusal is a withheld reply: {error}"
+    );
+    // Round 31 converts the refusal before phase 3, so the mutating case
+    // emits NO `BudgetExhausted` event and increments NO
+    // `budget_exhaustions`: the receipt says the write was admitted, and
+    // the operator cannot see this overrun in the budget counters
+    // (R2-BUDGET-01 review finding 6). Pin the actual contract, not the
+    // one the first comment draft promised.
+    assert_eq!(
+        wall_dimensions(&agent),
+        Vec::<String>::new(),
+        "a mutating overrun emits no BudgetExhausted event"
+    );
+    assert_eq!(agent.metrics().budget_exhaustions, 0);
+    let receipts = agent.receipts();
+    assert_eq!(receipts.len(), 1, "one decision, one receipt");
+    match &receipts[0].decision {
+        Decision::Admitted => {}
+        other => panic!("a mutating wall overrun was receipted as {other:?}"),
+    }
+}
+
+/// A mutating provider that refuses pre-effect with
+/// `BudgetExceeded("wall")` on its first invocation, then applies its
+/// effect and succeeds. This is the shape the `Provider::invoke` docs
+/// advise: the wall check runs before any effect lands.
+struct RefuseOnceThenWrite {
+    invocations: Arc<AtomicUsize>,
+    effects: Arc<AtomicUsize>,
+}
+
+impl Provider for RefuseOnceThenWrite {
+    fn name(&self) -> &'static str {
+        "refuse-once-then-write"
+    }
+    fn methods(&self) -> Vec<String> {
+        vec!["write".into()]
+    }
+    fn mutating(&self, _m: &str) -> bool {
+        true
+    }
+    fn invoke(&mut self, _o: u64, _call: &Call) -> active_rpc::Result<Response> {
+        let n = self.invocations.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Pre-effect: no state has changed, so the refusal is safe.
+            return Err(Error::BudgetExceeded("wall"));
+        }
+        self.effects.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::Value(Value::Int(1)))
+    }
+}
+
+#[test]
+fn mutating_provider_that_refuses_pre_effect_with_budget_exceeded_can_retry_safely() {
+    // R2-BUDGET-01 review finding 1: answering `BudgetExceeded("wall")`
+    // is only safe BEFORE the effect lands. A pre-effect refusal seals a
+    // `Refused` receipt and spends nothing, so the idempotent retry is a
+    // fresh call and the effect applies exactly once -- unlike the
+    // post-effect answer, which would seal `Refused` on a write that
+    // already happened and run it twice on retry.
+    let budget = Budget {
+        max_wall_ms: 50,
+        ..Budget::default()
+    };
+    let agent = Agent::with_secret([0x77; 32]);
+    // ADR-0022: mint after enabling the mode.
+    agent.use_wall_clock(true);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let provider = agent
+        .register(Box::new(RefuseOnceThenWrite {
+            invocations: Arc::clone(&invocations),
+            effects: Arc::clone(&effects),
+        }))
+        .unwrap();
+    let cap = agent
+        .mint(provider, 0, CapAttrs::new(&["write"]).with_budget(budget))
+        .unwrap();
+    let lane = agent.create_lane("b", Budget::default()).unwrap();
+    let key = "one-write";
+    let first = agent
+        .call_idempotent(lane, &cap, "write", vec![], key)
+        .unwrap();
+    agent.run();
+    let error = first.value().expect_err("the pre-effect wall refusal");
+    assert!(
+        matches!(error, Error::BudgetExceeded("wall")),
+        "the refusal names the wall dimension: {error}"
+    );
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        0,
+        "no effect landed on the refused call"
+    );
+    let second = agent
+        .call_idempotent(lane, &cap, "write", vec![], key)
+        .unwrap();
+    agent.run();
+    assert_eq!(second.value(), Ok(Value::Int(1)));
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "the retry applied the effect exactly once"
+    );
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        2,
+        "the retry was a fresh call"
     );
 }
