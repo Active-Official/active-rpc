@@ -7193,6 +7193,10 @@ impl Agent {
                 .get(&provider_id)
                 .is_some_and(|facts| facts.mutates(&job.call.method));
             let mut provider_succeeded = false;
+            // Set when the R2-BUDGET-01 backstop fires (either arm, below):
+            // the wall grant was exhausted, even if the refusal is later
+            // reported as a withheld reply (review findings 3/4).
+            let mut wall_overrun = false;
             // Bytes the provider moved on the wire but did not return on
             // this call (R2-R08B-09): skipped MCP notifications, HTTP
             // response headers. Charged with the value at the egress gate
@@ -7240,11 +7244,18 @@ impl Agent {
                             // unbounded one would abort the process where no
                             // catch_unwind can reach.
                             // The wall-clock backstop (R2-BUDGET-01) runs in
-                            // the `else if` below, after the depth ceiling:
-                            // the provider has returned, so the wall grant
-                            // can finally be judged -- the kernel cannot
-                            // preempt a running provider, and a slow one
-                            // stalls dispatch for the full duration.
+                            // the `if` below, BEFORE the depth ceiling: the
+                            // provider has returned, so the wall grant can
+                            // finally be judged -- the kernel cannot preempt
+                            // a running provider, and a slow one stalls
+                            // dispatch for the full duration. Wall first
+                            // because it is an O(1) clock check and the
+                            // grant is the more fundamental refusal: an
+                            // overrun that also returns a too-deep value
+                            // names `wall`, not `depth` (review finding 5).
+                            // A too-deep value that arrived inside its
+                            // grant is still refused by the depth ceiling
+                            // below, so no unbounded value ever settles.
                             // `wall_start_ms` is `Some` only in wall-clock
                             // mode (the ADR-0022 opt-in), so in the default
                             // deterministic mode this cannot fire and no
@@ -7252,36 +7263,66 @@ impl Agent {
                             // short-circuits on `None`). The ceiling is the
                             // grant the provider received
                             // (`effective_budget`, capability intersect
-                            // lane), with the same `.max(1)` floor
-                            // `domain.rs` uses. A mutating provider that ran
-                            // keeps the round-31 treatment below: the
-                            // refusal becomes `provider/reply-withheld`,
-                            // because the effect already landed -- and that
-                            // conversion happens before phase 3, so there is
-                            // NO `CallRefused` receipt and NO
-                            // `BudgetExhausted` event or
-                            // `budget_exhaustions` increment for the
-                            // mutating case; the receipt says the write was
-                            // admitted (round 31). Phase 3 turns the
+                            // lane); a zero grant expires on any positive
+                            // elapsed time, and `Budget::check` forbids 0
+                            // at mint/lane/restore, so 0 never arrives
+                            // from a real budget (review finding 6 -- no
+                            // silent 1 ms floor). `wall_overrun` records
+                            // that the backstop fired, so the withheld
+                            // conversion below can still emit the budget
+                            // signal (review finding 4). A mutating
+                            // provider that ran keeps the round-31
+                            // treatment below: the refusal becomes
+                            // `provider/reply-withheld`, because the
+                            // effect already landed. Phase 3 turns the
                             // `BudgetExceeded("wall")` into `CallRefused` +
                             // `BudgetExhausted` with dimension `"wall"`
-                            // only for a non-mutating provider (R2-BUDGET-01
-                            // review finding 6).
-                            if value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
-                                Err(Error::BudgetExceeded("depth"))
-                            } else if wall_start_ms.is_some_and(|start_ms| {
+                            // for a non-mutating provider; the mutating
+                            // case is counted at the conversion instead.
+                            if wall_start_ms.is_some_and(|start_ms| {
                                 wall_grant_exceeded(
                                     start_ms,
                                     wall_now_ms(),
                                     effective_budget.max_wall_ms,
                                 )
                             }) {
+                                wall_overrun = true;
                                 Err(Error::BudgetExceeded("wall"))
+                            } else if value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
+                                Err(Error::BudgetExceeded("depth"))
                             } else {
                                 Ok(value)
                             }
                         }
-                        Ok(Err(error)) => Err(error),
+                        Ok(Err(error)) => {
+                            // A provider that overruns and then returns an
+                            // error is judged the same way as one that
+                            // returns a value (review finding 3): the wall
+                            // grant expired, so the result is refused. A
+                            // mutating method may already have applied its
+                            // effect, so its refusal is a withheld reply
+                            // (round 31) and the conversion below counts
+                            // the exhaustion; a read-only method keeps the
+                            // budget refusal, which phase 3 records.
+                            if wall_start_ms.is_some_and(|start_ms| {
+                                wall_grant_exceeded(
+                                    start_ms,
+                                    wall_now_ms(),
+                                    effective_budget.max_wall_ms,
+                                )
+                            }) {
+                                wall_overrun = true;
+                                if mutating {
+                                    Err(Error::Provider {
+                                        code: "provider/reply-withheld".to_string(),
+                                    })
+                                } else {
+                                    Err(Error::BudgetExceeded("wall"))
+                                }
+                            } else {
+                                Err(error)
+                            }
+                        }
                         Err(payload) => {
                             self.cell.borrow_mut().push_event(Event::ProviderPanicked {
                                 provider: provider_id,
@@ -7399,6 +7440,27 @@ impl Agent {
                 match outcome {
                     Err(_) => {
                         effect_withheld = true;
+                        if wall_overrun {
+                            // The wall grant was exhausted even though the
+                            // reply is withheld: the operator must still
+                            // see it in the budget counters, or a mutating
+                            // provider could overrun forever invisibly
+                            // (review finding 4). The receipt stays
+                            // `Admitted` and the promise stays withheld;
+                            // only the signal is added. Phase 3 emits the
+                            // same pair for a non-mutating refusal, so a
+                            // wall overrun is counted exactly once either
+                            // way -- and a provider that answers
+                            // `reply-withheld` on its own, with no
+                            // overrun, emits nothing here.
+                            let mut kernel = self.cell.borrow_mut();
+                            kernel.metrics.budget_exhaustions =
+                                kernel.metrics.budget_exhaustions.saturating_add(1);
+                            kernel.push_event(Event::BudgetExhausted {
+                                cap: Some(job.cap),
+                                dimension: "wall".to_string(),
+                            });
+                        }
                         Err(Error::Provider {
                             code: "provider/reply-withheld".to_string(),
                         })
@@ -8205,8 +8267,11 @@ fn check_subscriber(kernel: &Kernel, lane: LaneId, channel: ChannelId) -> Result
 /// direction, the same as the pre-existing deadline behaviour (ADR-0022).
 /// This stays on the gated `wall_now_ms()` path: no `Instant`, no ungated
 /// clock read, so the default deterministic mode is unchanged.
+/// A zero grant expires on any positive elapsed time: there is no silent
+/// 1 ms floor (review finding 6). `Budget::check` forbids 0 at
+/// mint/lane/restore, so 0 never arrives from a real budget.
 fn wall_grant_exceeded(start_ms: u64, end_ms: u64, grant_ms: u64) -> bool {
-    end_ms < start_ms || end_ms.saturating_sub(start_ms) > grant_ms.max(1)
+    end_ms < start_ms || end_ms.saturating_sub(start_ms) > grant_ms
 }
 
 #[cfg(test)]
@@ -8230,12 +8295,14 @@ mod wall_grant_exceeded_tests {
         assert!(wall_grant_exceeded(2_000, 1_999, 50));
     }
 
-    /// The `.max(1)` floor matches `domain.rs`: even a zero grant allows
-    /// one millisecond before it expires.
+    /// No silent 1 ms floor (review finding 6): a zero grant expires on
+    /// any positive elapsed time. Zero never arrives from a real budget
+    /// (`Budget::check` forbids it), but the helper is total and the
+    /// contract is explicit.
     #[test]
-    fn a_zero_grant_still_allows_one_millisecond() {
+    fn a_zero_grant_expires_on_any_elapsed_time() {
         assert!(!wall_grant_exceeded(0, 0, 0));
-        assert!(!wall_grant_exceeded(0, 1, 0));
+        assert!(wall_grant_exceeded(0, 1, 0));
         assert!(wall_grant_exceeded(0, 2, 0));
     }
 }
