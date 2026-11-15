@@ -192,6 +192,21 @@ pub trait Provider {
     /// answer it gave at registration (R-17 round 4, residual R-1).
     fn mutating(&self, method: &str) -> bool;
     /// Invoke a method on `object`.
+    ///
+    /// The kernel cannot preempt a running provider: `invoke` runs
+    /// synchronously on the dispatch thread, so a slow provider stalls
+    /// dispatch for the full duration of the call -- no other job in the
+    /// batch runs until it returns. The wall ceiling
+    /// (`call.budget.max_wall_ms`) is therefore enforced by refusing the
+    /// result after the provider returns, and only when the agent opted
+    /// into the wall clock (`Agent::use_wall_clock`, ADR-0022): in the
+    /// default deterministic mode the ceiling is not enforced in dispatch
+    /// at all (R2-BUDGET-01). A provider that can run long should
+    /// self-enforce its wall budget instead of relying on the backstop --
+    /// a provider-layer monotonic-clock check exactly as `domain.rs` does
+    /// (`check_wall_budget`), which is the ADR-0022-blessed place to read
+    /// a clock -- and answer `Error::BudgetExceeded("wall")` promptly, so
+    /// the caller is refused without waiting out the whole call.
     fn invoke(&mut self, object: u64, call: &Call) -> Result<Response>;
     /// Called when the last capability referencing `object` is dropped.
     ///
@@ -7185,6 +7200,22 @@ impl Agent {
                     // The decision time, from the kernel's clock, so a provider
                     // that reads a clock follows the kernel's policy.
                     call.now_ms = now_ms;
+                    // The wall-clock backstop (R2-BUDGET-01) needs the time
+                    // the provider started: the kernel cannot preempt a
+                    // running provider, so a provider that sleeps past its
+                    // wall grant is judged when it returns (below). The
+                    // stamp is taken only in wall-clock mode (the ADR-0022
+                    // opt-in `kernel.wall_clock`): in the default
+                    // deterministic mode there is no clock to read and no
+                    // backstop, so this stays `None` and nothing changes.
+                    // `wall_now_ms` is the same gated path the batch-start
+                    // advance above uses -- no new clock source.
+                    let wall_clock = self.cell.borrow().wall_clock;
+                    let wall_start_ms = if wall_clock {
+                        Some(wall_now_ms())
+                    } else {
+                        None
+                    };
                     // A provider panic settles this job as a provider fault and
                     // is resumed after the batch: a leaked job would leave its
                     // promise pending forever, and the host still sees the
@@ -7199,8 +7230,34 @@ impl Agent {
                             // Settlement hashes and walks the value; an
                             // unbounded one would abort the process where no
                             // catch_unwind can reach.
+                            // The wall-clock backstop (R2-BUDGET-01) runs in
+                            // the `else if` below, after the depth ceiling:
+                            // the provider has returned, so the wall grant
+                            // can finally be judged -- the kernel cannot
+                            // preempt a running provider, and a slow one
+                            // stalls dispatch for the full duration.
+                            // `wall_start_ms` is `Some` only in wall-clock
+                            // mode (the ADR-0022 opt-in), so in the default
+                            // deterministic mode this cannot fire and no
+                            // clock is read at all (`is_some_and`
+                            // short-circuits on `None`). The ceiling is the
+                            // grant the provider received
+                            // (`effective_budget`, capability intersect
+                            // lane), with the same `.max(1)` floor
+                            // `domain.rs` uses. A mutating provider that ran
+                            // keeps the round-31 treatment below: the
+                            // refusal becomes `provider/reply-withheld`,
+                            // because the effect already landed. Phase 3
+                            // turns the `BudgetExceeded("wall")` into
+                            // `CallRefused` + `BudgetExhausted` with
+                            // dimension `"wall"`.
                             if value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
                                 Err(Error::BudgetExceeded("depth"))
+                            } else if wall_start_ms.is_some_and(|start_ms| {
+                                wall_now_ms().saturating_sub(start_ms)
+                                    > effective_budget.max_wall_ms.max(1)
+                            }) {
+                                Err(Error::BudgetExceeded("wall"))
                             } else {
                                 Ok(value)
                             }
