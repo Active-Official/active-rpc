@@ -55,6 +55,15 @@ renamed or removed; the version moves because a consumer that asserts exact
 field sets for `call.queued` must be updated with the shape, the same rule
 that moved v2 for the `method` label.
 
+## Addendum (2026-11-15): a restore under the previous seal key is an event
+
+`cap.restored-under-previous-seal-key` (R2-PERSIST-05) is emitted beside
+`cap.restored` when a record verifies under the key a rotation replaced,
+so the operator can see the migration draining before retiring that key.
+It carries only the correlation id, like every other capability event.
+The name is additive: no field was renamed or removed, so the schema
+version does not move.
+
 ## Consequences
 
 - A support bundle, a CI log and a dashboard are safe to share by default. That

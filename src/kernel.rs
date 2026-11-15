@@ -335,6 +335,14 @@ pub enum Event {
     CapExported(CapId),
     /// A sealed durable record was restored as a live capability.
     CapRestored(CapId),
+    /// A sealed durable record was restored under the previous seal key.
+    ///
+    /// The record verified against the key [`Agent::rotate_record_seal_key`]
+    /// replaced, not the current one: the deployment is still migrating that
+    /// population. The operator retires the previous key with
+    /// [`Agent::retire_previous_record_seal_key`] once this event stops
+    /// appearing (R2-PERSIST-05).
+    CapRestoredUnderPreviousSealKey(CapId),
     /// A capability bound to one peer was rebound to its rotated successor.
     CapRebound {
         /// Capability whose binding moved.
@@ -807,6 +815,16 @@ pub struct Kernel {
     /// Deployment key that seals durable records. Without it a record cannot
     /// be exported or restored: an unverifiable credential is not accepted.
     record_key: Option<[u8; 32]>,
+    /// The seal key the current one replaced, while its rotation window is open.
+    ///
+    /// [`Agent::rotate_record_seal_key`] moves the current key here instead of
+    /// dropping it, so records sealed under it still restore until the
+    /// operator retires it with [`Agent::retire_previous_record_seal_key`]
+    /// (R2-PERSIST-05). A record that verifies under this key restores and
+    /// emits [`Event::CapRestoredUnderPreviousSealKey`], so the operator can
+    /// see the migration draining. [`Agent::set_record_seal_key`] clears this:
+    /// it is the immediate replacement, with no window.
+    previous_record_key: Option<[u8; 32]>,
     /// Record ids tombstoned by a revocation.
     revoked_records: BTreeSet<[u8; 32]>,
     /// Record ids already exported (consumed) by this kernel.
@@ -1417,6 +1435,7 @@ impl Agent {
             next_receipt: 0,
             receipts_dropped: 0,
             record_key: None,
+            previous_record_key: None,
             revoked_records: BTreeSet::new(),
             consumed_records: BTreeSet::new(),
             restored_records: BTreeSet::new(),
@@ -1677,13 +1696,77 @@ impl Agent {
     /// that was edited, fabricated or copied from another deployment is refused
     /// before any capability is minted. Without a key the kernel exports and
     /// restores nothing, which is the fail-closed default.
+    ///
+    /// This replaces the key IMMEDIATELY, with no window: any previous key
+    /// is cleared too, so a record sealed under the old key is refused from
+    /// this call on. That is the emergency answer to a compromised key. A
+    /// deployment that must keep outstanding records working while it
+    /// migrates uses [`Agent::rotate_record_seal_key`] instead
+    /// (R2-PERSIST-05).
     pub fn set_record_seal_key(&self, key: [u8; 32]) {
-        self.cell.borrow_mut().record_key = Some(key);
+        let mut kernel = self.cell.borrow_mut();
+        kernel.record_key = Some(key);
+        kernel.previous_record_key = None;
     }
 
     /// The record seal key, if one is configured.
     fn record_key(&self) -> Option<[u8; 32]> {
         self.cell.borrow().record_key
+    }
+
+    /// Rotate the key that seals capability records, keeping the old key as
+    /// an accepted verifier until it is retired (R2-PERSIST-05).
+    ///
+    /// Rotating used to orphan every outstanding record: `set_record_seal_key`
+    /// replaced the one key wholesale, so a record sealed under it was refused
+    /// the moment the key changed, and the only recovery was hand re-sealing
+    /// each stored record outside any kernel API. Rotation keeps the replaced
+    /// key as the previous key, so records sealed under either key restore
+    /// while the window is open; a restore under the previous key emits
+    /// [`Event::CapRestoredUnderPreviousSealKey`], so the operator can see
+    /// the migration draining, and retires the previous key with
+    /// [`Agent::retire_previous_record_seal_key`] once it stops appearing.
+    /// New exports always seal under the new key, so the population migrates
+    /// without a flag day; a deployment that holds its records centrally
+    /// re-seals them with [`Agent::reseal_capability_record`] instead of
+    /// waiting for a restore.
+    ///
+    /// The window is bounded by the explicit retire call, not by a clock:
+    /// the kernel stays deterministic, and no wall-clock opt-in is needed to
+    /// rotate. A compromised key is the other case, and rotation is the wrong
+    /// tool for it: while the window is open a record sealed under the
+    /// compromised key still restores, so a deployment answering a compromise
+    /// uses [`Agent::set_record_seal_key`], which replaces immediately with
+    /// no window.
+    ///
+    /// Rotating before any key is set only sets the new key; the previous key
+    /// stays unset.
+    pub fn rotate_record_seal_key(&self, key: [u8; 32]) {
+        let mut kernel = self.cell.borrow_mut();
+        kernel.previous_record_key = kernel.record_key;
+        kernel.record_key = Some(key);
+    }
+
+    /// Retire the previous seal key, closing the rotation window.
+    ///
+    /// After this call a record sealed under the replaced key is refused, so
+    /// it is only called once the migration has drained — when
+    /// [`Event::CapRestoredUnderPreviousSealKey`] has stopped appearing and
+    /// centrally stored records have been re-sealed. Retiring with no window
+    /// open is a no-op.
+    pub fn retire_previous_record_seal_key(&self) {
+        self.cell.borrow_mut().previous_record_key = None;
+    }
+
+    /// True while a rotation window is open: a previous seal key is still
+    /// accepted for restores.
+    pub fn has_previous_record_seal_key(&self) -> bool {
+        self.cell.borrow().previous_record_key.is_some()
+    }
+
+    /// The previous record seal key, if a rotation window is open.
+    fn previous_record_key(&self) -> Option<[u8; 32]> {
+        self.cell.borrow().previous_record_key
     }
 
     /// The module identity of `object` on `provider`, with no kernel borrow
@@ -2015,6 +2098,41 @@ impl Agent {
         Ok(record)
     }
 
+    /// Re-seal a centrally stored record under the current seal key
+    /// (R2-PERSIST-05).
+    ///
+    /// A deployment that holds its records centrally migrates them through a
+    /// rotation by re-sealing each one, instead of waiting for its peer to
+    /// restore and re-export: the returned record carries every field of the
+    /// input, sealed under the current key, so it restores after the previous
+    /// key is retired. The input must verify under the current key or the
+    /// previous key (while its window is open); a record sealed under any
+    /// other key — edited, fabricated, or from another deployment — is
+    /// refused, and a record with no seal at all is refused. Re-sealing
+    /// creates no authority of its own: it does not mint, claim, or revive
+    /// anything, so a re-sealed tombstoned or expired record is still refused
+    /// at restore, exactly as the input would be.
+    pub fn reseal_capability_record(
+        &self,
+        record: &crate::persistence::CapabilityRecord,
+    ) -> Result<crate::persistence::CapabilityRecord> {
+        let key = self
+            .record_key()
+            .ok_or_else(|| Error::persistence("no record seal key is configured"))?;
+        let verified = record.seal_is_valid(&key)
+            || self
+                .previous_record_key()
+                .is_some_and(|previous| record.seal_is_valid(&previous));
+        if !verified {
+            return Err(Error::persistence(
+                "the record is not sealed by this deployment",
+            ));
+        }
+        let mut resealed = record.clone();
+        resealed.seal_with(&key);
+        Ok(resealed)
+    }
+
     /// Restore a durable capability as a fresh, peer-bound capability.
     ///
     /// The restored capability has a new id (ids are kernel-specific), the
@@ -2101,8 +2219,21 @@ impl Agent {
             .record_key()
             .ok_or_else(|| Error::persistence("no record seal key is configured"))?;
         // The seal comes before every other field: a forged record must not be
-        // able to steer which check reports the refusal.
-        if !record.seal_is_valid(&key) {
+        // able to steer which check reports the refusal. A record sealed
+        // under the previous key still verifies while its rotation window is
+        // open (R2-PERSIST-05): the current key is tried first, and the
+        // previous key only when the current one does not verify, so a record
+        // sealed under the current key pays no second check. Which key
+        // verified is observable anyway — the restore succeeds or fails, and
+        // a restore under the previous key emits
+        // `Event::CapRestoredUnderPreviousSealKey` — so the short-circuit
+        // reveals nothing the event does not already name.
+        let sealed_under_current = record.seal_is_valid(&key);
+        let verified_under_previous = !sealed_under_current
+            && self
+                .previous_record_key()
+                .is_some_and(|previous| record.seal_is_valid(&previous));
+        if !sealed_under_current && !verified_under_previous {
             return Err(Error::persistence(
                 "the record is not sealed by this deployment",
             ));
@@ -2418,6 +2549,15 @@ impl Agent {
             &lineage,
             &record.ancestor_record_ids,
         )?;
+        // A restore under the previous key is a migration in progress, not a
+        // plain restore: the operator watches this event drain to know when
+        // the previous key can be retired (R2-PERSIST-05). It is emitted
+        // beside `CapRestored`, which `mint_restored` already pushed.
+        if verified_under_previous {
+            self.cell
+                .borrow_mut()
+                .push_event(Event::CapRestoredUnderPreviousSealKey(restored.id()));
+        }
         self.cell
             .borrow_mut()
             .restored_records

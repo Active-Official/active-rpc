@@ -63,6 +63,20 @@ Two fields make the record a credential rather than a suggestion:
   is constant-time. The key must be deployment-provided: a per-process kernel
   secret cannot verify a record written by another process.
 
+- **Rotation (R2-PERSIST-05).** A deployment rotates its seal key with
+  `Agent::rotate_record_seal_key`, which keeps the old key as an accepted
+  verifier until the operator retires it with
+  `Agent::retire_previous_record_seal_key`. Records sealed under either key
+  restore while the window is open; a restore under the old key emits
+  `Event::CapRestoredUnderPreviousSealKey`, so the operator watches that
+  event drain before retiring. New exports always seal under the current
+  key, and a deployment that holds its records centrally re-seals them with
+  `Agent::reseal_capability_record` instead of waiting for a restore. The
+  window is bounded by the explicit retire call, not by a clock — the
+  kernel stays deterministic — and `Agent::set_record_seal_key` still
+  replaces immediately with no window, which is the emergency answer to a
+  compromised key.
+
 ### Restore
 
 `Agent::restore_capability_with(record, admitted_peer, Some(&mut store))` is

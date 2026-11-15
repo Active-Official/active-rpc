@@ -253,6 +253,10 @@ pub fn project(event: &Event, sequence: u64) -> TraceEvent {
             trace.event = "cap.restored";
             trace.cap = Some(cap.correlation_id());
         }
+        Event::CapRestoredUnderPreviousSealKey(cap) => {
+            trace.event = "cap.restored-under-previous-seal-key";
+            trace.cap = Some(cap.correlation_id());
+        }
         Event::CapRecordOrphaned(cap) => {
             trace.event = "cap.record-orphaned";
             trace.cap = Some(cap.correlation_id());
