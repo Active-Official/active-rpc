@@ -91,19 +91,25 @@ a **re-mint**, never a resurrection:
   the restored capability then holds the object in the usual way; a record that
   is never restored keeps the object alive for the kernel's lifetime, which is
   bounded by `MAX_RECORD_IDS`. That acceptance is about records that are
-  still restorable. An *expired* record is provably unrestorable from its own
-  sealed fields (deadline + lease), so its pin is dead state, not live
-  authority (R2-PERSIST-02): the pin carries the record's sealed deadline,
-  and the kernel releases it — with the chain reservation it implies — when
-  the deadline has passed in this kernel's clock domain, lazily when a
-  restore of the record is refused, or when the operator calls
-  `Agent::release_expired_pins`. A record restored on another kernel releases
+  still restorable. An *expired* record is provably unrestorable on this
+  kernel from its own sealed fields (deadline + lease), so its pin is dead
+  state, not live authority (R2-PERSIST-02): the pin carries the record's
+  sealed deadline, and the kernel releases it when the deadline has passed
+  in this kernel's clock domain, lazily when a restore of the record is
+  refused, or when the operator calls `Agent::release_expired_pins`. The
+  chain reservation is returned only with a witness: expiry proves the
+  record can never be spent in the future, not that it was never spent in
+  the past — another kernel may have restored it before the deadline and
+  still hold its grant, so returning the reservation then would mint a
+  second copy of the grant (R2-PERSIST-02 review #1). The reservation
+  returns only when the shared store reports the record was never restored
+  (`RecordStore::is_restored`); with no store to ask, the pin is released
+  and the reservation stays. A record restored on another kernel releases
   its pin when the exporter reaps it from the shared store
   (`Agent::release_restored_pins`); the reservation stays, because it now
-  backs the restored grant, and returning it would mint a second copy of the
-  grant. A tombstone or a revocation releases the pin but never the
-  reservation: this kernel cannot know whether another kernel already
-  restored the record.
+  backs the restored grant. A tombstone or a revocation releases the pin
+  but never the reservation: this kernel cannot know whether another kernel
+  already restored the record.
 
   `Agent::restore_capability_with(record, peer, Some(&mut store))` takes a
   [`crate::persistence::RecordStore`]: the deployment keeps the restored ids next
@@ -143,17 +149,24 @@ Export is a transfer, not a copy, and the kernel treats it as one:
   (`BudgetMeter::check_reserve`/`reserve`). The local subtree can no longer spend
   what the record now holds, so restoring a child cannot outspend the parent it
   was derived from;
-- the reservation is returned only when the record can never be spent: when
-  its sealed deadline has passed (R2-PERSIST-02), lazily on a refused
-  restore or by `Agent::release_expired_pins`. A restore — same-kernel or
-  cross-kernel — keeps it, because the restored grant is the continuation of
-  that budget; a tombstone or a revocation keeps it too, because this kernel
-  cannot know whether another kernel already restored the record, and
-  returning it there would hand out a second copy of a grant that is live
-  elsewhere. In virtual-clock mode the deadline is this kernel's virtual
-  domain only, so a multi-kernel deployment reaps only once every peer's
-  clock has passed the deadline (or runs its kernels in wall-clock mode,
-  where the deadline is deployment-global);
+- the reservation is returned only when the record can never be spent AND
+  was never spent: when its sealed deadline has passed (R2-PERSIST-02),
+  lazily on a refused restore or by `Agent::release_expired_pins`, AND the
+  shared store witnesses that no kernel restored it (`RecordStore::is_restored`
+  answers `false`). Expiry alone is not the witness: another kernel may have
+  restored the record before the deadline, and its grant is still live, so
+  returning the reservation then would hand out a second copy (review #1).
+  With no store to ask, the pin is released and the reservation stays. A
+  restore — same-kernel or cross-kernel — keeps it, because the restored
+  grant is the continuation of that budget; a tombstone or a revocation
+  keeps it too, because this kernel cannot know whether another kernel
+  already restored the record, and returning it there would hand out a
+  second copy of a grant that is live elsewhere. In virtual-clock mode the
+  deadline is this kernel's virtual domain only, so a multi-kernel
+  deployment reaps only once every peer's clock has passed the deadline (or
+  runs its kernels in wall-clock mode, where the deadline is
+  deployment-global) — and rotates before it reaps, so a reaped record
+  cannot escape the rotation's tombstones (review #4);
 - a refusal that happens before a record is handed out (an empty path scope, no
   seal key, an unbound capability) costs nothing: the grant is not reserved and
   the id is not consumed;

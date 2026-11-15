@@ -994,6 +994,11 @@ fn a_cross_kernel_restore_releases_the_exporter_pin() {
         "the store reports the record restored, so A reaps one pin"
     );
     assert_eq!(a.export_pin_count(), 0, "A holds no pin afterwards");
+    assert_eq!(
+        a.release_restored_pins(&mut store),
+        0,
+        "the reaper is idempotent (review #10)"
+    );
     a.run();
     assert!(
         !a.take_drops(pa).is_empty(),
@@ -1044,7 +1049,11 @@ fn an_expired_record_pin_is_released_when_its_restore_is_refused() {
 
 /// R2-PERSIST-02 (expired budget reservation): when the exported record
 /// expires unrestored, the refused restore returns the reservation to the
-/// live ancestor — the root is whole again.
+/// live ancestor — the root is whole again. The restore goes through the
+/// shared store, which witnesses that no kernel restored the record: the
+/// reservation returns only on that witness (review #1). With no store,
+/// or for a record the store reports restored, the pin is released and
+/// the reservation stays — see the two tests after the reaper test.
 #[cfg(feature = "test-utils")]
 #[test]
 fn an_expired_record_returns_its_ancestor_budget() {
@@ -1083,8 +1092,9 @@ fn an_expired_record_returns_its_ancestor_budget() {
         100,
         "the clock must have advanced past the ttl"
     );
+    let mut store = MemoryRecordStore::new();
     let error = agent
-        .restore_capability_in_process_only(&record, &owner)
+        .restore_capability_with(&record, &owner, Some(&mut store))
         .expect_err("an expired record must not restore");
     assert_eq!(error.code(), "rpc/persistence");
     assert_eq!(
@@ -1097,11 +1107,11 @@ fn an_expired_record_returns_its_ancestor_budget() {
 
 /// R2-PERSIST-02 CONTROL (from the audit): tombstoning the expired record
 /// frees its object — the pin, not the harness, held it in the expiry test.
-/// (The refused restore above already released this pin lazily, so the
-/// tombstone here is a no-op on the pin; the control is that the object is
-/// still reclaimed, and that the intermediate check sees no drop before any
-/// `run` delivers the queued one: `take_drops` drains what the provider
-/// already recorded and only then delivers what is queued.)
+/// No restore is ever attempted here, so the pin is still live when the
+/// tombstone lands: this isolates the tombstone's own release (review #10).
+/// (The intermediate check sees no drop before any `run` delivers the
+/// queued one: `take_drops` drains what the provider already recorded and
+/// only then delivers what is queued.)
 #[cfg(feature = "test-utils")]
 #[test]
 fn tombstoning_an_expired_record_still_frees_its_object() {
@@ -1127,10 +1137,7 @@ fn tombstoning_an_expired_record_still_frees_its_object() {
         "setup: the live record pins its object"
     );
     persist02_advance_clock(&agent, provider);
-    let error = agent
-        .restore_capability_in_process_only(&record, &owner)
-        .expect_err("an expired record must not restore");
-    assert_eq!(error.code(), "rpc/persistence");
+    assert_eq!(agent.export_pin_count(), 1, "the pin is still live");
     // The clock cap lives on object 1, so its own on_drop is in the vec too:
     // only object 0's absence proves the pin.
     let drops = agent.take_drops(provider);
@@ -1206,7 +1213,9 @@ fn a_cross_kernel_restore_keeps_the_export_reservation() {
 
 /// R2-PERSIST-02 (periodic reaper): a record nobody ever tries to restore
 /// again is still reaped — `release_expired_pins` frees its pin and returns
-/// its ancestor's budget, and a second call finds nothing left.
+/// its ancestor's budget, and a second call finds nothing left. The shared
+/// store witnesses that no kernel restored the record, so the reservation
+/// may come back (review #1).
 #[cfg(feature = "test-utils")]
 #[test]
 fn release_expired_pins_reaps_without_a_restore_attempt() {
@@ -1243,15 +1252,25 @@ fn release_expired_pins_reaps_without_a_restore_attempt() {
         100,
         "the clock must have advanced past the ttl"
     );
-    // No restore is ever attempted: the reaper is the only release.
-    assert_eq!(agent.release_expired_pins(), 1, "one expired pin reaped");
+    // No restore is ever attempted: the reaper is the only release. The
+    // shared store witnesses that no kernel restored the record.
+    let mut store = MemoryRecordStore::new();
+    assert_eq!(
+        agent.release_expired_pins(Some(&mut store)),
+        1,
+        "one expired pin reaped"
+    );
     assert_eq!(agent.export_pin_count(), 0, "no pin left");
     assert_eq!(
         agent.remaining_calls(&root).expect("remaining"),
         10,
         "the reaper returned the reservation to the root"
     );
-    assert_eq!(agent.release_expired_pins(), 0, "the reaper is idempotent");
+    assert_eq!(
+        agent.release_expired_pins(Some(&mut store)),
+        0,
+        "the reaper is idempotent"
+    );
     // The record is still unrestorable after the reap: the reaper returned
     // resources, not authority.
     let error = agent
@@ -1299,7 +1318,7 @@ fn release_expired_pins_leaves_live_pins_alone() {
     drop(child);
     agent.run();
 
-    assert_eq!(agent.release_expired_pins(), 0, "no pin is expired");
+    assert_eq!(agent.release_expired_pins(None), 0, "no pin is expired");
     assert_eq!(agent.export_pin_count(), 2, "both live pins stay");
     assert_eq!(
         agent.remaining_calls(&root).expect("remaining"),
@@ -1340,7 +1359,11 @@ fn a_reaped_record_is_no_orphan() {
         .expect("durable cap");
     let _record = agent.export_capability(&cap).expect("export");
     persist02_advance_clock(&agent, provider);
-    assert_eq!(agent.release_expired_pins(), 1, "one expired pin reaped");
+    assert_eq!(
+        agent.release_expired_pins(None),
+        1,
+        "one expired pin reaped"
+    );
     drop(cap);
     agent.run();
     let drops = agent.take_drops(provider);
@@ -1411,7 +1434,7 @@ fn release_expired_pins_leaves_a_record_from_another_clock_domain_alone() {
     // deadline — without the domain check the pin would reap here.
     agent.use_wall_clock(true);
     assert_eq!(
-        agent.release_expired_pins(),
+        agent.release_expired_pins(None),
         0,
         "the virtual-domain pin survives the switch to wall time"
     );
@@ -1420,4 +1443,283 @@ fn release_expired_pins_leaves_a_record_from_another_clock_domain_alone() {
         agent.take_drops(provider).is_empty(),
         "the object stays pinned across the domain switch"
     );
+}
+
+/// R2-PERSIST-02 review #1 (reaper variant): A exports a TTL'd child, B
+/// restores it before the deadline, and A reaps after its own clock passes
+/// the deadline. The store witnesses that B restored it, so the pin goes
+/// but the reservation stays — returning it would mint a second copy of
+/// the grant (A's root back to 10 while B holds 4).
+#[cfg(feature = "test-utils")]
+#[test]
+fn an_expired_record_restored_elsewhere_keeps_its_reservation_on_reap() {
+    let secret = [0x81; 32];
+    let seal = [0xa1; 32];
+    let (a, pa, b, pb) = persist02_two_kernels(secret, seal);
+    a.set_latency(100);
+    let owner = persist04_admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a.mint_bound(&owner, pa, 0, root_attrs).expect("root");
+    let mut child_attrs = CapAttrs::new(&["echo"])
+        .with_budget(Budget::calls(4))
+        .with_ttl_ms(100);
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = a.attenuate(&root, child_attrs).expect("child");
+    let record = a.export_capability(&child).expect("export");
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "setup: the export must reserve 4 of the root's 10 calls"
+    );
+    drop(child);
+    a.run();
+    let mut store = MemoryRecordStore::new();
+    let restored = b
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("restore on B before the deadline");
+    assert!(
+        persist04_call_ok(&b, &restored, b"durable-owner"),
+        "B's grant calls before A's clock passes the deadline"
+    );
+    persist02_advance_clock(&a, pa);
+    assert_eq!(a.now_ms(), 100, "A's clock must have advanced past the ttl");
+    assert_eq!(
+        a.release_expired_pins(Some(&mut store)),
+        1,
+        "one expired pin reaped"
+    );
+    assert_eq!(a.export_pin_count(), 0, "no pin left");
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "the reservation stays: it backs B's live grant"
+    );
+    assert!(
+        persist04_call_ok(&b, &restored, b"durable-owner"),
+        "B's grant still calls after A's reap"
+    );
+    drop(restored);
+    b.run();
+    assert!(
+        !b.take_drops(pb).is_empty(),
+        "B reclaims its object after dropping the restored handle"
+    );
+}
+
+/// R2-PERSIST-02 review #1 (lazy variant): the same shape, but the release
+/// happens on A's own refused restore attempt instead of the reaper — the
+/// pin goes, the reservation stays, because the store reports the record
+/// restored elsewhere.
+#[cfg(feature = "test-utils")]
+#[test]
+fn an_expired_record_restored_elsewhere_keeps_its_reservation_on_refused_restore() {
+    let secret = [0x83; 32];
+    let seal = [0xa3; 32];
+    let (a, pa, b, _pb) = persist02_two_kernels(secret, seal);
+    a.set_latency(100);
+    let owner = persist04_admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a.mint_bound(&owner, pa, 0, root_attrs).expect("root");
+    let mut child_attrs = CapAttrs::new(&["echo"])
+        .with_budget(Budget::calls(4))
+        .with_ttl_ms(100);
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = a.attenuate(&root, child_attrs).expect("child");
+    let record = a.export_capability(&child).expect("export");
+    drop(child);
+    a.run();
+    let mut store = MemoryRecordStore::new();
+    let restored = b
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("restore on B before the deadline");
+    persist02_advance_clock(&a, pa);
+    let error = a
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect_err("an expired record must not restore");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "the refused restore released the pin"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "the reservation stays: it backs B's live grant"
+    );
+    assert!(
+        persist04_call_ok(&b, &restored, b"durable-owner"),
+        "B's grant still calls after A's refused restore"
+    );
+}
+
+/// R2-PERSIST-02 review #1 (no-store rule): with no store to ask, the
+/// reaper releases the pin but never the reservation — the pin is this
+/// kernel's own dead state, but only a store witness can prove no other
+/// kernel holds the grant.
+#[cfg(feature = "test-utils")]
+#[test]
+fn release_expired_pins_without_a_store_keeps_the_reservation() {
+    let secret = [0x84; 32];
+    let seal = [0xa4; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(seal);
+    agent.set_latency(100);
+    let (echo, _) = Persist02Echo::new();
+    let provider = agent.register(Box::new(echo)).expect("register provider");
+    let owner = persist04_admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    let mut child_attrs = CapAttrs::new(&["echo"])
+        .with_budget(Budget::calls(4))
+        .with_ttl_ms(100);
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    let record = agent.export_capability(&child).expect("export");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        6,
+        "setup: the export must reserve 4 of the root's 10 calls"
+    );
+    drop(child);
+    agent.run();
+    persist02_advance_clock(&agent, provider);
+    assert_eq!(
+        agent.release_expired_pins(None),
+        1,
+        "one expired pin reaped"
+    );
+    assert_eq!(agent.export_pin_count(), 0, "no pin left");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        6,
+        "the reservation stays: no store witnessed never-restored"
+    );
+    // The root still holds object 0, so nothing is reclaimable yet: drop
+    // it too, and the pin release shows — the object is reclaimed once the
+    // last live capability naming it is gone.
+    drop(root);
+    agent.run();
+    let drops = agent.take_drops(provider);
+    assert!(
+        drops.iter().any(|(object, _)| *object == 0),
+        "the pin release freed the object for reclamation; drops={drops:?}"
+    );
+    // The record is still unrestorable after the reap: the reaper returned
+    // the pin, not authority.
+    let error = agent
+        .restore_capability_in_process_only(&record, &owner)
+        .expect_err("an expired record must not restore after the reap");
+    assert_eq!(error.code(), "rpc/persistence");
+}
+
+/// R2-PERSIST-02 review #3: a store that implements only the required
+/// `claim` cannot prove any record was restored, so `release_restored_pins`
+/// releases nothing for it — releasing on the `is_restored` default
+/// (`true`) would reclaim objects whose records are still restorable.
+#[cfg(feature = "test-utils")]
+#[test]
+fn release_restored_pins_ignores_a_claim_only_store() {
+    /// A store that implements only the required `claim`: it tracks claims
+    /// in memory but leaves every advisory method at its default — in
+    /// particular `is_restored_for_reap` stays `false`.
+    struct ClaimOnly {
+        claimed: std::collections::HashSet<[u8; 32]>,
+    }
+    impl RecordStore for ClaimOnly {
+        fn claim(&mut self, record_id: &[u8; 32]) -> active_rpc::Result<()> {
+            if self.claimed.insert(*record_id) {
+                Ok(())
+            } else {
+                Err(Error::persistence("the record was already restored"))
+            }
+        }
+    }
+
+    let secret = [0x85; 32];
+    let seal = [0xa5; 32];
+    let (a, pa, b, _pb) = persist02_two_kernels(secret, seal);
+    let owner = persist04_admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, persist04_durable_attrs())
+        .expect("durable cap on A");
+    let record = a.export_capability(&cap).expect("export on A");
+    drop(cap);
+    a.run();
+    let mut store = ClaimOnly {
+        claimed: std::collections::HashSet::new(),
+    };
+    let restored = b
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("restore on B");
+    assert!(
+        persist04_call_ok(&b, &restored, b"durable-owner"),
+        "B's grant calls: the claim-only store accepted the restore"
+    );
+    assert_eq!(
+        a.release_restored_pins(&mut store),
+        0,
+        "a claim-only store proves nothing, so no pin is released"
+    );
+    assert_eq!(a.export_pin_count(), 1, "A's pin stays");
+    assert!(
+        a.take_drops(pa).is_empty(),
+        "A's object stays pinned while the record is unrestored-as-far-as-A-knows"
+    );
+}
+
+/// R2-PERSIST-02 review #7: the reaper must not call the store while it
+/// holds the kernel borrow — a store that calls back into the `Agent`
+/// (`Agent::metrics` borrows the kernel cell) would panic with "already
+/// borrowed" if the borrow were held across the callout.
+#[cfg(feature = "test-utils")]
+#[test]
+fn release_restored_pins_does_not_call_the_store_under_a_borrow() {
+    /// A store that calls back into the `Agent` from both predicates it
+    /// answers. Both are overridden so the callout happens under either
+    /// implementation of the reaper, old or new.
+    struct CallbackStore<'a> {
+        agent: &'a Agent,
+    }
+    impl RecordStore for CallbackStore<'_> {
+        fn claim(&mut self, _record_id: &[u8; 32]) -> active_rpc::Result<()> {
+            Ok(())
+        }
+        fn is_restored(&self, _record_id: &[u8; 32]) -> bool {
+            let _ = self.agent.metrics();
+            true
+        }
+        fn is_restored_for_reap(&self, _record_id: &[u8; 32]) -> bool {
+            let _ = self.agent.metrics();
+            true
+        }
+    }
+
+    let secret = [0x86; 32];
+    let seal = [0xa6; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(seal);
+    let (echo, _) = Persist02Echo::new();
+    let provider = agent.register(Box::new(echo)).expect("register provider");
+    let owner = persist04_admitted(b"durable-owner");
+    let cap = agent
+        .mint_bound(&owner, provider, 0, persist04_durable_attrs())
+        .expect("durable cap");
+    let _record = agent.export_capability(&cap).expect("export");
+    drop(cap);
+    agent.run();
+    let mut store = CallbackStore { agent: &agent };
+    assert_eq!(
+        agent.release_restored_pins(&mut store),
+        1,
+        "the pin is reaped without a borrow panic"
+    );
+    assert_eq!(agent.export_pin_count(), 0, "no pin left");
 }

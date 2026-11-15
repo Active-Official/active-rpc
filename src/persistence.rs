@@ -38,10 +38,15 @@ use crate::{Error, Result};
 pub trait RecordStore {
     /// True when this record id was restored by any kernel sharing the store.
     ///
-    /// Advisory: the kernel calls [`RecordStore::claim`] only, and the default
-    /// answers `true` (fail closed). An embedder that keeps its own durable
-    /// view implements this for its own checks (and must answer `true` on a
-    /// read error: it would otherwise treat a restored record as fresh).
+    /// Advisory: the kernel calls [`RecordStore::claim`] for the restore
+    /// decision itself, and calls this when it needs a witness that a record
+    /// was never restored elsewhere — before returning an expired record's
+    /// budget reservation (R2-PERSIST-02 review #1). The default answers
+    /// `true` (fail closed): a store that cannot answer is treated as
+    /// already-restored, so the reservation is kept rather than reissued.
+    /// An embedder that keeps its own durable view implements this for its
+    /// own checks (and must answer `true` on a read error: it would
+    /// otherwise treat a restored record as fresh).
     ///
     /// The answer must come from durable state (R2-PERSIST-04): a userspace
     /// buffer a crash could lose is not an answer. A store that buffers
@@ -52,6 +57,24 @@ pub trait RecordStore {
         // restored, so a forgotten implementation cannot mint a second grant
         // from one credential (round 3, F-3).
         true
+    }
+
+    /// True when this record id is KNOWN restored, for reaping exporter pins
+    /// (R2-PERSIST-02 review #3).
+    ///
+    /// This is the reaping predicate, and it fails closed in the OPPOSITE
+    /// direction from [`RecordStore::is_restored`]: `is_restored` defaults
+    /// to `true` because the restore decision must refuse on doubt, but
+    /// reaping must keep on doubt — releasing a pin on a guess reclaims an
+    /// object whose record is still restorable (round 32, #3). So this
+    /// defaults to `false` (keep the pin), and a store that tracks restores
+    /// answers from the same durable set as `is_restored`. A store that
+    /// implements only the required [`RecordStore::claim`] leaves this at
+    /// its default, and [`crate::Agent::release_restored_pins`] releases
+    /// nothing for it — which is correct, because such a store cannot prove
+    /// any record was restored.
+    fn is_restored_for_reap(&self, _record_id: &[u8; 32]) -> bool {
+        false
     }
 
     /// Remember a restore, or refuse when the store cannot.
@@ -148,6 +171,13 @@ impl MemoryRecordStore {
 
 impl RecordStore for MemoryRecordStore {
     fn is_restored(&self, record_id: &[u8; 32]) -> bool {
+        self.ids.contains(record_id)
+    }
+
+    fn is_restored_for_reap(&self, record_id: &[u8; 32]) -> bool {
+        // Same durable set as `is_restored`: the reaping predicate answers
+        // from the claims, so the exporter reaps exactly the records this
+        // store knows are restored (R2-PERSIST-02 review #3).
         self.ids.contains(record_id)
     }
 

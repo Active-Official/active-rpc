@@ -2123,25 +2123,44 @@ impl Agent {
         }
         // The record's deadline is sealed, and this kernel can read it in its
         // own domain: if it has passed, the record can never be restored
-        // again — whatever this attempt is refused for below — so release
-        // its export pin and the chain reservation it implies now
-        // (R2-PERSIST-02). This runs after the seal, the binding and the
-        // tombstone checks above, so a forged record, a wrong peer and a
-        // tombstoned record (whose pin is already gone, and whose reservation
-        // stays because another kernel may hold the restored grant) trigger
-        // no release; and before the "already live" check below, so an
-        // expired record whose exporting handle is still live is released
-        // too — that is the common case, and the expiry branch further down
-        // only sees attempts that get that far. A record this kernel never
-        // exported has no pin here and this is a no-op.
-        {
+        // again on this kernel — whatever this attempt is refused for below
+        // — so release its export pin now (R2-PERSIST-02). The pin always
+        // goes on expiry. The chain reservation goes only when the shared
+        // store witnesses that the record was never restored elsewhere:
+        // expiry proves it can never be spent in the future, not that it
+        // was never spent in the past, and another kernel may have restored
+        // it before the deadline and still hold its grant (review #1). With
+        // no store to ask, or when the store reports restored (or cannot
+        // answer, since `is_restored` defaults to `true`), the pin is
+        // released and the reservation stays. This runs after the seal, the
+        // binding and the tombstone checks above, so a forged record, a
+        // wrong peer and a tombstoned record (whose pin is already gone, and
+        // whose reservation stays because another kernel may hold the
+        // restored grant) trigger no release; and before the "already live"
+        // check below, so an expired record whose exporting handle is still
+        // live is released too — that is the common case, and the expiry
+        // branch further down only sees attempts that get that far. A record
+        // this kernel never exported has no pin here and this is a no-op.
+        // The store is consulted with no kernel borrow held: a store may
+        // call back into this `Agent`.
+        let expired = {
             let mut kernel = self.cell.borrow_mut();
             refresh_clock(&mut kernel);
             let now = kernel.now_ms;
-            if record.expires_at.is_some_and(|expires_at| {
+            record.expires_at.is_some_and(|expires_at| {
                 record.wall_clock == kernel.wall_clock && now >= expires_at
-            }) {
+            })
+        };
+        if expired {
+            let never_restored = store
+                .as_deref()
+                .map(|store| !store.is_restored(&record.record_id))
+                .unwrap_or(false);
+            let mut kernel = self.cell.borrow_mut();
+            if never_restored {
                 release_pin_and_reservation(&mut kernel, record.record_id);
+            } else {
+                release_pin(&mut kernel, record.record_id);
             }
         }
         {
@@ -2216,15 +2235,28 @@ impl Agent {
         // domain. Refusing is the safe side, and `persistence.md` records it.
         let ttl_ms = match record.expires_at {
             Some(expires_at) if expires_at <= now => {
-                // The record can never be restored, on this kernel or any
-                // other that reads the deadline in this domain: release its
-                // export pin and the chain reservation it implies, so the
-                // object and the grant come back instead of leaking for the
+                // The record can never be restored again on this kernel, so
+                // release its export pin instead of leaking it for the
                 // kernel's lifetime (R2-PERSIST-02). The pin is this
                 // kernel's own export state, and the deadline is sealed, so
                 // no new trust is needed; a record this kernel never
-                // exported has no pin here and this is a no-op.
-                release_pin_and_reservation(&mut self.cell.borrow_mut(), record.record_id);
+                // exported has no pin here and this is a no-op. The chain
+                // reservation goes only when the shared store witnesses
+                // that the record was never restored elsewhere (review #1):
+                // expiry proves it can never be spent in the future, not
+                // that it was never spent in the past. With no store, or
+                // when the store reports restored (or cannot answer), the
+                // pin is released and the reservation stays.
+                let never_restored = store
+                    .as_deref()
+                    .map(|store| !store.is_restored(&record.record_id))
+                    .unwrap_or(false);
+                let mut kernel = self.cell.borrow_mut();
+                if never_restored {
+                    release_pin_and_reservation(&mut kernel, record.record_id);
+                } else {
+                    release_pin(&mut kernel, record.record_id);
+                }
                 return Err(Error::persistence("the record's deadline has passed"));
             }
             Some(expires_at) => {
@@ -3265,32 +3297,52 @@ impl Agent {
         self.cell.borrow().record_pins.len()
     }
 
-    /// Release every export pin whose record's sealed deadline has passed,
-    /// and return the chain reservation each one implies (R2-PERSIST-02).
+    /// Release every export pin whose record's sealed deadline has passed
+    /// (R2-PERSIST-02).
     ///
-    /// An expired record can never be restored, so keeping its pin and its
-    /// ancestors' budget serves no security purpose: releasing cannot
-    /// resurrect authority, it only returns resources the record can no
-    /// longer claim. The release is judged by this kernel's clock, in the
-    /// record's own clock domain: a pin whose deadline belongs to the other
-    /// domain is left alone (a clock-mode switch is reversible, and the
-    /// deadline cannot be read in this domain), and a record that never
-    /// expires is never released. A failed restore of an expired record
-    /// releases that record's pin the same way, so this is the periodic
-    /// reaper for records nobody ever tries to restore again.
+    /// The PIN is always released: an expired record can never be restored
+    /// on this kernel again, so keeping its object serves no security
+    /// purpose. The CHAIN RESERVATION is returned only when the shared
+    /// store witnesses that the record was never restored elsewhere — and
+    /// never with no store. Expiry proves the record can never be spent in
+    /// the future, but not that it was never spent in the past: another
+    /// kernel may have restored it before the deadline, and its grant is
+    /// still live there, so returning the reservation then would mint a
+    /// second copy of the grant (the export is a transfer, not a copy;
+    /// R2-PERSIST-02 review #1). Pass `Some` with the deployment's shared
+    /// store (the same store the restore claimed in): a record the store
+    /// reports never restored gets pin + reservation back; a record it
+    /// reports restored — or one it cannot answer for, since
+    /// [`crate::persistence::RecordStore::is_restored`] defaults to
+    /// `true` — gets the pin only, and the reservation stays to back the
+    /// grant that may be live elsewhere. Pass `None` and every expired pin
+    /// is released pin-only; the reservations stay. A failed restore of an
+    /// expired record releases that record's pin the same way, so this is
+    /// the periodic reaper for records nobody ever tries to restore again.
     ///
-    /// The deadline is this kernel's own sealed export state, so no store
-    /// and no new trust is needed. In wall-clock mode the deadline is
+    /// The release is judged by this kernel's clock, in the record's own
+    /// clock domain: a pin whose deadline belongs to the other domain is
+    /// left alone (a clock-mode switch is reversible, and the deadline
+    /// cannot be read in this domain), and a record that never expires is
+    /// never released. In wall-clock mode the deadline is
     /// deployment-global (one shared epoch). In virtual mode it is this
     /// kernel's virtual domain only: a second kernel whose virtual clock
     /// still lags the deadline could restore the record afterwards, the
     /// same skew the restore path already documents, so a multi-kernel
     /// virtual-clock deployment reaps only once every peer's clock has
-    /// passed the deadline (or runs its kernels in wall-clock mode).
+    /// passed the deadline (or runs its kernels in wall-clock mode) — and
+    /// rotates before it reaps, so a reaped record cannot escape the
+    /// rotation's tombstones (review #4).
+    ///
+    /// The store is consulted with no kernel borrow held: a store may call
+    /// back into this `Agent`, and a callout under a borrow would panic.
     ///
     /// Returns the number of pins released. Idempotent: a second call
     /// finds nothing left to release and returns 0.
-    pub fn release_expired_pins(&self) -> usize {
+    pub fn release_expired_pins(
+        &self,
+        store: Option<&mut dyn crate::persistence::RecordStore>,
+    ) -> usize {
         let mut kernel = self.cell.borrow_mut();
         refresh_clock(&mut kernel);
         let expired: Vec<[u8; 32]> = kernel
@@ -3299,9 +3351,20 @@ impl Agent {
             .filter(|(_, pin)| pin_expired(&kernel, pin))
             .map(|(record_id, _)| *record_id)
             .collect();
-        let released = expired.len();
-        for record_id in expired {
+        drop(kernel);
+        // The witness first, with no borrow held: only a record the store
+        // proves was never restored gets its reservation back.
+        let (returnable, pin_only): (Vec<[u8; 32]>, Vec<[u8; 32]>) = match store.as_deref() {
+            Some(store) => expired.into_iter().partition(|id| !store.is_restored(id)),
+            None => (Vec::new(), expired),
+        };
+        let mut kernel = self.cell.borrow_mut();
+        let released = returnable.len() + pin_only.len();
+        for record_id in returnable {
             release_pin_and_reservation(&mut kernel, record_id);
+        }
+        for record_id in pin_only {
+            release_pin(&mut kernel, record_id);
         }
         released
     }
@@ -3321,19 +3384,27 @@ impl Agent {
     ///
     /// This needs the deployment's shared store (the same store the restore
     /// claimed in): the exporter holds no cross-kernel channel of its own.
-    /// A store that cannot answer reports every record as restored (the
-    /// trait's fail-closed default), so pass a store that answers from
-    /// durable state, as `restore_capability_with` requires.
+    /// The reaping predicate is
+    /// [`crate::persistence::RecordStore::is_restored_for_reap`], which
+    /// defaults to `false` (keep the pin on doubt): a store that implements
+    /// only the required `claim` cannot prove any record was restored, so
+    /// this releases nothing for it — releasing on the `is_restored`
+    /// default (`true`) would reclaim objects whose records are still
+    /// restorable (R2-PERSIST-02 review #3). A store that tracks restores
+    /// answers from the same durable set as `is_restored`.
+    ///
+    /// The store is consulted with no kernel borrow held: a store may call
+    /// back into this `Agent`, and a callout under a borrow would panic
+    /// (review #7).
     ///
     /// Returns the number of pins released. Idempotent.
     pub fn release_restored_pins(&self, store: &mut dyn crate::persistence::RecordStore) -> usize {
-        let mut kernel = self.cell.borrow_mut();
-        let restored: Vec<[u8; 32]> = kernel
-            .record_pins
-            .keys()
-            .copied()
-            .filter(|record_id| store.is_restored(record_id))
+        let ids: Vec<[u8; 32]> = self.cell.borrow().record_pins.keys().copied().collect();
+        let restored: Vec<[u8; 32]> = ids
+            .into_iter()
+            .filter(|record_id| store.is_restored_for_reap(record_id))
             .collect();
+        let mut kernel = self.cell.borrow_mut();
         let released = restored.len();
         for record_id in restored {
             release_pin(&mut kernel, record_id);
@@ -8571,15 +8642,19 @@ fn release_reservation(kernel: &mut Kernel, pin: &RecordPin) {
 }
 
 /// Release a record's export pin and return the chain reservation it
-/// implies (R2-PERSIST-02). For a record that can never be spent: its
-/// deadline has passed (the reaper, and the restore refusal below), so the
-/// transfer never completed and the grant comes back to the meters that
-/// held it. NOT for a restore: the restored grant is the continuation of
-/// that budget, so a restore releases the pin only (`release_pin`) and
-/// the reservation stays. NOT for a tombstone or a revocation either: this
-/// kernel cannot know whether another kernel already restored the record,
-/// and returning the reservation there would hand out a second copy of a
-/// grant that is live elsewhere.
+/// implies (R2-PERSIST-02). Callers must already hold the witness: the
+/// record's deadline has passed (the reaper, and the restore refusal
+/// below) AND the shared store reports it was never restored elsewhere.
+/// Expiry alone is not the witness — it proves the record can never be
+/// spent in the future, not that it was never spent in the past, and
+/// another kernel may have restored it before the deadline and still hold
+/// its grant (review #1). With no witness, release the pin only
+/// (`release_pin`) and keep the reservation. NOT for a restore either:
+/// the restored grant is the continuation of that budget, so a restore
+/// releases the pin only and the reservation stays. NOT for a tombstone
+/// or a revocation: this kernel cannot know whether another kernel
+/// already restored the record, and returning the reservation there would
+/// hand out a second copy of a grant that is live elsewhere.
 fn release_pin_and_reservation(kernel: &mut Kernel, record_id: [u8; 32]) {
     if let Some(pin) = release_pin(kernel, record_id) {
         release_reservation(kernel, &pin);
