@@ -35,6 +35,15 @@
 //! already have applied its effect must answer `provider/reply-withheld`,
 //! not `BudgetExceeded("wall")`, or an idempotent retry runs the mutation
 //! twice (review finding 1, pinned by the pre-effect retry test).
+//!
+//! The backstop judges all three arms: a provider that returns a value,
+//! one that returns an error, and one that panics (re-review #3, finding
+//! 5 for the panic arm). A provider-authored `BudgetExceeded` is preserved
+//! as-is in the error arm, so a pre-effect wall refusal seals `Refused`
+//! and the retry is a fresh call (re-review #3, finding 4). And the
+//! budget signal is not wall-only: any `BudgetExceeded` that reaches the
+//! withheld conversion -- byte, depth, shape, value_size -- is counted
+//! once with its own dimension (re-review #3, finding 3).
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -572,4 +581,276 @@ fn wall_clock_optin_control_a_too_deep_value_inside_its_grant_names_depth() {
         "the refusal names the depth dimension: {error}"
     );
     assert_eq!(agent.metrics().budget_exhaustions, 1);
+}
+
+/// A mutating provider that sleeps 500 ms on its FIRST invocation only,
+/// then returns `BudgetExceeded("wall")` before applying any effect, and
+/// applies its effect and succeeds on the retry. This is the exact shape
+/// the `Provider::invoke` docs recommend: the wall check runs pre-effect.
+struct SlowRefuseOnceThenWrite {
+    invocations: Arc<AtomicUsize>,
+    effects: Arc<AtomicUsize>,
+}
+
+impl Provider for SlowRefuseOnceThenWrite {
+    fn name(&self) -> &'static str {
+        "slow-refuse-once-then-write"
+    }
+    fn methods(&self) -> Vec<String> {
+        vec!["write".into()]
+    }
+    fn mutating(&self, _m: &str) -> bool {
+        true
+    }
+    fn invoke(&mut self, _o: u64, _call: &Call) -> active_rpc::Result<Response> {
+        let n = self.invocations.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Pre-effect work that already spent the grant, then the
+            // ceiling check fires before any effect lands.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            return Err(Error::BudgetExceeded("wall"));
+        }
+        self.effects.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::Value(Value::Int(1)))
+    }
+}
+
+/// A mutating provider that returns a 1 MiB text value under a 1,000-byte
+/// grant: the egress charge refuses it with `BudgetExceeded("byte")`.
+struct BigText;
+
+impl Provider for BigText {
+    fn name(&self) -> &'static str {
+        "big-text"
+    }
+    fn methods(&self) -> Vec<String> {
+        vec!["slow".into()]
+    }
+    fn mutating(&self, _m: &str) -> bool {
+        true
+    }
+    fn invoke(&mut self, _o: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::text("x".repeat(1 << 20))))
+    }
+}
+
+/// A mutating provider that applies its effect, sleeps 500 ms, then
+/// panics -- the effect landed, the grant expired, and the provider
+/// never returned at all.
+struct SlowPanic {
+    invocations: Arc<AtomicUsize>,
+    effects: Arc<AtomicUsize>,
+}
+
+impl Provider for SlowPanic {
+    fn name(&self) -> &'static str {
+        "slow-panic"
+    }
+    fn methods(&self) -> Vec<String> {
+        vec!["write".into()]
+    }
+    fn mutating(&self, _m: &str) -> bool {
+        true
+    }
+    fn invoke(&mut self, _o: u64, _call: &Call) -> active_rpc::Result<Response> {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        self.effects.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        panic!("the provider applied its effect, overran, and panicked");
+    }
+}
+
+#[test]
+fn mutating_provider_that_returns_budget_exceeded_pre_effect_after_overrunning_is_refused_not_withheld(
+) {
+    // Re-review #3, finding 4: the `Err` arm must preserve a
+    // provider-authored `BudgetExceeded("wall")`. The provider spent its
+    // grant on pre-effect work and then checked the ceiling -- the exact
+    // shape the docs recommend -- so the refusal seals `Refused` and the
+    // idempotent retry is a fresh call, not a replayed withheld answer.
+    let budget = Budget {
+        max_wall_ms: 50,
+        ..Budget::default()
+    };
+    let agent = Agent::with_secret([0x77; 32]);
+    // ADR-0022: mint after enabling the mode.
+    agent.use_wall_clock(true);
+    agent.enable_receipts(true);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let provider = agent
+        .register(Box::new(SlowRefuseOnceThenWrite {
+            invocations: Arc::clone(&invocations),
+            effects: Arc::clone(&effects),
+        }))
+        .unwrap();
+    let cap = agent
+        .mint(provider, 0, CapAttrs::new(&["write"]).with_budget(budget))
+        .unwrap();
+    let lane = agent.create_lane("b", Budget::default()).unwrap();
+    let key = "one-slow-write";
+    let first = agent
+        .call_idempotent(lane, &cap, "write", vec![], key)
+        .unwrap();
+    agent.run();
+    let error = first.value().expect_err("the pre-effect wall refusal");
+    assert!(
+        matches!(error, Error::BudgetExceeded("wall")),
+        "the provider-authored wall refusal is preserved, not rewritten to withheld: {error}"
+    );
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        0,
+        "no effect landed on the refused call"
+    );
+    assert_eq!(
+        wall_dimensions(&agent),
+        vec!["wall".to_string()],
+        "the dimension survives to the event tape"
+    );
+    assert_eq!(agent.metrics().budget_exhaustions, 1);
+    let receipts = agent.receipts();
+    assert_eq!(receipts.len(), 1, "one decision, one receipt");
+    match &receipts[0].decision {
+        Decision::Refused(_) => {}
+        other => panic!("a pre-effect wall refusal was receipted as {other:?}"),
+    }
+    assert_eq!(
+        agent.remaining_calls(&cap).unwrap(),
+        9_999,
+        "the refused call still spent its queue-time call charge"
+    );
+    let second = agent
+        .call_idempotent(lane, &cap, "write", vec![], key)
+        .unwrap();
+    agent.run();
+    assert_eq!(second.value(), Ok(Value::Int(1)));
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "the retry applied the effect exactly once"
+    );
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        2,
+        "the retry was a fresh call, not a replayed withheld answer"
+    );
+    assert_eq!(
+        agent.remaining_calls(&cap).unwrap(),
+        9_998,
+        "the retry spent a second queue-time call charge"
+    );
+}
+
+#[test]
+fn mutating_provider_that_blows_its_byte_grant_is_withheld_and_counted() {
+    // Re-review #3, finding 3: the budget signal is not wall-only. A
+    // mutating provider whose answer blows the byte ceiling is withheld
+    // (round 31), but the exhaustion is still counted once, with the
+    // `byte` dimension -- or the operator's budget dashboard reads zero
+    // while calls are refused for a budget.
+    let budget = Budget {
+        max_bytes: 1_000,
+        ..Budget::default()
+    };
+    let agent = Agent::with_secret([0x77; 32]);
+    let provider = agent.register(Box::new(BigText)).unwrap();
+    let cap = agent
+        .mint(provider, 0, CapAttrs::new(&["slow"]).with_budget(budget))
+        .unwrap();
+    let lane = agent.create_lane("b", Budget::default()).unwrap();
+    let (outcome, _) = do_call(&agent, lane, &cap);
+    let error = outcome.expect_err("the 1 MiB answer ran under a 1,000-byte grant");
+    assert_eq!(
+        error.provider_code(),
+        Some("provider/reply-withheld"),
+        "the refusal is a withheld reply: {error}"
+    );
+    assert_eq!(
+        wall_dimensions(&agent),
+        vec!["byte".to_string()],
+        "the byte exhaustion reaches the event tape"
+    );
+    assert_eq!(agent.metrics().budget_exhaustions, 1);
+}
+
+#[test]
+fn wall_clock_optin_mutating_provider_that_panics_after_overrunning_is_withheld_and_counted() {
+    // Re-review #3, finding 5: the panic arm is a third arm of the
+    // backstop. A mutating provider that applied its effect, overran its
+    // grant, and then panicked is withheld (the effect may have landed),
+    // the wall exhaustion is counted once, and the idempotent retry
+    // reuses the withheld outcome instead of running the write again.
+    // The panic itself is still resumed after the batch, as before.
+    let budget = Budget {
+        max_wall_ms: 50,
+        ..Budget::default()
+    };
+    let agent = Agent::with_secret([0x77; 32]);
+    // ADR-0022: mint after enabling the mode.
+    agent.use_wall_clock(true);
+    agent.enable_receipts(true);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let provider = agent
+        .register(Box::new(SlowPanic {
+            invocations: Arc::clone(&invocations),
+            effects: Arc::clone(&effects),
+        }))
+        .unwrap();
+    let cap = agent
+        .mint(provider, 0, CapAttrs::new(&["write"]).with_budget(budget))
+        .unwrap();
+    let lane = agent.create_lane("b", Budget::default()).unwrap();
+    let key = "one-panicking-write";
+    let first = agent
+        .call_idempotent(lane, &cap, "write", vec![], key)
+        .unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.run()));
+    assert!(unwound.is_err(), "the panic must reach the caller");
+    let error = first.value().expect_err("the panicking call settles");
+    assert_eq!(
+        error.provider_code(),
+        Some("provider/reply-withheld"),
+        "the effect may have landed, so the refusal is a withheld reply: {error}"
+    );
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "the effect landed once before the panic"
+    );
+    assert_eq!(
+        wall_dimensions(&agent),
+        vec!["wall".to_string()],
+        "the wall exhaustion is counted even though the provider panicked"
+    );
+    assert_eq!(agent.metrics().budget_exhaustions, 1);
+    let receipts = agent.receipts();
+    assert_eq!(receipts.len(), 1, "one decision, one receipt");
+    match &receipts[0].decision {
+        Decision::Admitted => {}
+        other => panic!("a mutating wall overrun was receipted as {other:?}"),
+    }
+    // The idempotent retry reuses the withheld outcome: the write must
+    // not run a second time.
+    let second = agent
+        .call_idempotent(lane, &cap, "write", vec![], key)
+        .unwrap();
+    agent.run();
+    let replay_error = second.value().expect_err("the same withheld reply");
+    assert_eq!(
+        replay_error.provider_code(),
+        Some("provider/reply-withheld"),
+        "{replay_error}"
+    );
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        1,
+        "the idempotent retry re-executed the panicking provider"
+    );
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "the retry applied the effect a second time"
+    );
 }

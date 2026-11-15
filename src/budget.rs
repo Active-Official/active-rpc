@@ -4,7 +4,8 @@
 //! kernel charges calls and bytes: the request when the call is queued, the
 //! resolved arguments when a promise grows at dispatch, and the response before
 //! it is delivered. `max_wall_ms` is enforced by the adapters that can measure
-//! time (`LocalProcess` and `WasmTool` today), and by the kernel backstop in
+//! time (local process, HTTP, MCP, WASM fuel, and the domain evaluator
+//! today), and by the kernel backstop in
 //! dispatch -- but only under the ADR-0022 wall-clock opt-in
 //! (`Agent::use_wall_clock`): a provider that returns after its wall grant
 //! has expired has its result refused with `BudgetExceeded("wall")`
@@ -29,7 +30,8 @@ pub struct Budget {
     /// past a meter that only counted arguments.
     pub max_bytes: u64,
     /// Maximum wall-clock milliseconds for one call. Enforced by the
-    /// adapters that can measure time, and by the kernel backstop under
+    /// adapters that can measure time (local process, HTTP, MCP, WASM
+    /// fuel, and the domain evaluator), and by the kernel backstop under
     /// the wall-clock opt-in only; unenforced by the kernel in the
     /// default deterministic mode.
     pub max_wall_ms: u64,

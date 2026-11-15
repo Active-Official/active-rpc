@@ -7312,7 +7312,17 @@ impl Agent {
                                 )
                             }) {
                                 wall_overrun = true;
-                                if mutating {
+                                // A provider-authored `BudgetExceeded` is
+                                // preserved as-is: it is the pre-effect
+                                // answer the docs require, so it seals
+                                // `Refused` and the idempotent retry is a
+                                // fresh call (re-review #3, finding 4). A
+                                // plain error from a mutating method may
+                                // hide an effect that already landed, so
+                                // it is withheld instead.
+                                if matches!(error, Error::BudgetExceeded(_)) {
+                                    Err(error)
+                                } else if mutating {
                                     Err(Error::Provider {
                                         code: "provider/reply-withheld".to_string(),
                                     })
@@ -7331,9 +7341,34 @@ impl Agent {
                             if first_panic.is_none() {
                                 first_panic = Some(payload);
                             }
-                            Err(Error::Provider {
-                                code: "rpc/provider".to_string(),
-                            })
+                            // The panic arm is a third arm of the
+                            // backstop (re-review #3, finding 5): a
+                            // provider that applied its effect, overran
+                            // its grant, and then panicked is judged the
+                            // same way as one that returned an error.
+                            // The panic itself is still captured above
+                            // and resumed after the batch, as before;
+                            // only the job's outcome changes.
+                            if wall_start_ms.is_some_and(|start_ms| {
+                                wall_grant_exceeded(
+                                    start_ms,
+                                    wall_now_ms(),
+                                    effective_budget.max_wall_ms,
+                                )
+                            }) {
+                                wall_overrun = true;
+                                if mutating {
+                                    Err(Error::Provider {
+                                        code: "provider/reply-withheld".to_string(),
+                                    })
+                                } else {
+                                    Err(Error::BudgetExceeded("wall"))
+                                }
+                            } else {
+                                Err(Error::Provider {
+                                    code: "rpc/provider".to_string(),
+                                })
+                            }
                         }
                     }
                 }
@@ -7438,27 +7473,39 @@ impl Agent {
                 );
             let outcome = if withheld_by_code || (provider_succeeded && mutating) {
                 match outcome {
-                    Err(_) => {
+                    Err(error) => {
                         effect_withheld = true;
-                        if wall_overrun {
-                            // The wall grant was exhausted even though the
-                            // reply is withheld: the operator must still
-                            // see it in the budget counters, or a mutating
-                            // provider could overrun forever invisibly
-                            // (review finding 4). The receipt stays
-                            // `Admitted` and the promise stays withheld;
-                            // only the signal is added. Phase 3 emits the
-                            // same pair for a non-mutating refusal, so a
-                            // wall overrun is counted exactly once either
-                            // way -- and a provider that answers
-                            // `reply-withheld` on its own, with no
-                            // overrun, emits nothing here.
+                        // A budget refusal that reaches the withheld
+                        // conversion is still a budget exhaustion for
+                        // the operator: emit the signal once, with the
+                        // refusal's own dimension (re-review #3,
+                        // finding 3). The wall case can arrive here as
+                        // a withheld code (an overrun that returned a
+                        // plain error), so the flag covers it; every
+                        // other dimension arrives as `BudgetExceeded`
+                        // itself (byte/depth/shape/value_size from
+                        // egress). The receipt stays `Admitted` and
+                        // the promise stays withheld; only the signal
+                        // is added. Phase 3 emits the same pair for a
+                        // non-mutating refusal, so an exhaustion is
+                        // counted exactly once either way -- and a
+                        // provider that answers `reply-withheld` on
+                        // its own, with no overrun and no budget
+                        // refusal, emits nothing here.
+                        let dimension = if wall_overrun {
+                            Some("wall")
+                        } else if let Error::BudgetExceeded(_) = &error {
+                            Some(budget_dimension(&error))
+                        } else {
+                            None
+                        };
+                        if let Some(dimension) = dimension {
                             let mut kernel = self.cell.borrow_mut();
                             kernel.metrics.budget_exhaustions =
                                 kernel.metrics.budget_exhaustions.saturating_add(1);
                             kernel.push_event(Event::BudgetExhausted {
                                 cap: Some(job.cap),
-                                dimension: "wall".to_string(),
+                                dimension: dimension.to_string(),
                             });
                         }
                         Err(Error::Provider {
