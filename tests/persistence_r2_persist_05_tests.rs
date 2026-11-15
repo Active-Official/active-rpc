@@ -153,7 +153,9 @@ fn keyed_agent(secret: [u8; 32], key: [u8; 32]) -> (Agent, ProviderId) {
 #[cfg(feature = "test-utils")]
 fn rotated_agent(secret: [u8; 32], old: [u8; 32], new: [u8; 32]) -> (Agent, ProviderId) {
     let (agent, provider) = keyed_agent(secret, old);
-    agent.rotate_record_seal_key(new);
+    agent
+        .rotate_record_seal_key(new)
+        .expect("the first rotation opens the window");
     (agent, provider)
 }
 
@@ -303,15 +305,20 @@ fn set_record_seal_key_replaces_immediately_with_no_window() {
 fn reseal_re_signs_a_centrally_stored_record_under_the_current_key() {
     // The Agent-level re-seal for centrally stored records: the deployment
     // migrates its stored records without waiting for a restore, and the
-    // re-sealed record restores after the previous key is retired.
+    // re-sealed record restores after the previous key is retired. The
+    // migration runs on the kernel that exported the record: the re-seal
+    // witness is that kernel's outstanding pin for the id (R2-PERSIST-05
+    // rework) — a kernel that never exported the record holds no pin for
+    // it, so the same record is refused there.
     let secret = [0x78; 32];
     let key_old = [0x98; 32];
     let key_new = [0x99; 32];
     let key_foreign = [0x9b; 32];
     let (a, pa) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
-    let (b, _pb) = rotated_agent(secret, key_old, key_new);
-    let resealed = b
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    let resealed = a
         .reseal_capability_record(&record)
         .expect("a deployment-sealed record re-seals");
     assert!(
@@ -329,8 +336,19 @@ fn reseal_re_signs_a_centrally_stored_record_under_the_current_key() {
     assert_eq!(resealed.provider, record.provider);
     assert_eq!(resealed.methods, record.methods);
     assert_ne!(resealed.seal, record.seal, "the seal itself changed");
+    // A kernel that never exported the record holds no pin for it, so the
+    // same record is refused there — the witness, from the other side.
+    let (b, _pb) = rotated_agent(secret, key_old, key_new);
+    let refused = b.reseal_capability_record(&record);
+    assert!(refused.is_err(), "a non-exporting kernel must not re-seal");
+    assert_eq!(
+        refused
+            .expect_err("a non-exporting kernel must not re-seal")
+            .code(),
+        "rpc/persistence"
+    );
     // The re-sealed record restores on an agent that never held the old key.
-    b.retire_previous_record_seal_key();
+    a.retire_previous_record_seal_key();
     let (c, _pc) = keyed_agent(secret, key_new);
     let owner = admitted(b"durable-owner");
     let restored = c
@@ -341,7 +359,7 @@ fn reseal_re_signs_a_centrally_stored_record_under_the_current_key() {
     // with no seal at all.
     let mut forged = record.clone();
     forged.seal_with(&key_foreign);
-    let refused = b.reseal_capability_record(&forged);
+    let refused = a.reseal_capability_record(&forged);
     assert!(refused.is_err(), "a foreign-sealed record is refused");
     assert_eq!(
         refused
@@ -351,7 +369,7 @@ fn reseal_re_signs_a_centrally_stored_record_under_the_current_key() {
     );
     let mut unsealed = record.clone();
     unsealed.seal = None;
-    let refused = b.reseal_capability_record(&unsealed);
+    let refused = a.reseal_capability_record(&unsealed);
     assert!(refused.is_err(), "an unsealed record is refused");
     // No key configured, no re-seal.
     let naked = Agent::with_secret(secret);
@@ -372,12 +390,15 @@ fn a_restored_grant_cannot_be_re_exported_but_the_resealed_record_restores_after
     let key_new = [0x99; 32];
     let (a, pa) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
-    let (b, _pb) = rotated_agent(secret, key_old, key_new);
+    // The migration runs on the kernel that exported the record (see the
+    // re-seal test above): the witness is that kernel's outstanding pin.
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
     // The centrally stored record migrates first, and restores after retire.
-    let resealed = b
+    let resealed = a
         .reseal_capability_record(&record)
         .expect("the stored record re-seals");
-    b.retire_previous_record_seal_key();
+    a.retire_previous_record_seal_key();
     let (c, _pc) = keyed_agent(secret, key_new);
     let owner = admitted(b"durable-owner");
     let migrated = c
@@ -485,5 +506,369 @@ fn the_window_is_visible_and_the_outstanding_population_is_enumerable() {
     assert!(
         !b.has_previous_record_seal_key(),
         "the retire closes the window"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn reseal_refuses_a_tombstoned_record_and_a_record_this_kernel_never_issued() {
+    // #1 HIGH (rework): the re-seal is a witnessed operation now. A seal
+    // under the previous key is not enough: the id must be an outstanding
+    // export of this kernel, and it must not be tombstoned.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    // (a) A tombstoned id is refused with rpc/revoked. The seal verifies
+    // under the previous key, and tombstoning released the pin, so the
+    // tombstone check must come before the witness to report the right code.
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    a.tombstone_record(record.record_id)
+        .expect("tombstone the genuine id");
+    assert!(a.record_is_tombstoned(&record.record_id));
+    let refused = a.reseal_capability_record(&record);
+    assert!(refused.is_err(), "a tombstoned record must not re-seal");
+    assert_eq!(
+        refused
+            .expect_err("a tombstoned record must not re-seal")
+            .code(),
+        "rpc/revoked",
+        "the refusal is the revocation refusal, not another class"
+    );
+    // (b) A tombstoned ANCESTOR is refused the same way: the laundering
+    // hole is identical for a record whose subtree was killed. The pin is
+    // still held here, so only the ancestor check can refuse it.
+    let (c, pc) = keyed_agent(secret, key_old);
+    let record_c = export_one(&c, pc);
+    c.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    let ancestor = [0x77; 32];
+    let mut descendant = record_c.clone();
+    descendant.ancestor_record_ids = vec![ancestor];
+    descendant.seal_with(&key_old);
+    assert!(
+        descendant.seal_is_valid(&key_old),
+        "the forged ancestry seals under the old key"
+    );
+    c.tombstone_record(ancestor)
+        .expect("tombstone the ancestor id");
+    let refused = c.reseal_capability_record(&descendant);
+    assert!(
+        refused.is_err(),
+        "a record under a tombstoned ancestor must not re-seal"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record under a tombstoned ancestor must not re-seal")
+            .code(),
+        "rpc/revoked"
+    );
+    // (c) An id this deployment never issued is refused — even though its
+    // seal verifies under the previous key. This is the reviewer's forgery:
+    // fields of the attacker's choosing, sealed with the replaced key.
+    let (e, pe) = keyed_agent(secret, key_old);
+    let genuine_e = export_one(&e, pe);
+    let (f, _pf) = rotated_agent(secret, key_old, key_new);
+    let mut forged = genuine_e.clone();
+    forged.record_id = [0x42; 32];
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "the forgery seals under the old key"
+    );
+    let refused = f.reseal_capability_record(&forged);
+    assert!(refused.is_err(), "a never-issued id must not re-seal");
+    assert_eq!(
+        refused
+            .expect_err("a never-issued id must not re-seal")
+            .code(),
+        "rpc/persistence"
+    );
+    // (d) And the forgery never becomes a current-key credential: on a
+    // kernel that only ever knew the new key, after the retire, it is
+    // refused — the laundered-restore step of the reviewer's probe cannot
+    // be reached any more.
+    f.retire_previous_record_seal_key();
+    let (g, _pg) = keyed_agent(secret, key_new);
+    let owner = admitted(b"durable-owner");
+    let refused = g.restore_capability_in_process_only(&forged, &owner);
+    assert!(
+        refused.is_err(),
+        "the forgery is refused on a K1-only kernel"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the forgery is refused on a K1-only kernel")
+            .code(),
+        "rpc/persistence"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn reseal_refuses_when_durable_capabilities_are_disabled() {
+    // #1(c) (rework): the durable gate, for symmetry with export/restore.
+    // The control re-seals first — the pin witness passes — so the only
+    // change when the gate goes off is the gate itself.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    a.reseal_capability_record(&record)
+        .expect("the genuine record re-seals with the gate on");
+    a.set_durable_capabilities(false);
+    let refused = a.reseal_capability_record(&record);
+    assert!(
+        refused.is_err(),
+        "re-seal with durable capabilities disabled is refused"
+    );
+    assert_eq!(
+        refused
+            .expect_err("re-seal with durable capabilities disabled is refused")
+            .code(),
+        "rpc/persistence"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_second_rotation_is_refused_and_the_first_window_survives() {
+    // #2 MEDIUM (rework): the window is one-deep. A second rotation while
+    // a window is open is refused — it must not silently discard the
+    // un-retired previous key and strand its population.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let key_third = [0x9a; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let (b, _pb) = rotated_agent(secret, key_old, key_new);
+    let refused = b.rotate_record_seal_key(key_third);
+    assert!(
+        refused.is_err(),
+        "a second rotation while a window is open is refused"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a second rotation while a window is open is refused")
+            .code(),
+        "rpc/persistence"
+    );
+    // The first window survives the refused rotation: the flag still names
+    // a window, and the K0 record still restores under it.
+    assert!(
+        b.has_previous_record_seal_key(),
+        "the refused rotation leaves the window open"
+    );
+    let owner = admitted(b"durable-owner");
+    let restored = b
+        .restore_capability_in_process_only(&record, &owner)
+        .expect("the K0 record still restores after the refused second rotation");
+    assert!(call_ok(&b, &restored, b"durable-owner"));
+    // And the window still closes the normal way: retire, then rotate.
+    b.retire_previous_record_seal_key();
+    assert!(
+        !b.has_previous_record_seal_key(),
+        "the retire closes the window"
+    );
+    b.rotate_record_seal_key(key_third)
+        .expect("rotating after the retire opens a new window");
+    assert!(
+        b.has_previous_record_seal_key(),
+        "the new rotation opens a new window"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn rotating_before_any_key_is_set_opens_no_window() {
+    // #2 (rework), documented but unpinned: rotating before any key is set
+    // only sets the new key; the previous key stays unset.
+    let secret = [0x78; 32];
+    let key_new = [0x99; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent
+        .rotate_record_seal_key(key_new)
+        .expect("the first rotation sets the key");
+    assert!(
+        !agent.has_previous_record_seal_key(),
+        "no window opens before any key is set"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_rotation_window_transitions_are_on_the_tape() {
+    // #4 LOW (rework): rotate and retire are transitions, and the tape
+    // shows them — a transition carries no key material and no key
+    // fingerprint.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let (agent, _provider) = keyed_agent(secret, key_old);
+    agent
+        .rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    assert_eq!(
+        agent
+            .events()
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRotated))
+            .count(),
+        1,
+        "one rotation is one transition on the tape"
+    );
+    agent.retire_previous_record_seal_key();
+    assert_eq!(
+        agent
+            .events()
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        1,
+        "one retire is one transition on the tape"
+    );
+    // Retiring with no window open is a no-op — and a no-op emits nothing.
+    agent.retire_previous_record_seal_key();
+    assert_eq!(
+        agent
+            .events()
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        1,
+        "a no-op retire emits no second transition"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_tombstoned_previous_key_record_is_refused_as_revoked_with_no_migration_event() {
+    // Regression (review, Suspicions #4): a tombstoned record sealed under
+    // the previous key is refused with rpc/revoked, and the refusal emits
+    // NO migration event — the operator's retirement criterion assumes the
+    // event means "restored".
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let (b, _pb) = rotated_agent(secret, key_old, key_new);
+    b.tombstone_record(record.record_id)
+        .expect("tombstone the id");
+    let owner = admitted(b"durable-owner");
+    let refused = b.restore_capability_in_process_only(&record, &owner);
+    assert!(refused.is_err(), "a tombstoned record is refused");
+    assert_eq!(
+        refused.expect_err("a tombstoned record is refused").code(),
+        "rpc/revoked"
+    );
+    let events = b.events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::CapRestoredUnderPreviousSealKey(_))),
+        "a refused restore emits no migration event: {events:?}"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_previous_key_record_bound_to_another_peer_is_refused_as_identity() {
+    // Regression (review, Suspicions #4): the window must not weaken the
+    // binding check — a previous-key record bound to a different peer is
+    // refused with rpc/identity, and emits no migration event.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let (b, _pb) = rotated_agent(secret, key_old, key_new);
+    let other = admitted(b"another-peer");
+    let refused = b.restore_capability_in_process_only(&record, &other);
+    assert!(
+        refused.is_err(),
+        "a record bound to another peer is refused"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record bound to another peer is refused")
+            .code(),
+        "rpc/identity"
+    );
+    let events = b.events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::CapRestoredUnderPreviousSealKey(_))),
+        "a refused restore emits no migration event: {events:?}"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_current_key_restore_while_a_window_is_open_emits_no_migration_event() {
+    // Regression (review, Suspicions #4): a restore under the CURRENT key
+    // while a window is open emits no migration event. The existing test
+    // pins this on a kernel with NO window; this pins the
+    // `!sealed_under_current` short-circuit with the window open.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let (b, pb) = rotated_agent(secret, key_old, key_new);
+    assert!(
+        b.has_previous_record_seal_key(),
+        "the window is open for this restore"
+    );
+    let record = export_one(&b, pb);
+    assert!(
+        record.seal_is_valid(&key_new),
+        "a post-rotation export seals under the new key"
+    );
+    let owner = admitted(b"durable-owner");
+    let restored = b
+        .restore_capability_in_process_only(&record, &owner)
+        .expect("a current-key record restores while a window is open");
+    assert!(call_ok(&b, &restored, b"durable-owner"));
+    let events = b.events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::CapRestoredUnderPreviousSealKey(_))),
+        "a current-key restore emits no migration event even while a window is open: {events:?}"
+    );
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn reseal_refuses_an_old_key_record_after_retire() {
+    // Regression (review, Suspicions #4): `reseal_capability_record`
+    // refuses an old-key record AFTER `retire` — only the foreign-key and
+    // unsealed cases were tested before.
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let key_new = [0x99; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    a.retire_previous_record_seal_key();
+    assert!(
+        !a.has_previous_record_seal_key(),
+        "the retire closes the window"
+    );
+    let refused = a.reseal_capability_record(&record);
+    assert!(refused.is_err(), "re-seal after the retire is refused");
+    assert_eq!(
+        refused
+            .expect_err("re-seal after the retire is refused")
+            .code(),
+        "rpc/persistence"
     );
 }

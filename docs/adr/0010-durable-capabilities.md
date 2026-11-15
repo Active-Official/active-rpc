@@ -63,7 +63,7 @@ Two fields make the record a credential rather than a suggestion:
   is constant-time. The key must be deployment-provided: a per-process kernel
   secret cannot verify a record written by another process.
 
-- **Rotation (R2-PERSIST-05).** A deployment rotates its seal key with
+- **Seal-key rotation (R2-PERSIST-05).** A deployment rotates its seal key with
   `Agent::rotate_record_seal_key`, which keeps the old key as an accepted
   verifier until the operator retires it with
   `Agent::retire_previous_record_seal_key`. Records sealed under either key
@@ -75,7 +75,18 @@ Two fields make the record a credential rather than a suggestion:
   window is bounded by the explicit retire call, not by a clock — the
   kernel stays deterministic — and `Agent::set_record_seal_key` still
   replaces immediately with no window, which is the emergency answer to a
-  compromised key.
+  compromised key. The window is one-deep (rework 2026-11-15): a second
+  rotation while a window is open is refused, so the replaced key is never
+  silently discarded with its population still outstanding. Re-sealing is
+  a witnessed operation: it re-signs only a record this kernel exported
+  and still holds a pin for, refuses a tombstoned id (its own or a sealed
+  ancestor's), and requires durable capabilities to be enabled — so a
+  forged previous-key record cannot be carried past the retire under the
+  current key. Rotating and retiring emit `Event::RecordSealKeyRotated`
+  and `Event::RecordSealKeyRetired`, so the window's open and close are
+  on the tape. Retired key bytes are dropped, not zeroized (the crate
+  carries no zeroize dependency); a holder of the `Agent` is trusted
+  code, so this is a documented residual.
 
 ### Restore
 
@@ -180,7 +191,7 @@ Export is a transfer, not a copy, and the kernel treats it as one:
   deployment reaps only once every peer's clock has passed the deadline (or
   runs its kernels in wall-clock mode, where the deadline is
   deployment-global) — and rotates before it reaps, so a reaped record
-  cannot escape the rotation's tombstones (review #4);
+  cannot escape the peer rotation's tombstones (review #4);
 - a refusal that happens before a record is handed out (an empty path scope, no
   seal key, an unbound capability) costs nothing: the grant is not reserved and
   the id is not consumed;
@@ -232,7 +243,7 @@ to restore anything it could not replay (R-12 round 15, L3). A record whose
 deadline has passed is refused, and so is one whose clock mode differs from the
 restoring kernel's (ADR-0015).
 
-A rotation (`reintroduce_to`) retires the **unrestored** records exported from
+A peer rotation (`reintroduce_to`) retires the **unrestored** records exported from
 the rotated subtree by tombstoning their ids in memory; the ids are discoverable
 with `record_is_tombstoned`. A record already restored has no pin, carries the
 same id and survives the rotation as a minted capability; it can only be
@@ -242,7 +253,10 @@ a record id, a deployment that keeps a persistent kill list must re-check its
 stored records against `record_is_tombstoned` after a successful rotation (or
 replay the rotation's ids from its own copy) before it restores anything:
 otherwise a restart forgets a kill that the rotation only recorded in memory
-(R-12 round 15, L2).
+(R-12 round 15, L2). Contrast with seal-key rotation (above): a peer rotation
+tombstones unrestored records, while a seal-key rotation keeps them restorable
+under the replaced key until the operator retires it — the two "rotations"
+move in opposite directions, and the names must not be interchanged.
 
 Restores have the same cross-process limit. In one process a tombstone reaches a
 record exported through a restored copy by walking the retained record-id index

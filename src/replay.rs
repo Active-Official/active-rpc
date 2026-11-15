@@ -1204,6 +1204,14 @@ fn trace_of(event: &Event, ordinals: &mut BTreeMap<CapId, u32>) -> Trace {
             event: "cap.restored-under-previous-seal-key".into(),
             cap: ordinal(*cap),
         },
+        Event::RecordSealKeyRotated => Trace {
+            event: "cap.record-seal-key-rotated".into(),
+            cap: None,
+        },
+        Event::RecordSealKeyRetired => Trace {
+            event: "cap.record-seal-key-retired".into(),
+            cap: None,
+        },
         Event::CapRecordOrphaned(cap) => Trace {
             event: "cap.record-orphaned".into(),
             cap: ordinal(*cap),

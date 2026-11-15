@@ -82,6 +82,9 @@ represent is labelled, never dropped silently and never refused.
 | `cap.expired` | `cap` | a capability's TTL elapsed and it was refused like a revocation |
 | `cap.exported` | `cap` | a durable capability was exported as a sealed record |
 | `cap.restored` | `cap` | a sealed durable record was restored as a live capability (paired with `cap.minted`) |
+| `cap.restored-under-previous-seal-key` | `cap` | a sealed record restored under the key a rotation replaced (R2-PERSIST-05); the operator watches this event drain before retiring that key |
+| `cap.record-seal-key-rotated` | — | the record seal key was rotated; the replaced key stays an accepted verifier until it is retired |
+| `cap.record-seal-key-retired` | — | the previous record seal key was retired; the rotation window is closed |
 | `cap.record-orphaned` | `cap` | the last handle of an exported durable capability was dropped: the record is still restorable as far as this kernel knows, and its object stays pinned until the record is restored, tombstoned (by a revoke, a kill switch or a rotation away from the bound peer), or its deadline passes and the exporter reaps it; when the last pin and live capability are gone, the provider reclaims the object. A record restored on another kernel is spent, not restorable — the exporter learns that only by reaping from the shared store, so until it reaps the event still reports the record as restorable (R2-PERSIST-02 review #10) |
 | `cap.rebound` | `cap`, `identity` | a capability was rebound from one authenticated peer to another (`from->to` fingerprints) |
 | `cap.rotation-carried` | `cap`, `detail` | a rotation carried the peer's own work to the successor certificate; `detail` is `jobs N promises N claims N`, so a rotation that moved a peer's answers is distinguishable from one that moved none |

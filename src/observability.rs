@@ -44,6 +44,9 @@ pub const EVENT_NAMES: &[&str] = &[
     "cap.expired",
     "cap.exported",
     "cap.restored",
+    "cap.restored-under-previous-seal-key",
+    "cap.record-seal-key-rotated",
+    "cap.record-seal-key-retired",
     "cap.record-orphaned",
     "cap.rebound",
     "cap.rotation-carried",
@@ -66,6 +69,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "channel.destroyed",
     "budget.exhausted",
     "receipts.dropped",
+    "receipts.disabled",
+    "receipts.enabled",
     "provider.panicked",
     "tool.refused",
 ];
@@ -256,6 +261,12 @@ pub fn project(event: &Event, sequence: u64) -> TraceEvent {
         Event::CapRestoredUnderPreviousSealKey(cap) => {
             trace.event = "cap.restored-under-previous-seal-key";
             trace.cap = Some(cap.correlation_id());
+        }
+        Event::RecordSealKeyRotated => {
+            trace.event = "cap.record-seal-key-rotated";
+        }
+        Event::RecordSealKeyRetired => {
+            trace.event = "cap.record-seal-key-retired";
         }
         Event::CapRecordOrphaned(cap) => {
             trace.event = "cap.record-orphaned";

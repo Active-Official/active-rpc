@@ -343,6 +343,23 @@ pub enum Event {
     /// [`Agent::retire_previous_record_seal_key`] once this event stops
     /// appearing (R2-PERSIST-05).
     CapRestoredUnderPreviousSealKey(CapId),
+    /// The record seal key was rotated: the replaced key stays an accepted
+    /// verifier until the operator retires it (R2-PERSIST-05 rework).
+    ///
+    /// A transition, not a capability event: it carries no capability id,
+    /// no key material, and no key fingerprint — only the fact that the
+    /// window opened. The operator reads it beside
+    /// [`Event::CapRestoredUnderPreviousSealKey`] to know which key a
+    /// migration drain belongs to.
+    RecordSealKeyRotated,
+    /// The previous record seal key was retired: the rotation window is
+    /// closed (R2-PERSIST-05 rework).
+    ///
+    /// A transition, like `RecordSealKeyRotated`: no capability id, no key
+    /// material, no key fingerprint. Emitted only when a window was
+    /// actually open; retiring with no window open is a no-op and emits
+    /// nothing.
+    RecordSealKeyRetired,
     /// A capability bound to one peer was rebound to its rotated successor.
     CapRebound {
         /// Capability whose binding moved.
@@ -547,6 +564,128 @@ pub enum Event {
         /// Stable reason string; never contains argument values.
         reason: String,
     },
+}
+
+impl Event {
+    /// One of every [`Event`] variant, for the schema tests.
+    ///
+    /// The observability guard (`tests/observability_tests.rs`) projects
+    /// these through [`crate::observability::project`] and asserts the
+    /// projected names are exactly [`crate::observability::EVENT_NAMES`]
+    /// and exactly the spec table — so a variant missing from this list
+    /// is a variant the guard cannot see (R2-PERSIST-05 rework: the
+    /// migration event was projected and emitted but in none of the three
+    /// lists, and the old size-equality guard passed anyway). Adding a
+    /// variant is a code + doc + test change in one commit (ADR-0014
+    /// rule 4): add it here, in `project`, in `replay::trace_of`, in
+    /// `EVENT_NAMES`, in `docs/spec/observability.md`, and in the control
+    /// plane's `event_from_kernel`. `project` and `trace_of` are
+    /// exhaustive matches with no wildcard, so the compiler forces their
+    /// arms; this list is the single source the test enumerates from,
+    /// kept beside the enum so the edit that adds a variant sees it.
+    pub fn all_variants(cap: CapId) -> Vec<Event> {
+        let lane = LaneId(3);
+        let channel = ChannelId(2);
+        vec![
+            Event::CapMinted {
+                cap,
+                provider: ProviderId(1),
+            },
+            Event::IntroSkipped {
+                provider: ProviderId(1),
+                reason: "test".to_string(),
+            },
+            Event::CapRetained(cap),
+            Event::CapReleased(cap),
+            Event::CapDropped(cap),
+            Event::CapRevoked(cap),
+            Event::CapExpired(cap),
+            Event::CapExported(cap),
+            Event::CapRestored(cap),
+            Event::CapRestoredUnderPreviousSealKey(cap),
+            Event::RecordSealKeyRotated,
+            Event::RecordSealKeyRetired,
+            Event::CapRecordOrphaned(cap),
+            Event::RotationCarried {
+                cap,
+                jobs: 1,
+                promises: 1,
+                claims: 0,
+            },
+            Event::CapRebound {
+                cap,
+                from: [0x22; 32],
+                to: [0x33; 32],
+            },
+            Event::CapIntroduced {
+                cap,
+                fingerprint: [0x11; 32],
+            },
+            Event::CapTransferred { cap, channel },
+            Event::LaneCreated(lane),
+            Event::LaneDestroyed { lane, jobs: 3 },
+            Event::CallQueued {
+                job: 9,
+                lane,
+                cap,
+                method: "echo".to_string(),
+                args_bytes: 4,
+                caller: None,
+            },
+            Event::CallRefused {
+                lane,
+                cap: Some(cap),
+                code: "rpc/method-not-granted".to_string(),
+                method: Some("nope".to_string()),
+            },
+            Event::BatchDispatched {
+                provider: ProviderId(1),
+                jobs: 2,
+                lane_count: 1,
+            },
+            Event::JobCompleted {
+                job: 9,
+                lane,
+                method: "echo".to_string(),
+            },
+            Event::PromiseResolved(PromiseId(5)),
+            Event::PromiseRejected {
+                promise: PromiseId(6),
+                code: "rpc/budget-exceeded".to_string(),
+            },
+            Event::ChannelSend {
+                channel,
+                sequence: 1,
+            },
+            Event::ChannelRecv {
+                channel,
+                sequence: 1,
+            },
+            Event::ChannelCreated(channel),
+            Event::ChannelSubscribed { lane, channel },
+            Event::ChannelUnsubscribed { lane, channel },
+            Event::ChannelClosed(channel),
+            Event::ChannelDestroyed {
+                channel,
+                dropped: 2,
+            },
+            Event::BudgetExhausted {
+                cap: Some(cap),
+                dimension: "call".to_string(),
+            },
+            Event::ReceiptsDropped { count: 1 },
+            Event::ReceiptsDisabled { count: 1 },
+            Event::ReceiptsEnabled,
+            Event::ProviderPanicked {
+                provider: ProviderId(1),
+                phase: "invoke".to_string(),
+            },
+            Event::ToolRefused {
+                cap,
+                reason: "tool not allowed".to_string(),
+            },
+        ]
+    }
 }
 
 /// Point-in-time kernel counters for operators and metrics exporters.
@@ -823,7 +962,10 @@ pub struct Kernel {
     /// (R2-PERSIST-05). A record that verifies under this key restores and
     /// emits [`Event::CapRestoredUnderPreviousSealKey`], so the operator can
     /// see the migration draining. [`Agent::set_record_seal_key`] clears this:
-    /// it is the immediate replacement, with no window.
+    /// it is the immediate replacement, with no window. The window is
+    /// one-deep: [`Agent::rotate_record_seal_key`] refuses while this is set,
+    /// so a second rotation can never silently replace it (R2-PERSIST-05
+    /// rework).
     previous_record_key: Option<[u8; 32]>,
     /// Record ids tombstoned by a revocation.
     revoked_records: BTreeSet<[u8; 32]>,
@@ -1702,7 +1844,9 @@ impl Agent {
     /// this call on. That is the emergency answer to a compromised key. A
     /// deployment that must keep outstanding records working while it
     /// migrates uses [`Agent::rotate_record_seal_key`] instead
-    /// (R2-PERSIST-05).
+    /// (R2-PERSIST-05). The cleared previous key's bytes are dropped, not
+    /// zeroized — the residual documented on
+    /// [`Agent::retire_previous_record_seal_key`].
     pub fn set_record_seal_key(&self, key: [u8; 32]) {
         let mut kernel = self.cell.borrow_mut();
         kernel.record_key = Some(key);
@@ -1741,10 +1885,24 @@ impl Agent {
     ///
     /// Rotating before any key is set only sets the new key; the previous key
     /// stays unset.
-    pub fn rotate_record_seal_key(&self, key: [u8; 32]) {
+    ///
+    /// The window is one-deep (R2-PERSIST-05 rework): rotating while a window
+    /// is open is refused with `rpc/persistence`, so a second rotation can
+    /// never silently discard the un-retired previous key and strand its
+    /// population while `has_previous_record_seal_key` still reports a
+    /// window. The operator retires the previous key first, then rotates.
+    /// A successful rotation emits [`Event::RecordSealKeyRotated`].
+    pub fn rotate_record_seal_key(&self, key: [u8; 32]) -> Result<()> {
         let mut kernel = self.cell.borrow_mut();
+        if kernel.previous_record_key.is_some() {
+            return Err(Error::persistence(
+                "a rotation window is already open; retire the previous seal key first",
+            ));
+        }
         kernel.previous_record_key = kernel.record_key;
         kernel.record_key = Some(key);
+        kernel.push_event(Event::RecordSealKeyRotated);
+        Ok(())
     }
 
     /// Retire the previous seal key, closing the rotation window.
@@ -1753,9 +1911,18 @@ impl Agent {
     /// it is only called once the migration has drained — when
     /// [`Event::CapRestoredUnderPreviousSealKey`] has stopped appearing and
     /// centrally stored records have been re-sealed. Retiring with no window
-    /// open is a no-op.
+    /// open is a no-op. A retire that closes a window emits
+    /// [`Event::RecordSealKeyRetired`]; a no-op emits nothing.
+    ///
+    /// The retired bytes are dropped, not zeroized: the crate carries no
+    /// zeroize dependency (and forbids `unsafe`), so a retired key's bytes
+    /// stay in freed memory until reused. A holder of the `Agent` is
+    /// trusted code, so this is a documented residual, not a boundary.
     pub fn retire_previous_record_seal_key(&self) {
-        self.cell.borrow_mut().previous_record_key = None;
+        let mut kernel = self.cell.borrow_mut();
+        if kernel.previous_record_key.take().is_some() {
+            kernel.push_event(Event::RecordSealKeyRetired);
+        }
     }
 
     /// True while a rotation window is open: a previous seal key is still
@@ -2105,17 +2272,39 @@ impl Agent {
     /// rotation by re-sealing each one, instead of waiting for its peer to
     /// restore and re-export: the returned record carries every field of the
     /// input, sealed under the current key, so it restores after the previous
-    /// key is retired. The input must verify under the current key or the
-    /// previous key (while its window is open); a record sealed under any
-    /// other key — edited, fabricated, or from another deployment — is
-    /// refused, and a record with no seal at all is refused. Re-sealing
-    /// creates no authority of its own: it does not mint, claim, or revive
-    /// anything, so a re-sealed tombstoned or expired record is still refused
-    /// at restore, exactly as the input would be.
+    /// key is retired.
+    ///
+    /// Re-sealing moves a record's signature from the previous key to the
+    /// current key, and a seal alone proves only that the old key signed
+    /// these fields — the old key is the key being retired. So the seal is
+    /// not the gate; the witness is (R2-PERSIST-05 rework). The input is
+    /// re-sealed only when all of these hold: durable capabilities are
+    /// enabled; the seal verifies under the current key or the previous key
+    /// (while its window is open); the record id — or any sealed ancestor's
+    /// id — was never tombstoned, so a re-sealed record cannot outlive a
+    /// revocation or a retire; and this kernel still holds an export pin
+    /// for the id, which is exactly the centrally stored population the
+    /// re-seal exists for: a record this kernel exported and that is still
+    /// outstanding (not restored, tombstoned, or reaped). A record sealed
+    /// under any other key — edited, fabricated, or from another
+    /// deployment — is refused, and a record with no seal at all is
+    /// refused, as is a record this kernel never issued, even when its seal
+    /// verifies under the previous key. Re-sealing does not mint or claim:
+    /// a re-sealed expired record is still refused at restore, exactly as
+    /// the input would be.
+    ///
+    /// Run the migration on the kernel that exported the record: pins are
+    /// per-kernel and in-memory, like the keys themselves, and a restart
+    /// forgets them as it forgets the window.
     pub fn reseal_capability_record(
         &self,
         record: &crate::persistence::CapabilityRecord,
     ) -> Result<crate::persistence::CapabilityRecord> {
+        if !self.durable_capabilities_allowed() {
+            return Err(Error::persistence(
+                "durable capabilities are not enabled for this agent",
+            ));
+        }
         let key = self
             .record_key()
             .ok_or_else(|| Error::persistence("no record seal key is configured"))?;
@@ -2127,6 +2316,35 @@ impl Agent {
             return Err(Error::persistence(
                 "the record is not sealed by this deployment",
             ));
+        }
+        // The tombstone check comes before the witness: tombstoning releases
+        // the pin, so a tombstoned record would fail the witness with the
+        // wrong code. The seal stays first — an unsealed record must not be
+        // able to probe the tombstone set — and the refusal matches the
+        // restore's, own id and sealed ancestors alike (RPC-01).
+        {
+            let kernel = self.cell.borrow();
+            if kernel.revoked_records.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
+            if let Some(tombstoned) = record
+                .ancestor_record_ids
+                .iter()
+                .find(|id| kernel.revoked_records.contains(*id))
+            {
+                return Err(Error::Revoked(record_token(tombstoned)));
+            }
+            // The witness (R2-PERSIST-05 rework): the pin is the kernel's own
+            // record that this id is an outstanding export of this kernel.
+            // A forged id this deployment never issued has no pin, and a
+            // spent record's pin was released on restore — so neither can be
+            // carried past the retire under the current key. `consumed_records`
+            // would not do: it is insert-only and still names spent records.
+            if !kernel.record_pins.contains_key(&record.record_id) {
+                return Err(Error::persistence(
+                    "the record is not an outstanding record issued by this kernel",
+                ));
+            }
         }
         let mut resealed = record.clone();
         resealed.seal_with(&key);
@@ -2223,11 +2441,18 @@ impl Agent {
         // under the previous key still verifies while its rotation window is
         // open (R2-PERSIST-05): the current key is tried first, and the
         // previous key only when the current one does not verify, so a record
-        // sealed under the current key pays no second check. Which key
-        // verified is observable anyway — the restore succeeds or fails, and
+        // sealed under the current key pays no second check. For a restore
+        // that succeeds, which key verified is already named by the event —
         // a restore under the previous key emits
-        // `Event::CapRestoredUnderPreviousSealKey` — so the short-circuit
-        // reveals nothing the event does not already name.
+        // `Event::CapRestoredUnderPreviousSealKey` beside `CapRestored` —
+        // so the short-circuit reveals nothing the event does not already
+        // name. That is the whole claim: a restore refused after the seal
+        // still takes one constant-time MAC for current-key material and
+        // two for previous-key material, so an in-process holder of several
+        // candidate keys can tell them apart by timing (a local-only
+        // residual, not a wire signal). The peer-free seal oracle
+        // `reseal_capability_record` used to be is closed the same way:
+        // re-sealing is a witnessed operation now, not a bare seal check.
         let sealed_under_current = record.seal_is_valid(&key);
         let verified_under_previous = !sealed_under_current
             && self

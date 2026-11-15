@@ -1389,6 +1389,25 @@ impl PlaneCore {
                 detail: format!("job {job} completed"),
                 ..base
             },
+            Event::CapRestoredUnderPreviousSealKey(cap) => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: "sealed record restored under the previous seal key; the migration is still draining".into(),
+                ..base
+            },
+            Event::RecordSealKeyRotated => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                detail: "record seal key rotated; the replaced key stays accepted until it is retired".into(),
+                ..base
+            },
+            Event::RecordSealKeyRetired => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                detail: "previous record seal key retired; the rotation window is closed".into(),
+                ..base
+            },
             Event::CapRetained(cap) | Event::CapReleased(cap) | Event::CapDropped(cap) => UiEvent {
                 category: category_for("cap_lifecycle").into(),
                 kind: "cap_lifecycle".into(),
@@ -1416,6 +1435,18 @@ impl PlaneCore {
                 category: category_for("cap_lifecycle").into(),
                 kind: "receipts_dropped".into(),
                 detail: format!("{count} receipt(s) dropped in total (evicted or cleared)"),
+                ..base
+            },
+            Event::ReceiptsDisabled { count } => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "receipts_disabled".into(),
+                detail: format!("receipt recording disabled; {count} receipt(s) dropped in total"),
+                ..base
+            },
+            Event::ReceiptsEnabled => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "receipts_enabled".into(),
+                detail: "receipt recording enabled again".into(),
                 ..base
             },
             // `Event` is `#[non_exhaustive]`: a variant this build does not know

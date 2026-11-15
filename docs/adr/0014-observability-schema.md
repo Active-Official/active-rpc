@@ -64,6 +64,21 @@ It carries only the correlation id, like every other capability event.
 The name is additive: no field was renamed or removed, so the schema
 version does not move.
 
+## Addendum (2026-11-15): the closed set is variant-exhaustive (rework)
+
+The migration event above was projected and emitted but listed in none of
+`EVENT_NAMES`, the spec table, or the test fixture — and the guard compared
+two hand-maintained lists of equal size (33/33), so it passed while the
+closed set was wrong. `receipts.disabled` and `receipts.enabled` were
+already missing the same way. The set now lists every name `project`
+emits, including those three and the two seal-key transition events
+(`cap.record-seal-key-rotated`, `cap.record-seal-key-retired`), and the
+test enumerates from `Event::all_variants` beside the enum and asserts
+full set equality against `EVENT_NAMES` and the spec table, so size
+equality can never be the guard again. The schema version still does not
+move: the names are additive, and the set is now actually closed, which
+is what the "version does not move" claim above assumed.
+
 ## Consequences
 
 - A support bundle, a CI log and a dashboard are safe to share by default. That

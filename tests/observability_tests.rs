@@ -7,9 +7,7 @@ use active_rpc::observability::{
 use active_rpc::value::{Arg, Call, Response, Value};
 #[cfg(feature = "test-utils")]
 use active_rpc::PeerIdentity;
-use active_rpc::{
-    Agent, Budget, CapId, ChannelId, Event, IdentityPolicy, LaneId, PromiseId, Provider, ProviderId,
-};
+use active_rpc::{Agent, Budget, CapId, ChannelId, Event, IdentityPolicy, LaneId, Provider};
 
 struct Echo;
 
@@ -40,109 +38,25 @@ impl Provider for Echo {
 }
 
 fn every_event(cap: CapId) -> Vec<Event> {
-    let lane = LaneId(3);
-    let channel = ChannelId(2);
-    vec![
-        Event::CapMinted {
-            cap,
-            provider: ProviderId(1),
-        },
-        Event::IntroSkipped {
-            provider: ProviderId(1),
-            reason: "test".to_string(),
-        },
-        Event::CapRetained(cap),
-        Event::CapReleased(cap),
-        Event::CapDropped(cap),
-        Event::CapRevoked(cap),
-        Event::CapExpired(cap),
-        Event::CapExported(cap),
-        Event::CapRestored(cap),
-        Event::CapRecordOrphaned(cap),
-        Event::RotationCarried {
-            cap,
-            jobs: 1,
-            promises: 1,
-            claims: 0,
-        },
-        Event::CapRebound {
-            cap,
-            from: [0x22; 32],
-            to: [0x33; 32],
-        },
-        Event::CapIntroduced {
-            cap,
-            fingerprint: [0x11; 32],
-        },
-        Event::CapTransferred { cap, channel },
-        Event::LaneCreated(lane),
-        Event::LaneDestroyed { lane, jobs: 3 },
-        Event::CallQueued {
-            job: 9,
-            lane,
-            cap,
-            method: "echo".to_string(),
-            args_bytes: 4,
-            caller: None,
-        },
-        Event::CallRefused {
-            lane,
-            cap: Some(cap),
-            code: "rpc/method-not-granted".to_string(),
-            method: Some("nope".to_string()),
-        },
-        Event::BatchDispatched {
-            provider: ProviderId(1),
-            jobs: 2,
-            lane_count: 1,
-        },
-        Event::JobCompleted {
-            job: 9,
-            lane,
-            method: "echo".to_string(),
-        },
-        Event::PromiseResolved(PromiseId(5)),
-        Event::PromiseRejected {
-            promise: PromiseId(6),
-            code: "rpc/budget-exceeded".to_string(),
-        },
-        Event::ChannelSend {
-            channel,
-            sequence: 1,
-        },
-        Event::ChannelRecv {
-            channel,
-            sequence: 1,
-        },
-        Event::ChannelCreated(channel),
-        Event::ChannelSubscribed { lane, channel },
-        Event::ChannelUnsubscribed { lane, channel },
-        Event::ChannelClosed(channel),
-        Event::ChannelDestroyed {
-            channel,
-            dropped: 2,
-        },
-        Event::BudgetExhausted {
-            cap: Some(cap),
-            dimension: "call".to_string(),
-        },
-        Event::ReceiptsDropped { count: 1 },
-        Event::ProviderPanicked {
-            provider: ProviderId(1),
-            phase: "invoke".to_string(),
-        },
-        Event::ToolRefused {
-            cap,
-            reason: "tool not allowed".to_string(),
-        },
-    ]
+    // The enumerator lives beside the enum (`Event::all_variants` in
+    // kernel.rs): the test projects every variant it lists, so a variant
+    // missing from the list is a variant the guard cannot see. The old
+    // hand-maintained fixture missed three (`CapRestoredUnderPreviousSealKey`,
+    // `ReceiptsDisabled`, `ReceiptsEnabled`) while the size-equality guard
+    // passed anyway (R2-PERSIST-05 rework).
+    Event::all_variants(cap)
 }
 
 /// `project` in the library is the compile-time guard: it matches every
 /// `Event` variant with no wildcard, so a new variant does not build until it
-/// has a name and a projection. This test is the runtime half: the fixture and
-/// the closed set must have the same size, which is how `provider.panicked`
-/// went missing (it was projected but never listed).
+/// has a name and a projection. This test is the runtime half: it projects
+/// every variant `Event::all_variants` lists and asserts the projected names
+/// are exactly the closed set, as SETS — never a size comparison. Size
+/// equality passed vacuously for three variants at once
+/// (`cap.restored-under-previous-seal-key`, `receipts.disabled`,
+/// `receipts.enabled` were projected but unlisted while both lists counted
+/// 33), because the fixture and the closed set drifted together
+/// (R2-PERSIST-05 rework).
 #[test]
 fn every_event_name_is_documented_and_projected() {
     let cap = CapId([0xab; 16]);
@@ -150,18 +64,36 @@ fn every_event_name_is_documented_and_projected() {
     assert_eq!(
         events.len(),
         EVENT_NAMES.len(),
-        "add the new variant to every_event and to EVENT_NAMES"
+        "add the new variant to Event::all_variants and to EVENT_NAMES"
     );
 
     let mut seen = Vec::new();
     for (index, event) in events.iter().enumerate() {
         let trace = project(event, index as u64);
         assert_eq!(trace.sequence(), index as u64);
+        // A variant with no arm falls through to "unknown": the exhaustive
+        // match makes that unreachable today, but the tripwire costs
+        // nothing and names the failure if it ever happens.
+        assert_ne!(
+            trace.event(),
+            "unknown",
+            "every variant must project to a schema name: {event:?}"
+        );
         seen.push(trace.event());
         let json: serde_json::Value = serde_json::from_str(&trace.to_json()).expect("valid json");
         assert_eq!(json["schema"], SCHEMA);
         assert_eq!(json["event"], trace.event());
     }
+    // The guard is the set comparison, not the length above: a duplicate
+    // in EVENT_NAMES could otherwise mask a missing name at equal size.
+    let mut sorted_names = EVENT_NAMES.to_vec();
+    sorted_names.sort_unstable();
+    sorted_names.dedup();
+    assert_eq!(
+        sorted_names.len(),
+        EVENT_NAMES.len(),
+        "EVENT_NAMES must not list a name twice"
+    );
     let mut sorted_seen = seen.clone();
     sorted_seen.sort_unstable();
     let mut expected = EVENT_NAMES.to_vec();
@@ -175,6 +107,12 @@ fn every_event_name_is_documented_and_projected() {
     assert!(doc.contains(SCHEMA));
     assert!(doc.contains(METRICS_SCHEMA));
     for name in EVENT_NAMES {
+        assert!(doc.contains(name), "docs must name {name}");
+    }
+    // The doc loop above runs over the closed set; run it over the projected
+    // names too, so a name the projection emits but the set omits is caught
+    // here even before the set comparison above reports it.
+    for name in seen {
         assert!(doc.contains(name), "docs must name {name}");
     }
 }
