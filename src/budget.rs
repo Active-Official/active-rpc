@@ -198,6 +198,17 @@ impl BudgetMeter {
         Ok(())
     }
 
+    /// Return a previous `reserve`: the grant that moved out never came back
+    /// as a live capability, so the meters that held it get it back
+    /// (R2-PERSIST-02). Saturating: a meter whose capability was dropped
+    /// since the reserve is gone, and a reservation is returned at most once
+    /// (the pin that records it is removed first), so the subtraction can
+    /// never run past what the reserve added.
+    pub fn release(&mut self, calls: u64, bytes: u64) {
+        self.calls = self.calls.saturating_sub(calls);
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+
     /// Calls charged so far.
     pub fn calls(&self) -> u64 {
         self.calls

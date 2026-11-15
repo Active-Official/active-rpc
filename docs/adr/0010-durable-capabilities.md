@@ -90,7 +90,20 @@ a **re-mint**, never a resurrection:
   the state the record names (round 32, #3). Restoring releases the pin, and
   the restored capability then holds the object in the usual way; a record that
   is never restored keeps the object alive for the kernel's lifetime, which is
-  bounded by `MAX_RECORD_IDS`.
+  bounded by `MAX_RECORD_IDS`. That acceptance is about records that are
+  still restorable. An *expired* record is provably unrestorable from its own
+  sealed fields (deadline + lease), so its pin is dead state, not live
+  authority (R2-PERSIST-02): the pin carries the record's sealed deadline,
+  and the kernel releases it — with the chain reservation it implies — when
+  the deadline has passed in this kernel's clock domain, lazily when a
+  restore of the record is refused, or when the operator calls
+  `Agent::release_expired_pins`. A record restored on another kernel releases
+  its pin when the exporter reaps it from the shared store
+  (`Agent::release_restored_pins`); the reservation stays, because it now
+  backs the restored grant, and returning it would mint a second copy of the
+  grant. A tombstone or a revocation releases the pin but never the
+  reservation: this kernel cannot know whether another kernel already
+  restored the record.
 
   `Agent::restore_capability_with(record, peer, Some(&mut store))` takes a
   [`crate::persistence::RecordStore`]: the deployment keeps the restored ids next
@@ -130,6 +143,17 @@ Export is a transfer, not a copy, and the kernel treats it as one:
   (`BudgetMeter::check_reserve`/`reserve`). The local subtree can no longer spend
   what the record now holds, so restoring a child cannot outspend the parent it
   was derived from;
+- the reservation is returned only when the record can never be spent: when
+  its sealed deadline has passed (R2-PERSIST-02), lazily on a refused
+  restore or by `Agent::release_expired_pins`. A restore — same-kernel or
+  cross-kernel — keeps it, because the restored grant is the continuation of
+  that budget; a tombstone or a revocation keeps it too, because this kernel
+  cannot know whether another kernel already restored the record, and
+  returning it there would hand out a second copy of a grant that is live
+  elsewhere. In virtual-clock mode the deadline is this kernel's virtual
+  domain only, so a multi-kernel deployment reaps only once every peer's
+  clock has passed the deadline (or runs its kernels in wall-clock mode,
+  where the deadline is deployment-global);
 - a refusal that happens before a record is handed out (an empty path scope, no
   seal key, an unbound capability) costs nothing: the grant is not reserved and
   the id is not consumed;
