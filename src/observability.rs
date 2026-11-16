@@ -48,6 +48,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "cap.record-seal-key-rotated",
     "cap.record-seal-key-retired",
     "cap.record-orphaned",
+    "cap.record-stranded",
     "cap.rebound",
     "cap.rotation-carried",
     "cap.introduced",
@@ -270,6 +271,10 @@ pub fn project(event: &Event, sequence: u64) -> TraceEvent {
         }
         Event::CapRecordOrphaned(cap) => {
             trace.event = "cap.record-orphaned";
+            trace.cap = Some(cap.correlation_id());
+        }
+        Event::CapRecordStranded(cap) => {
+            trace.event = "cap.record-stranded";
             trace.cap = Some(cap.correlation_id());
         }
         Event::CapRebound { cap, from, to } => {

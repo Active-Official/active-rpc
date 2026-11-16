@@ -1408,6 +1408,13 @@ impl PlaneCore {
                 detail: "previous record seal key retired; the rotation window is closed".into(),
                 ..base
             },
+            Event::CapRecordStranded(cap) => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: "exported record's handle dropped after its sealing key stopped being accepted; the pin is kept".into(),
+                ..base
+            },
             Event::CapRetained(cap) | Event::CapReleased(cap) | Event::CapDropped(cap) => UiEvent {
                 category: category_for("cap_lifecycle").into(),
                 kind: "cap_lifecycle".into(),

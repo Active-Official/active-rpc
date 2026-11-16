@@ -387,11 +387,24 @@ pub enum Event {
     },
     /// The last live handle of an *exported* durable capability was dropped.
     ///
-    /// The sealed record can still be restored; a deployment that treats a
-    /// dropped handle as a dead credential must tombstone it (STATUS.md,
-    /// residual). The event exists so the window is observable
-    /// (audit AR-03).
+    /// The sealed record can still be restored while the key that sealed
+    /// it is accepted; a deployment that treats a dropped handle as a dead
+    /// credential must tombstone it (STATUS.md, residual). The event exists
+    /// so the window is observable (audit AR-03). When the sealing key is
+    /// no longer accepted, the drop reports [`Event::CapRecordStranded`]
+    /// instead (R2-PERSIST-05 rework 2, F6).
     CapRecordOrphaned(CapId),
+    /// The last live handle of an *exported* durable capability was dropped,
+    /// but the record can never restore on this kernel: the key that sealed
+    /// it is no longer an accepted verifier (retired, or replaced by
+    /// [`Agent::set_record_seal_key`]).
+    ///
+    /// The pin is kept — a rotate-back to the old key bytes, or a `set` of
+    /// them, can make the record restorable again — so the provider must
+    /// not reclaim the object yet, and the record is not an orphan: the
+    /// orphan event's "still restorable" claim would be false for it
+    /// (R2-PERSIST-05 rework 2, F6).
+    CapRecordStranded(CapId),
     /// A capability was introduced to an authenticated peer and bound to it.
     CapIntroduced {
         /// Introduced capability.
@@ -575,7 +588,11 @@ impl Event {
     /// and exactly the spec table — so a variant missing from this list
     /// is a variant the guard cannot see (R2-PERSIST-05 rework: the
     /// migration event was projected and emitted but in none of the three
-    /// lists, and the old size-equality guard passed anyway). Adding a
+    /// lists, and the old size-equality guard passed anyway). A second
+    /// test in the same file scans the enum itself and asserts the
+    /// variant identifiers are exactly the constructors listed here
+    /// (R2-PERSIST-05 rework 2, F2), so a variant missing from this list
+    /// fails even when every list still agrees in size. Adding a
     /// variant is a code + doc + test change in one commit (ADR-0014
     /// rule 4): add it here, in `project`, in `replay::trace_of`, in
     /// `EVENT_NAMES`, in `docs/spec/observability.md`, and in the control
@@ -606,6 +623,7 @@ impl Event {
             Event::RecordSealKeyRotated,
             Event::RecordSealKeyRetired,
             Event::CapRecordOrphaned(cap),
+            Event::CapRecordStranded(cap),
             Event::RotationCarried {
                 cap,
                 jobs: 1,
@@ -783,7 +801,8 @@ struct Job {
 /// The deterministic kernel: providers, capabilities, budgets and promises.
 ///
 /// One export pin: the object it keeps alive, the capability that exported it,
-/// that capability's binding and its lineage.
+/// that capability's binding and its lineage, plus two digests taken at
+/// export time: the sealed payload it stands for, and the key that sealed it.
 ///
 /// The lineage is what lets a rotation select the record of an exporting
 /// capability whose handle is already gone without retiring every record the
@@ -815,6 +834,22 @@ struct RecordPin {
     /// budget chain, not `lineage`, which is the tree lineage revocation
     /// and rotation select by.)
     reservation_chain: Vec<CapId>,
+    /// Blake3 digest of the record's seal material at export time
+    /// (R2-PERSIST-05 rework 2, F1): the pin binds the sealed payload, not
+    /// just the record id, so `reseal_capability_record` refuses a record
+    /// whose budget, binding, methods or ancestor list was changed after
+    /// export and re-sealed under the previous key. The digest covers every
+    /// sealed field (`CapabilityRecord::seal_material`); the seal itself is
+    /// excluded, so re-sealing the same payload under a new key keeps the
+    /// digest.
+    seal_material: [u8; 32],
+    /// Blake3 digest of the key that sealed the record at export time
+    /// (R2-PERSIST-05 rework 2, F6): the pin remembers which key sealed it,
+    /// so the kernel can tell whether the record is still restorable after
+    /// a retire — without keeping key material in the pin. A rotate-back to
+    /// the old key bytes, or a `set` of them, makes the pin restorable
+    /// again exactly when a restore of the record would succeed.
+    seal_key_fingerprint: [u8; 32],
 }
 
 /// It performs no I/O of its own; transports hand it envelopes and take the
@@ -1847,10 +1882,19 @@ impl Agent {
     /// (R2-PERSIST-05). The cleared previous key's bytes are dropped, not
     /// zeroized — the residual documented on
     /// [`Agent::retire_previous_record_seal_key`].
+    ///
+    /// Clearing a window this way still closes it on the tape: when a
+    /// previous key was set, this emits [`Event::RecordSealKeyRetired`]
+    /// (R2-PERSIST-05 rework 2, F3) — the compromised-key path is where the
+    /// audit trail matters most, and it used to be the only path that
+    /// closed a window invisibly. Setting a key with no window open emits
+    /// nothing.
     pub fn set_record_seal_key(&self, key: [u8; 32]) {
         let mut kernel = self.cell.borrow_mut();
         kernel.record_key = Some(key);
-        kernel.previous_record_key = None;
+        if kernel.previous_record_key.take().is_some() {
+            kernel.push_event(Event::RecordSealKeyRetired);
+        }
     }
 
     /// The record seal key, if one is configured.
@@ -1891,7 +1935,10 @@ impl Agent {
     /// never silently discard the un-retired previous key and strand its
     /// population while `has_previous_record_seal_key` still reports a
     /// window. The operator retires the previous key first, then rotates.
-    /// A successful rotation emits [`Event::RecordSealKeyRotated`].
+    /// A rotation that replaces a key emits [`Event::RecordSealKeyRotated`];
+    /// rotating before any key is set only sets the new key and emits
+    /// nothing — no key was replaced and no window opened
+    /// (R2-PERSIST-05 rework 2, F4).
     pub fn rotate_record_seal_key(&self, key: [u8; 32]) -> Result<()> {
         let mut kernel = self.cell.borrow_mut();
         if kernel.previous_record_key.is_some() {
@@ -1899,9 +1946,12 @@ impl Agent {
                 "a rotation window is already open; retire the previous seal key first",
             ));
         }
+        let replaced = kernel.record_key.is_some();
         kernel.previous_record_key = kernel.record_key;
         kernel.record_key = Some(key);
-        kernel.push_event(Event::RecordSealKeyRotated);
+        if replaced {
+            kernel.push_event(Event::RecordSealKeyRotated);
+        }
         Ok(())
     }
 
@@ -2257,6 +2307,13 @@ impl Agent {
             reserved_calls: remaining_calls,
             reserved_bytes: remaining_bytes,
             reservation_chain: chain.clone(),
+            // The digests are taken from the sealed record and the key that
+            // sealed it, so the pin binds the payload and its sealing key
+            // (R2-PERSIST-05 rework 2, F1/F6). `seal_material` excludes the
+            // seal itself, so it is the same digest before and after the
+            // `seal_with` above.
+            seal_material: *blake3::hash(&record.seal_material()).as_bytes(),
+            seal_key_fingerprint: *blake3::hash(&key).as_bytes(),
         };
         pin_root_add(&mut kernel, &pin);
         kernel.record_pins.insert(record.record_id, pin);
@@ -2285,13 +2342,17 @@ impl Agent {
     /// revocation or a retire; and this kernel still holds an export pin
     /// for the id, which is exactly the centrally stored population the
     /// re-seal exists for: a record this kernel exported and that is still
-    /// outstanding (not restored, tombstoned, or reaped). A record sealed
-    /// under any other key — edited, fabricated, or from another
-    /// deployment — is refused, and a record with no seal at all is
-    /// refused, as is a record this kernel never issued, even when its seal
-    /// verifies under the previous key. Re-sealing does not mint or claim:
-    /// a re-sealed expired record is still refused at restore, exactly as
-    /// the input would be.
+    /// outstanding (not restored, tombstoned, or reaped). The witness binds
+    /// the payload too (rework 2, F1): the pin carries a Blake3 digest of
+    /// the seal material at export, so a record whose sealed fields were
+    /// changed after export — a bigger budget, a rebound peer, a stripped
+    /// ancestor list — is refused even when its seal verifies under the
+    /// previous key. A record sealed under any other key — fabricated, or
+    /// from another deployment — is refused, and a record with no seal at
+    /// all is refused, as is a record this kernel never issued, even when
+    /// its seal verifies under the previous key. Re-sealing does not mint
+    /// or claim: a re-sealed expired record is still refused at restore,
+    /// exactly as the input would be.
     ///
     /// Run the migration on the kernel that exported the record: pins are
     /// per-kernel and in-memory, like the keys themselves, and a restart
@@ -2340,9 +2401,21 @@ impl Agent {
             // spent record's pin was released on restore — so neither can be
             // carried past the retire under the current key. `consumed_records`
             // would not do: it is insert-only and still names spent records.
-            if !kernel.record_pins.contains_key(&record.record_id) {
+            // The witness binds the payload too (rework 2, F1): the pin
+            // carries a Blake3 digest of the seal material at export, and a
+            // record whose sealed fields differ — a bigger budget, a rebound
+            // peer, a stripped ancestor list — is refused even though its id
+            // is pinned and its seal verifies under the previous key. The
+            // seal alone cannot do this: the previous key is the key being
+            // retired, and it signed the forged fields.
+            let Some(pin) = kernel.record_pins.get(&record.record_id) else {
                 return Err(Error::persistence(
                     "the record is not an outstanding record issued by this kernel",
+                ));
+            };
+            if *blake3::hash(&record.seal_material()).as_bytes() != pin.seal_material {
+                return Err(Error::persistence(
+                    "the record's sealed fields differ from the record this kernel exported",
                 ));
             }
         }
@@ -3681,9 +3754,31 @@ impl Agent {
     /// A pin keeps an exported record's object resident until the record is
     /// tombstoned or the provider object is reclaimed; an operator surface and
     /// the cost the revocation walk must not scan per call
-    /// (R-12 round 12).
+    /// (R-12 round 12). This counts every live pin, including a stranded
+    /// one: a record whose sealing key was retired or replaced keeps its
+    /// pin (a rotate-back can make it restorable again), so it still holds
+    /// its object — it is just not restorable. The restorable population
+    /// is [`Agent::restorable_export_pin_count`].
     pub fn export_pin_count(&self) -> usize {
         self.cell.borrow().record_pins.len()
+    }
+
+    /// Live export pins whose records can still restore on this kernel.
+    ///
+    /// A pin counts here only when the key that sealed its record is still
+    /// an accepted verifier (the current key, or the previous key while its
+    /// window is open) and its sealed deadline has not passed in this
+    /// kernel's clock domain (R2-PERSIST-05 rework 2, F6). After a retire,
+    /// the old-key population drops out of this count while
+    /// [`Agent::export_pin_count`] still names it — the pins are kept, the
+    /// authority is gone.
+    pub fn restorable_export_pin_count(&self) -> usize {
+        let kernel = self.cell.borrow();
+        kernel
+            .record_pins
+            .values()
+            .filter(|pin| pin_seal_key_accepted(&kernel, pin) && !pin_expired(&kernel, pin))
+            .count()
     }
 
     /// Release every export pin whose record's sealed deadline has passed
@@ -8198,15 +8293,29 @@ impl Kernel {
                 && kernel.record_pins.contains_key(&record.record_id)
             {
                 // Exported and now unreferenced: the record is still
-                // restorable, which an operator must be able to see
-                // (audit AR-03). A restored capability carries the same record
-                // id, but its record is spent, so dropping it is not an
-                // orphan (round 33, F4). A revoked or tombstoned record is
-                // not restorable either, so it is not an orphan (round 47,
-                // F1). An expired record whose pin the reaper released is
-                // not restorable either (R2-PERSIST-02): the pin is what
-                // says "restorable", so a reaped record is no orphan.
-                kernel.push_event(Event::CapRecordOrphaned(id));
+                // restorable while the key that sealed it is accepted, which
+                // an operator must be able to see (audit AR-03). A restored
+                // capability carries the same record id, but its record is
+                // spent, so dropping it is not an orphan (round 33, F4). A
+                // revoked or tombstoned record is not restorable either, so
+                // it is not an orphan (round 47, F1). An expired record whose
+                // pin the reaper released is not restorable either
+                // (R2-PERSIST-02): the pin is what says "restorable", so a
+                // reaped record is no orphan. And a record whose sealing key
+                // was retired or replaced is stranded, not restorable
+                // (R2-PERSIST-05 rework 2, F6): the drop reports
+                // `cap.record-stranded` instead of `cap.record-orphaned`,
+                // and the pin is kept — a rotate-back or `set` of the old
+                // key can make the record restorable again.
+                let stranded = kernel
+                    .record_pins
+                    .get(&record.record_id)
+                    .is_some_and(|pin| !pin_seal_key_accepted(kernel, pin));
+                if stranded {
+                    kernel.push_event(Event::CapRecordStranded(id));
+                } else {
+                    kernel.push_event(Event::CapRecordOrphaned(id));
+                }
             }
             // `on_drop` means "the last capability that referenced this object
             // is gone": a provider may use it to reclaim per-object state. It
@@ -9267,6 +9376,22 @@ fn release_pin_and_reservation(kernel: &mut Kernel, record_id: [u8; 32]) {
 /// whose deadline belongs to the other clock domain is NOT reaped here: a
 /// clock-mode switch is reversible, and the deadline cannot be read in this
 /// domain (ADR-0015's amendment) — the record is unrestorable while the
+/// True when the key that sealed this record's pin is still an accepted
+/// verifier: the current key, or the previous key while its window is open
+/// (R2-PERSIST-05 rework 2, F6). The comparison is on the pin's Blake3
+/// digest of the sealing key — not key material — so a rotate-back to the
+/// old key bytes, or a `set` of them, makes a stranded pin restorable
+/// again exactly when a restore of the record would succeed.
+fn pin_seal_key_accepted(kernel: &Kernel, pin: &RecordPin) -> bool {
+    let fingerprint = |key: &[u8; 32]| *blake3::hash(key).as_bytes();
+    kernel
+        .record_key
+        .is_some_and(|key| fingerprint(&key) == pin.seal_key_fingerprint)
+        || kernel
+            .previous_record_key
+            .is_some_and(|key| fingerprint(&key) == pin.seal_key_fingerprint)
+}
+
 /// kernel stays in this domain, but the pin must survive a switch back, or
 /// the restore afterwards would mint authority over a reclaimed object
 /// (round 32, #3). The restore refusal below only fires in the matching

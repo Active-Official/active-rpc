@@ -50,13 +50,14 @@ fn every_event(cap: CapId) -> Vec<Event> {
 /// `project` in the library is the compile-time guard: it matches every
 /// `Event` variant with no wildcard, so a new variant does not build until it
 /// has a name and a projection. This test is the runtime half: it projects
-/// every variant `Event::all_variants` lists and asserts the projected names
-/// are exactly the closed set, as SETS — never a size comparison. Size
-/// equality passed vacuously for three variants at once
-/// (`cap.restored-under-previous-seal-key`, `receipts.disabled`,
-/// `receipts.enabled` were projected but unlisted while both lists counted
-/// 33), because the fixture and the closed set drifted together
-/// (R2-PERSIST-05 rework).
+/// every variant the enum lists — `event_enum_and_enumerator_agree` below
+/// proves `Event::all_variants` lists exactly the enum's variants, so the
+/// enumerator can no longer hide one — and asserts the projected names are
+/// exactly the closed set, as SETS. The length comparison is a fast
+/// pre-check only, never the guard: size equality passed vacuously twice,
+/// at 33/33 (three variants projected but unlisted) and at 38/38 (a variant
+/// added to the enum and to `project` alone), because the enumerator and
+/// the closed set drifted together (R2-PERSIST-05 rework, rework 2 F2).
 #[test]
 fn every_event_name_is_documented_and_projected() {
     let cap = CapId([0xab; 16]);
@@ -106,15 +107,94 @@ fn every_event_name_is_documented_and_projected() {
     .expect("observability doc");
     assert!(doc.contains(SCHEMA));
     assert!(doc.contains(METRICS_SCHEMA));
-    for name in EVENT_NAMES {
-        assert!(doc.contains(name), "docs must name {name}");
+    // The doc check parses the spec table into whole names (rework 2, F2):
+    // `doc.contains` would match `cap.restored` inside
+    // `cap.restored-under-previous-seal-key`, so a missing row could pass.
+    let table_start = doc.find("## Event names").expect("the event table");
+    let table = &doc[table_start..];
+    let table_end = table[1..]
+        .find("\n## ")
+        .map(|i| i + 1)
+        .unwrap_or(table.len());
+    let mut table_names: Vec<&str> = Vec::new();
+    for line in table[..table_end].lines() {
+        let Some(row) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let Some(name) = row.split('`').next() else {
+            continue;
+        };
+        table_names.push(name);
     }
-    // The doc loop above runs over the closed set; run it over the projected
-    // names too, so a name the projection emits but the set omits is caught
-    // here even before the set comparison above reports it.
-    for name in seen {
-        assert!(doc.contains(name), "docs must name {name}");
+    table_names.sort_unstable();
+    let mut projected = seen.clone();
+    projected.sort_unstable();
+    assert_eq!(
+        table_names, projected,
+        "the spec table names exactly the projected events"
+    );
+}
+
+/// The enum is the source of truth, not the enumerator: a variant added
+/// to the enum and to `project` alone left the old guard passing (38==38,
+/// sets equal) while the projection emitted an undocumented name — the same
+/// 33/33 failure in a new shape (R2-PERSIST-05 rework 2, F2). This test
+/// scans the enum itself and asserts the variant identifiers are exactly
+/// the `Event::<Variant>` constructors `all_variants` lists.
+#[test]
+fn event_enum_and_enumerator_agree() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let kernel = std::fs::read_to_string(root.join("src/kernel.rs")).expect("kernel.rs");
+    // Variant identifiers: lines with exactly four spaces of indent inside
+    // `pub enum Event`, an uppercase identifier, then `{`, `(` or `,`.
+    // Doc comments start with `/` and field lines are indented eight
+    // spaces, so neither matches.
+    let start = kernel.find("pub enum Event {").expect("the Event enum");
+    let after = &kernel[start..];
+    let end = after.find("\n}\n").expect("the enum close");
+    let mut variants: Vec<&str> = Vec::new();
+    for line in after[..end].lines() {
+        let Some(rest) = line.strip_prefix("    ") else {
+            continue;
+        };
+        let name = rest
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let next = rest[name.len()..].trim_start().chars().next();
+        if matches!(next, Some('{') | Some('(') | Some(',')) {
+            variants.push(name);
+        }
     }
+    // Constructors in `all_variants`, bounded by the function and the
+    // closing bracket: the body is only the `vec![...]` literal.
+    let av = kernel.find("pub fn all_variants").expect("the enumerator");
+    let av_after = &kernel[av..];
+    let av_end = av_after
+        .find("\n        ]\n")
+        .expect("the enumerator close");
+    let mut listed: Vec<&str> = Vec::new();
+    let mut rest = &av_after[..av_end];
+    while let Some(pos) = rest.find("Event::") {
+        let after_ev = &rest[pos + "Event::".len()..];
+        let name = after_ev
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if !name.is_empty() {
+            listed.push(name);
+        }
+        rest = after_ev;
+    }
+    variants.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(
+        variants, listed,
+        "the enum and its enumerator must list the same variants"
+    );
 }
 
 #[test]

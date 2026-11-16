@@ -1216,6 +1216,10 @@ fn trace_of(event: &Event, ordinals: &mut BTreeMap<CapId, u32>) -> Trace {
             event: "cap.record-orphaned".into(),
             cap: ordinal(*cap),
         },
+        Event::CapRecordStranded(cap) => Trace {
+            event: "cap.record-stranded".into(),
+            cap: ordinal(*cap),
+        },
         Event::CapRebound { cap, .. } => Trace {
             event: "cap.rebound".into(),
             cap: ordinal(*cap),

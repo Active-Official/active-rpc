@@ -83,9 +83,10 @@ represent is labelled, never dropped silently and never refused.
 | `cap.exported` | `cap` | a durable capability was exported as a sealed record |
 | `cap.restored` | `cap` | a sealed durable record was restored as a live capability (paired with `cap.minted`) |
 | `cap.restored-under-previous-seal-key` | `cap` | a sealed record restored under the key a rotation replaced (R2-PERSIST-05); the operator watches this event drain before retiring that key |
-| `cap.record-seal-key-rotated` | — | the record seal key was rotated; the replaced key stays an accepted verifier until it is retired |
+| `cap.record-seal-key-rotated` | — | the record seal key was rotated; the replaced key stays an accepted verifier until it is retired. Rotating before any key is set only sets the new key and emits nothing — no key was replaced and no window opened (R2-PERSIST-05 rework 2, F4) |
 | `cap.record-seal-key-retired` | — | the previous record seal key was retired; the rotation window is closed |
-| `cap.record-orphaned` | `cap` | the last handle of an exported durable capability was dropped: the record is still restorable as far as this kernel knows, and its object stays pinned until the record is restored, tombstoned (by a revoke, a kill switch or a rotation away from the bound peer), or its deadline passes and the exporter reaps it; when the last pin and live capability are gone, the provider reclaims the object. A record restored on another kernel is spent, not restorable — the exporter learns that only by reaping from the shared store, so until it reaps the event still reports the record as restorable (R2-PERSIST-02 review #10) |
+| `cap.record-orphaned` | `cap` | the last handle of an exported durable capability was dropped: the record is still restorable while the key that sealed it is accepted, and its object stays pinned until the record is restored, tombstoned (by a revoke, a kill switch or a rotation away from the bound peer), or its deadline passes and the exporter reaps it; when the last pin and live capability are gone, the provider reclaims the object. A record restored on another kernel is spent, not restorable — the exporter learns that only by reaping from the shared store, so until it reaps the event still reports the record as restorable (R2-PERSIST-02 review #10). When the sealing key is no longer accepted the drop reports `cap.record-stranded` instead (R2-PERSIST-05 rework 2, F6) |
+| `cap.record-stranded` | `cap` | the last handle of an exported durable capability was dropped, but the record can never restore on this kernel: the key that sealed it is no longer an accepted verifier (retired, or replaced by `set_record_seal_key`). The pin is kept — a rotate-back to the old key bytes, or a `set` of them, can make the record restorable again — so the provider must not reclaim the object yet (R2-PERSIST-05 rework 2, F6) |
 | `cap.rebound` | `cap`, `identity` | a capability was rebound from one authenticated peer to another (`from->to` fingerprints) |
 | `cap.rotation-carried` | `cap`, `detail` | a rotation carried the peer's own work to the successor certificate; `detail` is `jobs N promises N claims N`, so a rotation that moved a peer's answers is distinguishable from one that moved none |
 | `cap.introduced` | `cap`, `identity` | a capability was bound to an authenticated peer |
@@ -113,8 +114,12 @@ represent is labelled, never dropped silently and never refused.
 | `intro.skipped` | `provider`, `detail` | a provider's captured surface cannot go into an introduction module (a name or a method the module cannot carry, or more than 4 096 methods), so `intro` leaves it out; `detail` is the reason |
 | `tool.refused` | `cap`, `detail` | a tool policy refused work |
 
-`tests/observability_tests.rs` fails if the code emits a name that is absent
-from this table, so the table cannot drift.
+`tests/observability_tests.rs` parses this table and asserts its names
+are exactly the projected names (and exactly `EVENT_NAMES`), so the table
+cannot drift: a name the projection emits but the table omits fails, and a
+name the table lists but nothing emits fails too. The comparison is on whole
+names, never substrings — `cap.restored` must not match inside
+`cap.restored-under-previous-seal-key` (R2-PERSIST-05 rework 2, F2).
 
 ## Retention and paging
 

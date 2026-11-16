@@ -74,10 +74,35 @@ already missing the same way. The set now lists every name `project`
 emits, including those three and the two seal-key transition events
 (`cap.record-seal-key-rotated`, `cap.record-seal-key-retired`), and the
 test enumerates from `Event::all_variants` beside the enum and asserts
-full set equality against `EVENT_NAMES` and the spec table, so size
-equality can never be the guard again. The schema version still does not
-move: the names are additive, and the set is now actually closed, which
-is what the "version does not move" claim above assumed.
+full set equality against `EVENT_NAMES` and the spec table. The schema
+version still does not move: the names are additive, and the set is now
+actually closed, which is what the "version does not move" claim above
+assumed.
+
+## Addendum (2026-11-15): the guard is an enum scan, not a size (rework 2)
+
+The rework above still enumerated from `Event::all_variants`, which is
+hand-maintained beside the enum: adding `Event::NewThing` to the enum
+and to `project` alone left the guard passing (38==38, sets equal) while
+the projection emitted an undocumented name — the same 33/33 failure in
+a new shape. The doc check was a substring search on top of it, so
+`cap.restored` matched inside `cap.restored-under-previous-seal-key`.
+The guard is now an enum scan: a test extracts the variant identifiers
+of `pub enum Event` from `src/kernel.rs` and asserts set equality with
+the `Event::<Variant>` constructors in `all_variants`, and the doc check
+parses the spec table into whole names and asserts set equality with
+the projected names. The length comparison in the guard test is a fast
+pre-check only, never the guard. The schema version still does not move.
+
+## Addendum (2026-11-15): a stranded record is an event (rework 2)
+
+`cap.record-stranded` (R2-PERSIST-05 rework 2, F6) is emitted instead of
+`cap.record-orphaned` when the last handle of an exported durable
+capability drops after the key that sealed its record stopped being
+accepted: the orphan event's "still restorable" claim would be false
+for it. It carries only the correlation id, like every other capability
+event. The name is additive: no field was renamed or removed, so the
+schema version does not move.
 
 ## Consequences
 
