@@ -1999,9 +1999,19 @@ impl Agent {
     /// A rotation that replaces a key emits [`Event::RecordSealKeyRotated`];
     /// rotating before any key is set only sets the new key and emits
     /// nothing — no key was replaced and no window opened
-    /// (R2-PERSIST-05 rework 2, F4).
+    /// (R2-PERSIST-05 rework 2, F4). Rotating to the bytes that are already
+    /// the current key is a no-op: no window opens and nothing is emitted
+    /// (R2-PERSIST-05 rework 4, #2).
     pub fn rotate_record_seal_key(&self, key: [u8; 32]) -> Result<()> {
         let mut kernel = self.cell.borrow_mut();
+        // Rotating to the bytes that are already current replaces nothing:
+        // no window opens and no transition event is emitted (rework 4,
+        // #2) — the tape must not claim a replacement that never happened.
+        // This holds even with a window open: the current bytes stay
+        // current either way.
+        if kernel.record_key == Some(key) {
+            return Ok(());
+        }
         if kernel.previous_record_key.is_some() {
             return Err(Error::persistence(
                 "a rotation window is already open; retire the previous seal key first",
@@ -2023,7 +2033,9 @@ impl Agent {
     /// [`Event::CapRestoredUnderPreviousSealKey`] has stopped appearing and
     /// centrally stored records have been re-sealed. Retiring with no window
     /// open is a no-op. A retire that closes a window emits
-    /// [`Event::RecordSealKeyRetired`]; a no-op emits nothing.
+    /// [`Event::RecordSealKeyRetired`]; a no-op emits nothing — and a
+    /// retire of a previous key that IS the current key's bytes emits
+    /// nothing either, because those bytes stay accepted (rework 4, #2).
     ///
     /// The retired bytes are dropped, not zeroized: the crate carries no
     /// zeroize dependency (and forbids `unsafe`), so a retired key's bytes
@@ -2031,8 +2043,17 @@ impl Agent {
     /// trusted code, so this is a documented residual, not a boundary.
     pub fn retire_previous_record_seal_key(&self) {
         let mut kernel = self.cell.borrow_mut();
-        if kernel.previous_record_key.take().is_some() {
-            kernel.push_event(Event::RecordSealKeyRetired);
+        if let Some(previous) = kernel.previous_record_key.take() {
+            // The retirement is emitted only when the retired bytes
+            // actually stopped being accepted (rework 4, #2): when the
+            // previous key IS the current key — a window of identical
+            // bytes — the bytes stay accepted and stay the sealing key,
+            // so a retirement event would lie. No window can open that
+            // way now (rotating to the current bytes is a no-op), so this
+            // guards a state only a pre-fix rotation could make.
+            if Some(previous) != kernel.record_key {
+                kernel.push_event(Event::RecordSealKeyRetired);
+            }
         }
     }
 
@@ -2666,9 +2687,14 @@ impl Agent {
         // The record's deadline is sealed, and this kernel can read it in its
         // own domain: if it has passed, the record can never be restored
         // again on this kernel — whatever this attempt is refused for below
-        // — so release its export pin now (R2-PERSIST-02). The pin always
-        // goes on expiry. The chain reservation goes only when the shared
-        // store witnesses that the record was never restored elsewhere:
+        // — so release its export pin now (R2-PERSIST-02). But the release
+        // is gated on the PIN's own sealed deadline, not the presented
+        // one (rework 4, #1): the presented deadline is sealed by
+        // whichever key is accepted, including the previous key during
+        // the rotation window, so a forged expired record releases
+        // nothing here. The chain reservation goes only when the shared
+        // store witnesses that the record was never restored elsewhere,
+        // and only when the presented payload digests to the pin's:
         // expiry proves it can never be spent in the future, not that it
         // was never spent in the past, and another kernel may have restored
         // it before the deadline and still hold its grant (review #1). With
@@ -2679,7 +2705,7 @@ impl Agent {
         // tombstoned record (whose pin is already gone, and whose
         // reservation stays because another kernel may hold the restored
         // grant) trigger no release; a forged record that is also expired
-        // releases its pin here, and the deadline refusal below still
+        // releases nothing here, and the deadline refusal below still
         // applies (the pin witness runs after the attrs validation,
         // before the claim); and before the "already live"
         // check below, so an expired record whose exporting handle is still
@@ -2702,11 +2728,7 @@ impl Agent {
                 .map(|store| !store.is_restored(&record.record_id))
                 .unwrap_or(false);
             let mut kernel = self.cell.borrow_mut();
-            if never_restored {
-                release_pin_and_reservation(&mut kernel, record.record_id);
-            } else {
-                release_pin(&mut kernel, record.record_id);
-            }
+            release_expired_pin(&mut kernel, record, never_restored);
         }
         {
             let kernel = self.cell.borrow();
@@ -2782,26 +2804,27 @@ impl Agent {
             Some(expires_at) if expires_at <= now => {
                 // The record can never be restored again on this kernel, so
                 // release its export pin instead of leaking it for the
-                // kernel's lifetime (R2-PERSIST-02). The pin is this
-                // kernel's own export state, and the deadline is sealed, so
-                // no new trust is needed; a record this kernel never
-                // exported has no pin here and this is a no-op. The chain
-                // reservation goes only when the shared store witnesses
-                // that the record was never restored elsewhere (review #1):
-                // expiry proves it can never be spent in the future, not
-                // that it was never spent in the past. With no store, or
-                // when the store reports restored (or cannot answer), the
-                // pin is released and the reservation stays.
+                // kernel's lifetime (R2-PERSIST-02). The release is gated
+                // on the PIN's own sealed deadline, not the presented one
+                // (rework 4, #1): the presented deadline is sealed by
+                // whichever key is accepted, including the previous key,
+                // so a forged expired record releases nothing here — the
+                // pin is this kernel's own export state, and only its own
+                // deadline is trusted for the release. A record this kernel
+                // never exported has no pin here and this is a no-op. The
+                // chain reservation goes only when the shared store
+                // witnesses that the record was never restored elsewhere
+                // (review #1) and the presented payload digests to the
+                // pin's: expiry proves it can never be spent in the
+                // future, not that it was never spent in the past. With no
+                // store, or when the store reports restored (or cannot
+                // answer), the pin is released and the reservation stays.
                 let never_restored = store
                     .as_deref()
                     .map(|store| !store.is_restored(&record.record_id))
                     .unwrap_or(false);
                 let mut kernel = self.cell.borrow_mut();
-                if never_restored {
-                    release_pin_and_reservation(&mut kernel, record.record_id);
-                } else {
-                    release_pin(&mut kernel, record.record_id);
-                }
+                release_expired_pin(&mut kernel, record, never_restored);
                 return Err(Error::persistence("the record's deadline has passed"));
             }
             Some(expires_at) => {
@@ -2835,6 +2858,25 @@ impl Agent {
             return Err(Error::InvalidArgument("capability grants no methods"));
         }
         check_method_names(&attrs)?;
+        // Defence in depth (rework 4, #1): an id this kernel exported and
+        // consumed, never restored here, with no pin left, is no longer
+        // outstanding — its pin was released (genuinely expired, or reaped
+        // after a restore elsewhere), so a restore here would mint
+        // authority over an object the pin no longer keeps resident
+        // (round 32, #3). Refuse it before the witness and the claim. A
+        // record this kernel never exported is not consumed here, and a
+        // live export still holds its pin, so neither is refused.
+        {
+            let kernel = self.cell.borrow();
+            if kernel.consumed_records.contains(&record.record_id)
+                && !kernel.restored_records.contains(&record.record_id)
+                && !kernel.record_pins.contains_key(&record.record_id)
+            {
+                return Err(Error::persistence(
+                    "the record this kernel exported is no longer outstanding",
+                ));
+            }
+        }
         // The pin witness (R2-PERSIST-05 rework 3, #1): the re-seal is not
         // the only path that mints authority from a sealed record — restore
         // is, and until now it never consulted the pin's payload binding.
@@ -2852,10 +2894,15 @@ impl Agent {
         // code (RPC-07), not the forgery code — validity before
         // provenance. The seal, binding and tombstone checks above still
         // run first, and no kernel borrow is held past this block: the
-        // claim and the mint below run without one, as before. A record
-        // this kernel never exported has no pin, and the check cannot
-        // apply to it: a forged record with a fresh id restores while the
-        // window is open (residual R1, ADR-0010).
+        // claim and the mint below run without one, as before. The expiry
+        // branches above already gated any pin release on the pin's own
+        // sealed deadline (rework 4, #1), so a forged expired record
+        // cannot release the pin before this block runs; and a record
+        // this kernel exported whose pin is gone is refused just above
+        // as no longer outstanding. A record this kernel never exported
+        // has no pin, and the check cannot apply to it: a forged record
+        // with a fresh id restores while the window is open (residual
+        // R1, ADR-0010).
         {
             let kernel = self.cell.borrow();
             if let Some(pin) = kernel.record_pins.get(&record.record_id) {
@@ -3923,7 +3970,10 @@ impl Agent {
     /// [`Agent::restorable_export_pin_count_with`] when the deployment's
     /// shared store is at hand. The wall clock is refreshed first, so a
     /// pin past its wall-clock deadline is not counted until some other
-    /// operation happens to advance the clock.
+    /// operation happens to advance the clock. The refresh is skipped
+    /// when the cell is busy — a caller holding a shared borrow through
+    /// [`Agent::cell`] still gets the count, with the clock as last
+    /// refreshed (rework 4, #3).
     pub fn restorable_export_pin_count(&self) -> usize {
         self.restorable_export_pin_count_inner(None)
     }
@@ -3950,10 +4000,15 @@ impl Agent {
         &self,
         store: Option<&dyn crate::persistence::RecordStore>,
     ) -> usize {
-        let mut kernel = self.cell.borrow_mut();
-        refresh_clock(&mut kernel);
-        let ids: Vec<[u8; 32]> = kernel.record_pins.keys().copied().collect();
-        drop(kernel);
+        // A query must not panic on a shared borrow: the clock refresh
+        // takes the cell mutably, so it is attempted with `try_borrow_mut`
+        // and skipped when the cell is busy — an embedder holding a read
+        // borrow through the public `Agent::cell()` still gets the count
+        // (rework 4, #3). The count itself only ever takes shared borrows.
+        if let Ok(mut kernel) = self.cell.try_borrow_mut() {
+            refresh_clock(&mut kernel);
+        }
+        let ids: Vec<[u8; 32]> = self.cell.borrow().record_pins.keys().copied().collect();
         let mut count = 0;
         for record_id in ids {
             let restorable = {
@@ -8506,16 +8561,29 @@ impl Kernel {
                 // `cap.dropped` event above is the whole story — because
                 // the orphan event's "still restorable" claim would be
                 // false for it, and the stranded event's "the key stopped
-                // being accepted" claim would be false too. The clock is
-                // refreshed before judging expiry, so a wall-clock deadline
-                // that passed since the last dispatch is seen here.
+                // being accepted" claim would be false too. That dead set
+                // is complete: expired, tombstoned own id, tombstoned
+                // sealed ancestor — and ONLY that set is silent
+                // (rework 4, #4). A pin that is merely unrestorable right
+                // now — durable capabilities disabled, or a bounded pin in
+                // the other clock domain — is reported orphaned: the pin
+                // is kept and the record becomes restorable again when
+                // durable is re-enabled or the clock switches back, so
+                // the AR-03 signal must not vanish for a live pin. The
+                // clock is refreshed before judging expiry, so a wall-clock
+                // deadline that passed since the last dispatch is seen here.
                 refresh_clock(&mut *kernel);
                 let pin = kernel.record_pins.get(&record.record_id);
-                let restorable = pin.is_some_and(|p| pin_restorable(kernel, &record.record_id, p));
+                let dead = pin.is_some_and(|p| pin_dead(kernel, &record.record_id, p));
                 let key_accepted = pin.is_some_and(|p| pin_seal_key_accepted(kernel, p));
-                if restorable {
+                // A dead pin reports neither event; a live pin whose key is
+                // still accepted is orphaned — even when it is merely
+                // unrestorable right now (durable disabled, other clock
+                // domain) — and a live pin whose key stopped being accepted
+                // is stranded (rework 4, #4).
+                if !dead && key_accepted {
                     kernel.push_event(Event::CapRecordOrphaned(id));
-                } else if !key_accepted {
+                } else if !dead {
                     kernel.push_event(Event::CapRecordStranded(id));
                 }
             }
@@ -9554,8 +9622,12 @@ fn release_reservation(kernel: &mut Kernel, pin: &RecordPin) {
 
 /// Release a record's export pin and return the chain reservation it
 /// implies (R2-PERSIST-02). Callers must already hold the witness: the
-/// record's deadline has passed (the reaper, and the restore refusal
-/// below) AND the shared store reports it was never restored elsewhere.
+/// PIN's own sealed deadline has passed (the reaper, which judges
+/// `pin_expired`, and the restore refusal below, which gates on it too —
+/// rework 4, #1: the presented record's deadline is never the witness,
+/// it is sealed by whichever key is accepted) AND the shared store
+/// reports it was never restored elsewhere — and, for the restore
+/// refusal, the presented payload digests to the pin's.
 /// Expiry alone is not the witness — it proves the record can never be
 /// spent in the future, not that it was never spent in the past, and
 /// another kernel may have restored it before the deadline and still hold
@@ -9569,6 +9641,44 @@ fn release_reservation(kernel: &mut Kernel, pin: &RecordPin) {
 fn release_pin_and_reservation(kernel: &mut Kernel, record_id: [u8; 32]) {
     if let Some(pin) = release_pin(kernel, record_id) {
         release_reservation(kernel, &pin);
+    }
+}
+
+/// Release an export pin on a refused restore of an expired record, gated
+/// on the pin's own sealed deadline (R2-PERSIST-05 rework 4, #1).
+///
+/// The presented record's deadline is sealed by whichever key is
+/// accepted, including the previous key during the rotation window —
+/// exactly the key the pin witness exists to distrust — so it can never
+/// be the witness for releasing the pin: a forged record with a past
+/// deadline would release the pin (and, with a store witness, its
+/// reservation) and then a widened same-id record would restore with no
+/// witness at all. The release runs only when the pin's own sealed
+/// deadline has passed (`pin_expired`), judged on the pin this kernel
+/// recorded at export. The reservation returns only when the presented
+/// record's seal material additionally digests to the pin's — the
+/// presented payload is then the exported one, so the store's "never
+/// restored" witness answers for this record, not for a forgery. A record
+/// this kernel never exported has no pin here and this is a no-op.
+fn release_expired_pin(
+    kernel: &mut Kernel,
+    record: &crate::persistence::CapabilityRecord,
+    never_restored: bool,
+) {
+    let (pin_expired_now, digest_matches) = match kernel.record_pins.get(&record.record_id) {
+        Some(pin) => (
+            pin_expired(kernel, pin),
+            *blake3::hash(&record.seal_material()).as_bytes() == pin.seal_material,
+        ),
+        None => return,
+    };
+    if !pin_expired_now {
+        return;
+    }
+    if never_restored && digest_matches {
+        release_pin_and_reservation(kernel, record.record_id);
+    } else {
+        release_pin(kernel, record.record_id);
     }
 }
 
@@ -9626,6 +9736,27 @@ fn pin_restorable(kernel: &Kernel, record_id: &[u8; 32], pin: &RecordPin) -> boo
         && !pin_expired(kernel, pin)
         && !kernel.revoked_records.contains(record_id)
         && !pin
+            .ancestor_record_ids
+            .iter()
+            .any(|id| kernel.revoked_records.contains(id))
+}
+
+/// True when a pin's record can never restore again on any later state of
+/// this kernel: its sealed deadline has passed, or its own id or a sealed
+/// ancestor's id is tombstoned (rework 4, #4). This is the drop's silent
+/// set: only a dead pin reports neither `cap.record-orphaned` nor
+/// `cap.record-stranded`. A pin that is merely unrestorable right now —
+/// durable capabilities disabled, or a bounded pin in the other clock
+/// domain — is NOT dead: the pin is kept and the record becomes
+/// restorable again when durable is re-enabled or the clock switches
+/// back, so the drop reports `cap.record-orphaned` for it. A pin whose
+/// sealing key is no longer accepted is stranded, unless it is dead.
+/// The caller must have refreshed the clock first, so a wall-clock
+/// deadline that passed since the last dispatch is seen here.
+fn pin_dead(kernel: &Kernel, record_id: &[u8; 32], pin: &RecordPin) -> bool {
+    pin_expired(kernel, pin)
+        || kernel.revoked_records.contains(record_id)
+        || pin
             .ancestor_record_ids
             .iter()
             .any(|id| kernel.revoked_records.contains(id))

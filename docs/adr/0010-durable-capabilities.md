@@ -89,8 +89,13 @@ Two fields make the record a credential rather than a suggestion:
   a forged budget, binding or ancestor list is refused), refuses a
   tombstoned id (its own or a sealed ancestor's), and requires durable
   capabilities to be enabled — so a forged previous-key record for a
-  pinned id cannot be carried past the retire under the current key,
-  assuming the previous key is uncompromised. That guarantee is the pin
+  pinned id cannot be carried past the retire under the current key.
+  The forged payload the witness exists for IS one signed by the previous key,
+  and the witness refuses it because the pin's Blake3 digest binds the sealed
+  fields the export recorded: a payload that differs is refused, and the expiry
+  branches consult the pin's own sealed deadline before releasing it, so a
+  forged expired record cannot release the pin first (rework 4, #1). That
+  guarantee is the pin
   witness: it binds only records this kernel exported. A forged record
   with a fresh id, or on a kernel that never exported it, has no pin,
   and restores while the window is open (residual R1); a compromised key
@@ -114,7 +119,10 @@ Two fields make the record a credential rather than a suggestion:
   emits the retire event as well (rework 3, #5), so the window's open
   and close are on the tape whichever path closes it; rotating before any
   key is set only
-  sets the new key and emits nothing. Retired key bytes are dropped, not
+  sets the new key and emits nothing. Rotating to the current key's bytes
+  is a no-op and emits nothing, and retiring a previous key that is the
+  current key's bytes emits nothing either — those bytes stay accepted
+  (rework 4, #2). Retired key bytes are dropped, not
   zeroized (the crate carries no zeroize dependency); a holder of the
   `Agent` is trusted code, so this is a documented residual.
 
@@ -150,10 +158,16 @@ a **re-mint**, never a resurrection:
   stranded, not restorable: its pin is kept (a rotate-back can make it
   restorable again) and the drop reports `cap.record-stranded` instead of
   `cap.record-orphaned` (rework 2, F6). Restorable is one shared predicate
-  (rework 3, #3/#4), used by the count and the drop alike: a record whose
-  sealing key is accepted but whose deadline passed, or whose sealed
-  ancestor is tombstoned, is not restorable either, and its drop reports
-  neither event — it is dead, not stranded. The count is a local
+  (rework 3, #3/#4) for the count: a record whose sealing key is accepted
+  but whose deadline passed, or whose sealed ancestor is tombstoned, is
+  not restorable. The drop does not reuse that predicate wholesale
+  (rework 4, #4): it reports neither event only for a dead pin — its
+  sealed deadline passed, its own id is tombstoned, or a sealed ancestor
+  is tombstoned — and it reports `cap.record-orphaned` for a pin that is
+  merely unrestorable right now (durable capabilities disabled, or a
+  bounded pin in the other clock domain), because the pin is kept and the
+  record becomes restorable again when durable is re-enabled or the clock
+  switches back. The count is a local
   pin/key/deadline view: a record restored on another kernel still counts
   until the exporter reaps it from the shared store (residual R2). An
   *expired* record is provably unrestorable on this
@@ -161,14 +175,17 @@ a **re-mint**, never a resurrection:
   state, not live authority (R2-PERSIST-02): the pin carries the record's
   sealed deadline, and the kernel releases it when the deadline has passed
   in this kernel's clock domain, lazily when a restore of the record is
-  refused, or when the operator calls `Agent::release_expired_pins`. The
+  refused — gated on the PIN's own sealed deadline, never the presented
+  record's (rework 4, #1) — or when the operator calls
+  `Agent::release_expired_pins`. The
   chain reservation is returned only with a witness: expiry proves the
   record can never be spent in the future, not that it was never spent in
   the past — another kernel may have restored it before the deadline and
   still hold its grant, so returning the reservation then would mint a
   second copy of the grant (R2-PERSIST-02 review #1). The reservation
   returns only when the shared store reports the record was never restored
-  (`RecordStore::is_restored`); with no store to ask, the pin is released
+  (`RecordStore::is_restored`) AND the presented payload digests to the
+  pin's (rework 4, #1); with no store to ask, the pin is released
   and the reservation stays. A record restored on another kernel releases
   its pin when the exporter reaps it from the shared store
   (`Agent::release_restored_pins`); the reservation stays, because it now

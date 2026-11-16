@@ -179,6 +179,26 @@ fn durable_ttl_attrs(ttl_ms: u64) -> CapAttrs {
     attrs
 }
 
+/// Advance the virtual clock by one simulated round trip: mint a clock
+/// capability on object 1 and call it once (rework 4, #1). With
+/// `set_latency(100)` the clock lands exactly 100 ms ahead.
+#[cfg(feature = "test-utils")]
+fn advance_clock_once(agent: &Agent, provider: ProviderId) {
+    let clock = agent
+        .mint(provider, 1, CapAttrs::new(&["echo"]))
+        .expect("clock cap");
+    let n = LANE_SEQ.fetch_add(1, Ordering::SeqCst);
+    let lane = agent
+        .create_lane(format!("persist05-clock-{n}"), Budget::default())
+        .expect("lane");
+    let promise = agent.call(lane, &clock, "echo", Vec::new()).expect("call");
+    agent.run();
+    let _ = promise.value();
+    drop(promise);
+    drop(clock);
+    agent.run();
+}
+
 /// A grandchild exported from a restored grant, whose sealed ancestor list
 /// names a parent record id that is then tombstoned by replay (rework 3,
 /// #3/#4): mint a durable parent, attenuate a child, export the child,
@@ -1848,5 +1868,512 @@ fn set_record_seal_key_reinstating_the_previous_key_emits_no_false_retirement() 
             .count(),
         0,
         "replacing both keys with a window open emits no reinstatement"
+    );
+}
+
+/// Rework 4, #1. The pin witness is bypassed by a caller-supplied expired
+/// deadline — fixed: both expiry branches gate the release on the pin's
+/// own sealed deadline, and the reservation returns only when the
+/// presented payload digests to the pin's. A forged expired same-id
+/// record sealed under the old key releases nothing: the pin stays, the
+/// ancestor meter stays reserved, the widened same-id record is refused
+/// with "sealed fields differ", and the genuine record still restores
+/// exactly once — then the genuine chain launders no further: attenuated
+/// and re-exported under the new key, it restores after the retire and
+/// calls on a K1-only kernel.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_forged_expired_restore_cannot_release_the_pin_or_be_laundered() {
+    let secret = [0x7c; 32];
+    let key_old = [0x9c; 32];
+    let key_new = [0x9d; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.set_latency(100);
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a.mint_bound(&owner, pa, 0, root_attrs).expect("root");
+    assert_eq!(a.remaining_calls(&root).expect("remaining"), 10);
+    let mut child_attrs = CapAttrs::new(&["echo"])
+        .with_budget(Budget::calls(4))
+        .with_ttl_ms(30_000);
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = a.attenuate(&root, child_attrs).expect("child");
+    let record = a.export_capability(&child).expect("export");
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "setup: the export must reserve 4 of the root's 10 calls"
+    );
+    drop(child);
+    a.run();
+    a.rotate_record_seal_key(key_new).expect("rotate");
+    // The virtual clock is 0 until a dispatch: one round trip puts it at
+    // 100, past the forged deadline of 1 but far short of the pin's own
+    // deadline (30_000), so only the presented deadline claims expiry.
+    advance_clock_once(&a, pa);
+    assert_eq!(a.now_ms(), 100, "setup: the clock must read 100");
+    let mut store = MemoryRecordStore::new();
+    // Step 1: the forged expired copy, sealed under the old key. In the
+    // pre-fix code this released the pin AND the reservation (the store
+    // witnesses "never restored") and returned rpc/persistence.
+    let mut forged_expired = record.clone();
+    forged_expired.expires_at = Some(1);
+    forged_expired.bound_to = Some(owner.fingerprint());
+    forged_expired.seal_with(&key_old);
+    assert!(
+        forged_expired.seal_is_valid(&key_old),
+        "the forged expired record seals under the old key"
+    );
+    let refused = a.restore_capability_with(&forged_expired, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the forged expired restore must be refused"
+    );
+    let error = refused.expect_err("the forged expired restore must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the forged expired record must not release the pin"
+    );
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the pin stays restorable after the forged expired attempt"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "the forged expired record must not return the reservation"
+    );
+    // Step 2: the widened same-id record — future deadline, inflated
+    // budget, empty ancestor list — sealed under the old key. With the
+    // pin still held, the witness refuses it.
+    let mut widened = record.clone();
+    widened.budget.max_calls += 1;
+    widened.budget.max_bytes += 1;
+    widened.ancestor_record_ids = Vec::new();
+    widened.bound_to = Some(owner.fingerprint());
+    widened.seal_with(&key_old);
+    let refused = a.restore_capability_with(&widened, &owner, Some(&mut store));
+    assert!(refused.is_err(), "the widened restore must be refused");
+    let error = refused.expect_err("the widened restore must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("sealed fields differ"),
+        "the widened restore is refused by the pin witness: {error}"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the widened record releases no pin"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "the widened record returns no reservation"
+    );
+    // Step 3: the genuine record still restores exactly once.
+    let restored = a
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("the genuine record restores after the forgeries");
+    assert!(call_ok(&a, &restored, b"durable-owner"));
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(refused.is_err(), "the genuine record restores exactly once");
+    assert_eq!(
+        refused
+            .expect_err("the genuine record restores exactly once")
+            .code(),
+        "rpc/persistence"
+    );
+    // Step 4: the laundering tail — the genuine chain, attenuated and
+    // re-exported under the new key, restores after the retire and calls
+    // on a K1-only kernel. The forgeries above never minted a
+    // current-key child, so there is nothing to launder.
+    // The restored grant holds 4 calls and a ~30 s lease: the child must
+    // narrow both, or the attenuation refuses the widening.
+    let mut child2_attrs = CapAttrs::new(&["echo"])
+        .with_budget(Budget::calls(2))
+        .with_ttl_ms(1000);
+    child2_attrs.persistence = CapPersistence::Durable;
+    let child2 = a
+        .attenuate(&restored, child2_attrs)
+        .expect("attenuate a child");
+    let child_record = a.export_capability(&child2).expect("export the child");
+    a.retire_previous_record_seal_key();
+    let (g, _pg) = keyed_agent(secret, key_new);
+    let restored_child = g
+        .restore_capability_in_process_only(&child_record, &owner)
+        .expect("the current-key child restores after the retire");
+    assert!(call_ok(&g, &restored_child, b"durable-owner"));
+}
+
+/// Rework 4, #1 (digest gate). A forged payload for a genuinely expired
+/// pin releases the pin — its own deadline passed — but keeps the
+/// reservation: the presented payload does not digest to the pin's, so
+/// the store's "never restored" witness does not answer for this
+/// record. The control (the genuine expired record, same setup) returns
+/// pin AND reservation, so only the payload differs.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_forged_payload_for_a_genuinely_expired_pin_keeps_the_reservation() {
+    let secret = [0x7c; 32];
+    let key_old = [0x9c; 32];
+    // Forged case: the payload differs from the pin's, so the reservation
+    // stays even though the pin itself is genuinely expired.
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.set_latency(100);
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a.mint_bound(&owner, pa, 0, root_attrs).expect("root");
+    let mut child_attrs = CapAttrs::new(&["echo"])
+        .with_budget(Budget::calls(4))
+        .with_ttl_ms(100);
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = a.attenuate(&root, child_attrs).expect("child");
+    let record = a.export_capability(&child).expect("export");
+    drop(child);
+    a.run();
+    advance_clock_once(&a, pa);
+    assert_eq!(a.now_ms(), 100, "setup: the clock must read 100");
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "setup: the pin is genuinely expired"
+    );
+    let mut forged = record.clone();
+    forged.budget.max_calls += 1;
+    forged.bound_to = Some(owner.fingerprint());
+    forged.seal_with(&key_old);
+    let mut store = MemoryRecordStore::new();
+    let refused = a.restore_capability_with(&forged, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the forged expired restore must be refused"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the forged expired restore must be refused")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "the genuinely expired pin is released"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "the forged payload keeps the reservation: the digest differs"
+    );
+    // Control: the genuine expired record, same setup, returns pin AND
+    // reservation — only the payload differs from the forged case.
+    let (b, pb) = keyed_agent(secret, key_old);
+    b.set_latency(100);
+    let root_b = b
+        .mint_bound(&owner, pb, 0, {
+            let mut attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+            attrs.persistence = CapPersistence::Durable;
+            attrs
+        })
+        .expect("root");
+    let child_b = b
+        .attenuate(&root_b, {
+            let mut attrs = CapAttrs::new(&["echo"])
+                .with_budget(Budget::calls(4))
+                .with_ttl_ms(100);
+            attrs.persistence = CapPersistence::Durable;
+            attrs
+        })
+        .expect("child");
+    let record_b = b.export_capability(&child_b).expect("export");
+    drop(child_b);
+    b.run();
+    advance_clock_once(&b, pb);
+    let mut store_b = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&record_b, &owner, Some(&mut store_b));
+    assert!(
+        refused.is_err(),
+        "the genuine expired restore must be refused"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the genuine expired restore must be refused")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        b.export_pin_count(),
+        0,
+        "the genuine expired pin is released"
+    );
+    assert_eq!(
+        b.remaining_calls(&root_b).expect("remaining"),
+        10,
+        "control: the genuine payload returns the reservation"
+    );
+}
+
+/// Rework 4, #1 (defence in depth). An id this kernel exported and
+/// consumed, never restored here, with no pin left, is no longer
+/// outstanding: after a cross-kernel restore and a reap of the pin, a
+/// restore on the exporting kernel is refused as "no longer
+/// outstanding" — before the store claim, not by the claim failing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_consumed_record_with_no_pin_left_is_no_longer_outstanding() {
+    let secret = [0x7c; 32];
+    let key = [0x9c; 32];
+    let (a, pa) = keyed_agent(secret, key);
+    let (b, _pb) = keyed_agent(secret, key);
+    let owner = admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable cap");
+    let record = a.export_capability(&cap).expect("export");
+    drop(cap);
+    a.run();
+    let mut store = MemoryRecordStore::new();
+    let restored = b
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("restore on B");
+    assert!(call_ok(&b, &restored, b"durable-owner"));
+    assert_eq!(
+        a.release_restored_pins(&mut store),
+        1,
+        "A reaps the restored pin"
+    );
+    assert_eq!(a.export_pin_count(), 0, "A holds no pin afterwards");
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(refused.is_err(), "the reaped record must not restore on A");
+    let error = refused.expect_err("the reaped record must not restore on A");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("no longer outstanding"),
+        "the refusal names the spent id: {error}"
+    );
+}
+
+/// Rework 4, #2. Rotating to the current key's bytes replaces nothing:
+/// no `RecordSealKeyRotated`, no window, and closing it afterwards
+/// emits no `RecordSealKeyRetired` — nor does setting the same bytes.
+/// A real rotation still emits exactly one rotation event.
+#[cfg(feature = "test-utils")]
+#[test]
+fn rotating_to_the_current_key_emits_no_transition_events() {
+    let secret = [0x84; 32];
+    let key = [0xa8; 32];
+    let (a, _pa) = keyed_agent(secret, key);
+    a.rotate_record_seal_key(key)
+        .expect("rotating to the current bytes is a no-op");
+    assert!(
+        !a.has_previous_record_seal_key(),
+        "rotating to the current bytes opens no window"
+    );
+    assert_eq!(
+        a.events()
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRotated))
+            .count(),
+        0,
+        "rotating to the current bytes emits no rotation event"
+    );
+    a.retire_previous_record_seal_key();
+    assert!(
+        !a.has_previous_record_seal_key(),
+        "the retire leaves no window"
+    );
+    assert_eq!(
+        a.events()
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        0,
+        "retiring an identical-bytes window emits no retirement"
+    );
+    a.set_record_seal_key(key);
+    let events = a.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        0,
+        "setting the current bytes emits no retirement"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyReinstated))
+            .count(),
+        0,
+        "setting the current bytes emits no reinstatement"
+    );
+    // Control: a real rotation still emits exactly one rotation event,
+    // and the window is genuinely open.
+    let key_new = [0xa9; 32];
+    a.rotate_record_seal_key(key_new)
+        .expect("a real rotation opens the window");
+    assert!(
+        a.has_previous_record_seal_key(),
+        "the real rotation opens a window"
+    );
+    assert_eq!(
+        a.events()
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRotated))
+            .count(),
+        1,
+        "a real rotation emits exactly one rotation event"
+    );
+}
+
+/// Rework 4, #3. A query must not panic on a shared borrow: holding a
+/// read borrow on the public `Agent::cell()` and asking the restorable
+/// count still returns the count — the clock refresh is skipped while
+/// the cell is busy.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_restorable_count_does_not_panic_on_a_shared_borrow() {
+    let secret = [0x85; 32];
+    let key = [0xab; 32];
+    let (a, pa) = keyed_agent(secret, key);
+    let _record = export_one(&a, pa);
+    let borrow = a.cell().borrow();
+    let count = a.restorable_export_pin_count();
+    assert_eq!(
+        count, 1,
+        "the count returns under a shared borrow (refresh skipped)"
+    );
+    drop(borrow);
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the count is still 1 after the borrow is released"
+    );
+}
+
+/// Rework 4, #4 (option b). The drop's silent set is only the genuinely
+/// dead pins: dropping an exported handle with durable capabilities
+/// disabled, or with a bounded pin in the other clock domain, still
+/// reports `cap.record-orphaned` — the pin is kept and the record
+/// becomes restorable again — while a dead pin reports neither event
+/// (pinned by the rework-3 tests).
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_live_pin_drops_orphaned_when_durable_is_disabled_or_the_domain_differs() {
+    // (a) Durable capabilities disabled: the count is 0, but the drop
+    // still reports the orphan — the pin is kept.
+    let secret = [0x86; 32];
+    let key = [0xac; 32];
+    let (a, pa) = keyed_agent(secret, key);
+    let owner = admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable cap");
+    let _record = a.export_capability(&cap).expect("export");
+    let id = cap.id();
+    a.set_durable_capabilities(false);
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "setup: the count is zero while durable is disabled"
+    );
+    drop(cap);
+    a.run();
+    let events = a.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordOrphaned(found) if *found == id))
+            .count(),
+        1,
+        "a durable-disabled drop still reports cap.record-orphaned"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordStranded(found) if *found == id))
+            .count(),
+        0,
+        "a durable-disabled drop reports no stranding"
+    );
+    // (b) Bounded pin in the other clock domain: the count is 0, but the
+    // drop still reports the orphan — a switch back restores it.
+    let (b, pb) = keyed_agent(secret, key);
+    let cap_b = b
+        .mint_bound(&owner, pb, 0, durable_ttl_attrs(30_000))
+        .expect("durable cap with a 30 s lease");
+    let _record_b = b.export_capability(&cap_b).expect("export");
+    let id_b = cap_b.id();
+    b.use_wall_clock(true);
+    assert_eq!(
+        b.restorable_export_pin_count(),
+        0,
+        "setup: the count is zero in the other clock domain"
+    );
+    drop(cap_b);
+    b.run();
+    let events_b = b.events();
+    assert_eq!(
+        events_b
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordOrphaned(found) if *found == id_b))
+            .count(),
+        1,
+        "an other-domain drop still reports cap.record-orphaned"
+    );
+    assert_eq!(
+        events_b
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordStranded(found) if *found == id_b))
+            .count(),
+        0,
+        "an other-domain drop reports no stranding"
+    );
+}
+
+/// Rework 4, #5. The spec and the ADR state precisely what the pin
+/// witness covers: a pinned id whose payload differs and whose pin is
+/// still held — the forged payload IS one signed by the previous key —
+/// and the expiry branches consult the pin's own sealed deadline. The
+/// vacuous "assuming the previous key is uncompromised" claim must not
+/// come back: under that assumption the witness guards nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
+    let security = std::fs::read_to_string("docs/spec/security.md")
+        .expect("docs/spec/security.md is readable from the crate root");
+    let adr = std::fs::read_to_string("docs/adr/0010-durable-capabilities.md")
+        .expect("docs/adr/0010-durable-capabilities.md is readable from the crate root");
+    for (name, text) in [
+        ("security.md", security.as_str()),
+        ("ADR-0010", adr.as_str()),
+    ] {
+        assert!(
+            !text.contains("assuming the previous key is uncompromised"),
+            "{name} must not retreat to the vacuous previous-key assumption"
+        );
+    }
+    assert!(
+        security.contains("the pin's own sealed deadline"),
+        "security.md must name the pin-deadline gate"
+    );
+    assert!(
+        adr.contains("the pin's own sealed deadline"),
+        "ADR-0010 must name the pin-deadline gate"
+    );
+    assert!(
+        security.contains(
+            "the forged payload the witness exists for IS one signed by the previous key"
+        ),
+        "security.md must state that the witness distrusts the previous key's payload"
+    );
+    assert!(
+        adr.contains("The forged payload the witness exists for IS one signed by the previous key"),
+        "ADR-0010 must state that the witness distrusts the previous key's payload"
     );
 }
