@@ -890,6 +890,22 @@ struct RecordPin {
     seal_key_fingerprints: Vec<[u8; 32]>,
 }
 
+/// What a restore mints under: the budget/tree lineage the restored grant
+/// stands in, the sealed ancestor record ids it carries, and the absolute
+/// deadline it must not outlive.
+///
+/// The three travel together because `mint_restored` takes seven arguments
+/// without them (clippy's `too_many_arguments`); they are also one idea —
+/// the restored grant's recorded provenance. The deadline is fixed in
+/// `restore_capability_with` before the provider and store callouts
+/// (rework 5, #4): a callout that advances the clock must not stretch it,
+/// so the mint takes the absolute value instead of recomputing `now + ttl`.
+struct RestoreProvenance<'a> {
+    lineage: &'a [CapId],
+    ancestor_record_ids: &'a [[u8; 32]],
+    expires_at: Option<u64>,
+}
+
 /// It performs no I/O of its own; transports hand it envelopes and take the
 /// results back. Holding the kernel is the only way to reach a provider.
 pub struct Kernel {
@@ -951,6 +967,42 @@ pub struct Kernel {
     /// sequential leaf revokes were quadratic; it is maintained on insert,
     /// remove and the restore-time id rewrite instead (round 47, F3).
     record_index: BTreeMap<[u8; 32], BTreeSet<CapId>>,
+    /// Reverse index: for each sealed ancestor record id, the live
+    /// capabilities that stand under it (rework 5, #1).
+    ///
+    /// A tombstone names one record id, but the kill switch must reach
+    /// every live capability restored or attenuated under it: a restored
+    /// grant carries the tombstoned id only in `ancestor_record_ids`, not
+    /// as its own `record_id`, so `record_index` cannot see it. This index
+    /// answers `tombstone_record` in one lookup per id instead of scanning
+    /// every capability. Maintained on insert and remove, like
+    /// `record_index`.
+    ancestor_index: BTreeMap<[u8; 32], BTreeSet<CapId>>,
+    /// Reverse index: for each sealed ancestor record id, the export pins
+    /// whose sealed ancestor list names it (rework 5, #2).
+    ///
+    /// A tombstone releases the pin it names, but a descendant pin — an
+    /// export from a capability standing under the tombstoned id — is dead
+    /// too (`pin_dead`) and would otherwise hold its provider object until
+    /// the kernel dies. Maintained with `record_pins`: added on export,
+    /// removed by `release_pin`.
+    pin_ancestor_index: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// Record ids whose pins were released by a replay tombstone — a
+    /// tombstone with no live cap naming the id (rework 5, #7).
+    ///
+    /// The pin is gone, so a later restore or re-seal of the record cannot
+    /// consult its ancestor list — but the refusal is still a revocation,
+    /// not a missing pin: a stripped record must not come back as
+    /// `rpc/persistence` ("no longer outstanding" / "not an outstanding
+    /// record") when the reason its pin is gone is a tombstoned ancestor.
+    /// Only a replay tombstone records here: when the tombstone revoked a
+    /// live chain the descendant ids are tombstoned directly (see
+    /// `mark_tombstoned`) and no receipt is needed. One entry per released
+    /// pin, insert-only like `consumed_records`, which the record-id
+    /// ceiling already bounds: a pin exists only for an exported
+    /// (consumed) record id, so this set can never hold more ids than
+    /// `consumed_records` does.
+    ancestor_tombstoned_pins: BTreeSet<[u8; 32]>,
     /// Live capability records per `(provider, object)`.
     ///
     /// `on_drop` fires once per object, when its last record goes. Scanning
@@ -1657,6 +1709,9 @@ impl Agent {
             record_id_ceiling: MAX_RECORD_IDS,
             children: BTreeMap::new(),
             record_index: BTreeMap::new(),
+            ancestor_index: BTreeMap::new(),
+            pin_ancestor_index: BTreeMap::new(),
+            ancestor_tombstoned_pins: BTreeSet::new(),
             object_records: BTreeMap::new(),
             record_pins: BTreeMap::new(),
             pin_roots: BTreeMap::new(),
@@ -1927,8 +1982,12 @@ impl Agent {
     /// current key, so that emits [`Event::RecordSealKeyReinstated`]
     /// instead of a false retirement — and replacing the current key with
     /// no window open emits `RecordSealKeyRetired` too: the emergency
-    /// compromised-key path used to be invisible. Setting the first key,
-    /// or the identical bytes, displaces nothing and emits nothing.
+    /// compromised-key path used to be invisible. Setting the first key
+    /// displaces nothing and emits nothing. Setting the identical bytes
+    /// is a no-op ONLY with no window open: a set while a window is open
+    /// still closes the window and retires the previous key (rework 5,
+    /// #5) — the set always clears the previous key, even when the new
+    /// bytes are the current key's.
     pub fn set_record_seal_key(&self, key: [u8; 32]) {
         let mut kernel = self.cell.borrow_mut();
         let previous = kernel.previous_record_key.take();
@@ -2331,6 +2390,46 @@ impl Agent {
             kernel = self.cell.borrow_mut();
             hash
         };
+        // (rework 5, #4) Re-validate after the provider callout, before
+        // anything is reserved: `module_identity` runs with no kernel
+        // borrow held, and the provider may call back into this `Agent` —
+        // revoking the capability, tombstoning its record id or a sealed
+        // ancestor, letting its deadline pass, or spending the grant the
+        // pre-callout checks measured. A refusal here burns nothing: the
+        // reserve below has not run yet.
+        {
+            let fresh = kernel
+                .caps
+                .get(&cap.id())
+                .cloned()
+                .ok_or(Error::UnknownCapability(cap_token(cap.id())))?;
+            if kernel.revoked_records.contains(&fresh.record_id) {
+                return Err(Error::Revoked(record_token(&fresh.record_id)));
+            }
+            if let Some(tombstoned) = fresh
+                .ancestor_record_ids
+                .iter()
+                .find(|id| kernel.revoked_records.contains(*id))
+            {
+                return Err(Error::Revoked(record_token(tombstoned)));
+            }
+            if fresh.expires_at.is_some() && fresh.wall_clock != kernel.wall_clock {
+                return Err(Error::Persistence(
+                    "the deadline belongs to another clock domain",
+                ));
+            }
+            if is_expired(&kernel, &fresh) {
+                kernel.push_event(Event::CapExpired(cap.id()));
+                return Err(Error::Revoked(cap_token(cap.id())));
+            }
+            for id in &chain {
+                let meter = meter_for(&kernel, *id)?
+                    .ok_or(Error::Persistence("the capability has no meter"))?;
+                meter
+                    .check_reserve(remaining_calls, remaining_bytes)
+                    .map_err(|_| Error::persistence("the grant is already committed"))?;
+            }
+        }
         let mut record = crate::persistence::CapabilityRecord {
             provider: provider_name,
             object: record.object,
@@ -2401,6 +2500,7 @@ impl Agent {
             seal_key_fingerprints: vec![*blake3::hash(&key).as_bytes()],
         };
         pin_root_add(&mut kernel, &pin);
+        pin_ancestor_add(&mut kernel, record.record_id, &pin);
         kernel.record_pins.insert(record.record_id, pin);
         *kernel.pin_counts.entry(pinned).or_insert(0) += 1;
         kernel.push_event(Event::CapExported(cap.id()));
@@ -2482,6 +2582,12 @@ impl Agent {
             {
                 return Err(Error::Revoked(record_token(tombstoned)));
             }
+            // (rework 5, #7) The pin is gone, but the reason it is gone
+            // matters: when a sealed ancestor's tombstone released it, the
+            // refusal is still a revocation, not a missing pin.
+            if kernel.ancestor_tombstoned_pins.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
             // The witness (R2-PERSIST-05 rework): the pin is the kernel's own
             // record that this id is an outstanding export of this kernel.
             // A forged id this deployment never issued has no pin, and a
@@ -2500,6 +2606,16 @@ impl Agent {
                     "the record is not an outstanding record issued by this kernel",
                 ));
             };
+            // (rework 5, #7) The pin's own ancestor list, before the
+            // digest: a stripped list is caught with `rpc/revoked`, not
+            // the payload code — the same order restore already uses.
+            if let Some(tombstoned) = pin
+                .ancestor_record_ids
+                .iter()
+                .find(|id| kernel.revoked_records.contains(*id))
+            {
+                return Err(Error::Revoked(record_token(tombstoned)));
+            }
             if *blake3::hash(&record.seal_material()).as_bytes() != pin.seal_material {
                 return Err(Error::persistence(
                     "the record's sealed fields differ from the record this kernel exported",
@@ -2683,6 +2799,12 @@ impl Agent {
             {
                 return Err(Error::Revoked(record_token(tombstoned)));
             }
+            // (rework 5, #7) As in `reseal_capability_record`: the pin
+            // may already be gone — released when a sealed ancestor was
+            // tombstoned — but the refusal is still a revocation.
+            if kernel.ancestor_tombstoned_pins.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
         }
         // The record's deadline is sealed, and this kernel can read it in its
         // own domain: if it has passed, the record can never be restored
@@ -2693,8 +2815,9 @@ impl Agent {
         // whichever key is accepted, including the previous key during
         // the rotation window, so a forged expired record releases
         // nothing here. The chain reservation goes only when the shared
-        // store witnesses that the record was never restored elsewhere,
-        // and only when the presented payload digests to the pin's:
+        // store witnesses that the record was never restored elsewhere
+        // (rework 5, #3: the presented payload's digest is not the gate —
+        // the store witness is keyed by record id, not by payload):
         // expiry proves it can never be spent in the future, not that it
         // was never spent in the past, and another kernel may have restored
         // it before the deadline and still hold its grant (review #1). With
@@ -2814,8 +2937,8 @@ impl Agent {
                 // never exported has no pin here and this is a no-op. The
                 // chain reservation goes only when the shared store
                 // witnesses that the record was never restored elsewhere
-                // (review #1) and the presented payload digests to the
-                // pin's: expiry proves it can never be spent in the
+                // (review #1; rework 5, #3: the presented payload's digest
+                // is not the gate): expiry proves it can never be spent in the
                 // future, not that it was never spent in the past. With no
                 // store, or when the store reports restored (or cannot
                 // answer), the pin is released and the reservation stays.
@@ -2838,6 +2961,13 @@ impl Agent {
             }
             None => None,
         };
+        // (rework 5, #4) The restored absolute deadline is fixed HERE,
+        // before the provider and store callouts below: `mint_restored`
+        // used to recompute `now_ms + ttl` after them, so a callout that
+        // advanced the clock stretched the sealed deadline past the
+        // original — a restored capability that outlived its record. The
+        // mint takes this absolute value directly.
+        let restored_expires_at = ttl_ms.map(|ttl| now.saturating_add(ttl));
         // A record whose budget disables a ceiling is not restorable; it is a
         // durable refusal, not a bad argument from the caller.
         record
@@ -3026,13 +3156,79 @@ impl Agent {
             store.claim(&record.record_id)?;
             store.sync()?;
         }
+        // (rework 5, #4) Re-validate after the callouts, before the mint:
+        // the provider's `module_identity` and the store's `claim`/`sync`
+        // run with no kernel borrow held, and either may call back into
+        // this `Agent` — advancing the clock, tombstoning the record or an
+        // ancestor, restoring the record, or releasing its pin. Every
+        // deterministic refusal the pre-callout checks settled is settled
+        // again here, against the clock as it stands now; a re-validation
+        // failure refuses with the claim already spent (fail-closed, as a
+        // failed mint would).
+        {
+            let mut kernel = self.cell.borrow_mut();
+            refresh_clock(&mut kernel);
+            let now = kernel.now_ms;
+            if kernel.revoked_records.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
+            if let Some(tombstoned) = record
+                .ancestor_record_ids
+                .iter()
+                .find(|id| kernel.revoked_records.contains(*id))
+            {
+                return Err(Error::Revoked(record_token(tombstoned)));
+            }
+            if kernel.ancestor_tombstoned_pins.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
+            if let Some(pin) = kernel.record_pins.get(&record.record_id) {
+                if let Some(tombstoned) = pin
+                    .ancestor_record_ids
+                    .iter()
+                    .find(|id| kernel.revoked_records.contains(*id))
+                {
+                    return Err(Error::Revoked(record_token(tombstoned)));
+                }
+            }
+            if record.expires_at.is_some_and(|expires_at| {
+                record.wall_clock == kernel.wall_clock && now >= expires_at
+            }) {
+                return Err(Error::persistence("the record's deadline has passed"));
+            }
+            if kernel.restored_records.contains(&record.record_id) {
+                return Err(Error::persistence("the record was already restored"));
+            }
+            if kernel
+                .record_index
+                .get(&record.record_id)
+                .is_some_and(|sharing| {
+                    sharing
+                        .iter()
+                        .any(|id| kernel.caps.get(id).is_some_and(|live| !live.revoked))
+                })
+            {
+                return Err(Error::persistence("the record is already live"));
+            }
+            if kernel.consumed_records.contains(&record.record_id)
+                && !kernel.restored_records.contains(&record.record_id)
+                && !kernel.record_pins.contains_key(&record.record_id)
+            {
+                return Err(Error::persistence(
+                    "the record this kernel exported is no longer outstanding",
+                ));
+            }
+        }
         let restored = self.mint_restored(
             peer,
             provider,
             record.object,
             attrs,
-            &lineage,
-            &record.ancestor_record_ids,
+            RestoreProvenance {
+                lineage: &lineage,
+                ancestor_record_ids: &record.ancestor_record_ids,
+                expires_at: restored_expires_at,
+            },
         )?;
         // A restore under the previous key is a migration in progress, not a
         // plain restore: the operator watches this event drain to know when
@@ -3237,8 +3433,7 @@ impl Agent {
         provider: ProviderId,
         object: u64,
         attrs: CapAttrs,
-        lineage: &[CapId],
-        ancestor_record_ids: &[[u8; 32]],
+        provenance: RestoreProvenance<'_>,
     ) -> Result<CapHandle> {
         if !peer.can_bind() {
             return Err(Error::Identity(
@@ -3252,7 +3447,7 @@ impl Agent {
             return Err(Error::InvalidArgument("capability grants no methods"));
         }
         check_method_names(&attrs)?;
-        if lineage.len() >= MAX_LINEAGE_DEPTH {
+        if provenance.lineage.len() >= MAX_LINEAGE_DEPTH {
             return Err(Error::Escalation("capability chain is too deep"));
         }
         let mut kernel = self.cell.borrow_mut();
@@ -3271,7 +3466,7 @@ impl Agent {
         // `restore_capability_with`, against the record's sealed
         // ancestor list (RPC-01). Both stay: neither subsumes the other.
         // (R-12 round 8, F7).
-        for ancestor in lineage {
+        for ancestor in provenance.lineage {
             if kernel
                 .caps
                 .get(ancestor)
@@ -3286,20 +3481,23 @@ impl Agent {
         let serial = skip_tombstoned_serials(&mut kernel, None);
         kernel.next_serial += 1;
         let id = CapId::derive(&kernel.secret, serial, None);
-        let expires_at = attrs.ttl_ms.map(|ttl| kernel.now_ms.saturating_add(ttl));
+        // The absolute deadline was fixed before the callouts, in
+        // `restore_capability_with` (rework 5, #4): recomputing it here
+        // from the live clock would let a callout that advanced the clock
+        // stretch the sealed deadline.
         let mut record = CapRecord::new(id, provider, object, attrs.clone());
-        record.expires_at = expires_at;
+        record.expires_at = provenance.expires_at;
         record.wall_clock = kernel.wall_clock;
         record.record_id = CapId::derive_record(&kernel.secret, serial, None);
-        if let Some(parent) = lineage.last() {
+        if let Some(parent) = provenance.lineage.last() {
             record.parent = Some(*parent);
         }
-        record.tree_ancestors = lineage.to_vec();
+        record.tree_ancestors = provenance.lineage.to_vec();
         // The restored grant stands under the same ancestors the exported
         // record did, so a later export of this capability seals the same
         // list (and a later attenuation extends it): the kill switch keeps
         // reaching through restores (RPC-01).
-        record.ancestor_record_ids = ancestor_record_ids.to_vec();
+        record.ancestor_record_ids = provenance.ancestor_record_ids.to_vec();
         // The restored grant stands where the exported capability stood: it is
         // linked under every ancestor still live, so `revoke` and
         // `reintroduce_to`, which walk the child index, reach it (round 44,
@@ -3312,7 +3510,7 @@ impl Agent {
         // record is entitled to.
         kernel.meters.insert(id, BudgetMeter::new(attrs.budget));
         kernel.insert_cap_record(record);
-        for ancestor in lineage {
+        for ancestor in provenance.lineage {
             // The same edge `attenuate` builds: the child index entry and the
             // ancestor's descendant count, which is what keeps the ancestor's
             // record and meter alive while a descendant can call through it.
@@ -3638,7 +3836,7 @@ impl Agent {
             }
         }
         for record_id in records {
-            mark_tombstoned(&mut kernel, record_id);
+            mark_tombstoned(&mut kernel, record_id, false);
         }
         // The peer's own work is bound to the certificate as well, so a rotation
         // has to carry it or the rotated peer's retry of an applied mutating call
@@ -3882,20 +4080,37 @@ impl Agent {
         {
             return Err(Error::BudgetExceeded("tombstones"));
         }
-        // A tombstoned record can never be restored, and the documented
-        // orphan workflow drops the handle before the tombstone, so no live
-        // capability may be left to revoke: the helper releases the pin and,
-        // when nothing else names the object, lets the provider reclaim it
-        // (round 38, F3).
-        mark_tombstoned(&mut kernel, record_id);
         // The registry keeps record id -> capabilities, so the caps a
         // tombstone must revoke come from one lookup instead of a scan of
-        // every capability (R-12 round 8, F5).
-        let live: Vec<CapId> = kernel
+        // every capability (R-12 round 8, F5). The kill switch reaches
+        // further than the id itself (rework 5, #1): a live capability
+        // restored or attenuated under the tombstoned id carries it only in
+        // `ancestor_record_ids`, so the ancestor index contributes those
+        // caps too — without them a restored grant stayed callable and
+        // exportable after its sealed ancestor was tombstoned. The live set
+        // is read before the tombstone lands, because it decides what the
+        // tombstone reaches: when a live cap names the id, the descendant
+        // record ids are tombstoned with their pins (rework 5, gate
+        // regression); when no live cap does, the tombstone is a replay and
+        // the descendant ids survive, with only the receipt recording why
+        // their pins are gone (rework 5, #7). The read is safe to move
+        // first: the helper touches neither `record_index` nor
+        // `ancestor_index`, so the set is the same either way.
+        let mut live: Vec<CapId> = kernel
             .record_index
             .get(&record_id)
             .map(|sharing| sharing.iter().copied().collect())
             .unwrap_or_default();
+        if let Some(standing) = kernel.ancestor_index.get(&record_id) {
+            live.extend(standing.iter().copied());
+        }
+        // A tombstoned record can never be restored, and the documented
+        // orphan workflow drops the handle before the tombstone, so no live
+        // capability may be left to revoke: the helper releases the pin and,
+        // when nothing else names the object, lets the provider reclaim it
+        // (round 38, F3). The helper also releases every descendant pin
+        // (rework 5, #2).
+        mark_tombstoned(&mut kernel, record_id, !live.is_empty());
         if !live.is_empty() {
             revoke_subtree(&mut kernel, live);
         }
@@ -8476,6 +8691,16 @@ impl Kernel {
             .entry(record.record_id)
             .or_default()
             .insert(record.id);
+        // (rework 5, #1) The kill switch's index: every sealed ancestor
+        // this capability stands under maps to it, so `tombstone_record`
+        // reaches a restored grant or attenuated descendant whose own
+        // `record_id` is not the tombstoned id.
+        for ancestor in &record.ancestor_record_ids {
+            self.ancestor_index
+                .entry(*ancestor)
+                .or_default()
+                .insert(record.id);
+        }
         if record.attrs.persistence == CapPersistence::Durable {
             self.live_durable_caps = self.live_durable_caps.saturating_add(1);
         }
@@ -8501,6 +8726,17 @@ impl Kernel {
                 ids.remove(&id);
                 if ids.is_empty() {
                     self.record_index.remove(&record.record_id);
+                }
+            }
+        }
+        // (rework 5, #1) The kill switch's index drops with the record. A
+        // descendant carries its own ancestor list, so removing a dropped
+        // capability's entries cannot orphan one.
+        for ancestor in &record.ancestor_record_ids {
+            if let Some(ids) = self.ancestor_index.get_mut(ancestor) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.ancestor_index.remove(ancestor);
                 }
             }
         }
@@ -9506,7 +9742,7 @@ fn revoke_subtree(kernel: &mut Kernel, seeds: impl IntoIterator<Item = CapId>) {
         Vec::new()
     };
     for record_id in orphans {
-        mark_tombstoned(kernel, record_id);
+        mark_tombstoned(kernel, record_id, true);
     }
     for id in doomed {
         let mut was_revoked = false;
@@ -9578,6 +9814,35 @@ fn pin_root_remove(kernel: &mut Kernel, pin: &RecordPin) {
     }
 }
 
+/// Count a pin against every sealed ancestor in its ancestor list.
+///
+/// The mirror of [`pin_root_add`] for record ids (rework 5, #2): a
+/// tombstone releases the pin it names, and this index is what finds the
+/// descendant pins — exports from capabilities standing under the
+/// tombstoned id — so they are released with it instead of holding their
+/// provider objects until the kernel dies.
+fn pin_ancestor_add(kernel: &mut Kernel, record_id: [u8; 32], pin: &RecordPin) {
+    for ancestor in &pin.ancestor_record_ids {
+        kernel
+            .pin_ancestor_index
+            .entry(*ancestor)
+            .or_default()
+            .insert(record_id);
+    }
+}
+
+/// Undo [`pin_ancestor_add`].
+fn pin_ancestor_remove(kernel: &mut Kernel, record_id: [u8; 32], pin: &RecordPin) {
+    for ancestor in &pin.ancestor_record_ids {
+        if let Some(ids) = kernel.pin_ancestor_index.get_mut(ancestor) {
+            ids.remove(&record_id);
+            if ids.is_empty() {
+                kernel.pin_ancestor_index.remove(ancestor);
+            }
+        }
+    }
+}
+
 /// Release a record's export pin and, when no other pin and no live capability
 /// names the object, let its provider reclaim it.
 ///
@@ -9591,6 +9856,7 @@ fn pin_root_remove(kernel: &mut Kernel, pin: &RecordPin) {
 fn release_pin(kernel: &mut Kernel, record_id: [u8; 32]) -> Option<RecordPin> {
     let pin = kernel.record_pins.remove(&record_id)?;
     pin_root_remove(kernel, &pin);
+    pin_ancestor_remove(kernel, record_id, &pin);
     let (provider, object, cap) = (pin.provider, pin.object, pin.cap);
     let key = (provider, object);
     if let Some(count) = kernel.pin_counts.get_mut(&key) {
@@ -9626,8 +9892,9 @@ fn release_reservation(kernel: &mut Kernel, pin: &RecordPin) {
 /// `pin_expired`, and the restore refusal below, which gates on it too —
 /// rework 4, #1: the presented record's deadline is never the witness,
 /// it is sealed by whichever key is accepted) AND the shared store
-/// reports it was never restored elsewhere — and, for the restore
-/// refusal, the presented payload digests to the pin's.
+/// reports it was never restored elsewhere (rework 5, #3: the restore
+/// refusal no longer asks the presented payload to digest to the pin's —
+/// the store witness is keyed by record id, not by payload).
 /// Expiry alone is not the witness — it proves the record can never be
 /// spent in the future, not that it was never spent in the past, and
 /// another kernel may have restored it before the deadline and still hold
@@ -9655,27 +9922,34 @@ fn release_pin_and_reservation(kernel: &mut Kernel, record_id: [u8; 32]) {
 /// reservation) and then a widened same-id record would restore with no
 /// witness at all. The release runs only when the pin's own sealed
 /// deadline has passed (`pin_expired`), judged on the pin this kernel
-/// recorded at export. The reservation returns only when the presented
-/// record's seal material additionally digests to the pin's — the
-/// presented payload is then the exported one, so the store's "never
-/// restored" witness answers for this record, not for a forgery. A record
-/// this kernel never exported has no pin here and this is a no-op.
+/// recorded at export. The reservation returns when the shared store
+/// witnesses that the record was never restored elsewhere (rework 5, #3):
+/// once the pin's own deadline has passed the presented payload can no
+/// longer restore, and the store witness is keyed by record id, not by
+/// payload, so the presented payload's digest adds nothing — a forged
+/// expired payload must not strand the reservation the genuine record
+/// would have returned. A record this kernel never exported has no pin
+/// here and this is a no-op.
 fn release_expired_pin(
     kernel: &mut Kernel,
     record: &crate::persistence::CapabilityRecord,
     never_restored: bool,
 ) {
-    let (pin_expired_now, digest_matches) = match kernel.record_pins.get(&record.record_id) {
-        Some(pin) => (
-            pin_expired(kernel, pin),
-            *blake3::hash(&record.seal_material()).as_bytes() == pin.seal_material,
-        ),
+    let pin_expired_now = match kernel.record_pins.get(&record.record_id) {
+        Some(pin) => pin_expired(kernel, pin),
         None => return,
     };
     if !pin_expired_now {
         return;
     }
-    if never_restored && digest_matches {
+    // (rework 5, #3) The reservation returns on the store witness alone:
+    // once the pin's own deadline has passed, the presented payload can
+    // no longer restore, and the store witness is keyed by record id, not
+    // by payload — so the digest gate only let a forged payload destroy
+    // the only handle to the reservation. This is the reaper's rule too
+    // (`release_expired_pins` returns the reservation with no presented
+    // payload at all).
+    if never_restored {
         release_pin_and_reservation(kernel, record.record_id);
     } else {
         release_pin(kernel, record.record_id);
@@ -9762,12 +10036,63 @@ fn pin_dead(kernel: &Kernel, record_id: &[u8; 32], pin: &RecordPin) -> bool {
             .any(|id| kernel.revoked_records.contains(id))
 }
 
+/// Release every export pin whose sealed ancestor list names `record_id`,
+/// keeping each pin's chain reservation (rework 5, #2).
+///
+/// A descendant pin is dead (`pin_dead`): its record can never restore
+/// once a sealed ancestor is tombstoned, so keeping it would hold its
+/// provider object until the kernel dies. The reservation stays — another
+/// kernel may have restored the record before the tombstone and still hold
+/// its grant — so this is `release_pin`, never
+/// `release_pin_and_reservation`. Returns the released record ids, so the
+/// caller can record what the tombstone reached: the ids are tombstoned
+/// when the tombstone revoked a live chain, and recorded in
+/// `ancestor_tombstoned_pins` when it is a replay (see `mark_tombstoned`).
+fn release_descendant_pins(kernel: &mut Kernel, record_id: [u8; 32]) -> Vec<[u8; 32]> {
+    let descendants: Vec<[u8; 32]> = kernel
+        .pin_ancestor_index
+        .get(&record_id)
+        .map(|ids| ids.iter().copied().collect())
+        .unwrap_or_default();
+    for id in &descendants {
+        release_pin(kernel, *id);
+    }
+    descendants
+}
+
 /// Insert a tombstone and release its pin; `false` when it was already
 /// tombstoned.
-fn mark_tombstoned(kernel: &mut Kernel, record_id: [u8; 32]) -> bool {
+///
+/// `tombstone_descendants` decides what happens to the record ids whose
+/// pins the tombstone releases (rework 5, #2): when the tombstone revoked
+/// a live chain — `tombstone_record` with a live cap, or the orphan scan
+/// inside `revoke_subtree` — the descendant ids are tombstoned with their
+/// pins, as the old scan tombstoned them through the pin lineage; when it
+/// is a replay — no live cap names the id — the descendant ids survive
+/// and only `ancestor_tombstoned_pins` records why their pins are gone, so
+/// a later restore or re-seal still answers `rpc/revoked` (rework 5, #7).
+fn mark_tombstoned(kernel: &mut Kernel, record_id: [u8; 32], tombstone_descendants: bool) -> bool {
     let newly = kernel.revoked_records.insert(record_id);
     if newly {
         release_pin(kernel, record_id);
+        // (rework 5, #2) The tombstone kills the descendant pins too. The
+        // release runs before `revoke_subtree`'s orphan scan can see the
+        // pins, so the scan can no longer tombstone their record ids
+        // through the pin lineage — the ids are tombstoned here directly
+        // when the tombstone revoked a live chain (caught by
+        // `a_tombstone_reaches_a_record_exported_through_a_dropped_restored_copy`
+        // in the rework-5 native-all gate). On a replay tombstone the
+        // descendant id survives — `reseal_refuses_a_forged_payload_for_a_pinned_id`
+        // part (c) pins that — and only the receipt records the release.
+        // The reservation stays either way: another kernel may have
+        // restored the record.
+        for released in release_descendant_pins(kernel, record_id) {
+            if tombstone_descendants {
+                kernel.revoked_records.insert(released);
+            } else {
+                kernel.ancestor_tombstoned_pins.insert(released);
+            }
+        }
     }
     newly
 }

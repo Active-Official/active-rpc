@@ -21,9 +21,9 @@ use active_rpc::cap::{CapAttrs, CapPersistence};
 #[cfg(feature = "test-utils")]
 use active_rpc::identity::{IdentityPolicy, PeerIdentity};
 #[cfg(feature = "test-utils")]
-use active_rpc::kernel::Provider;
+use active_rpc::kernel::{ModuleIdentity, Provider};
 #[cfg(feature = "test-utils")]
-use active_rpc::persistence::MemoryRecordStore;
+use active_rpc::persistence::{MemoryRecordStore, RecordStore};
 #[cfg(feature = "test-utils")]
 use active_rpc::value::{Call, Response, Value};
 #[cfg(feature = "test-utils")]
@@ -204,14 +204,17 @@ fn advance_clock_once(agent: &Agent, provider: ProviderId) {
 /// #3/#4): mint a durable parent, attenuate a child, export the child,
 /// drop both handles, restore the child on the same kernel, attenuate the
 /// restored grant, export the grandchild, and tombstone the parent id.
-/// The tombstone is a replay — the parent capability is gone — so the
-/// grandchild's id and pin survive it, while its sealed ancestor list
-/// names a tombstoned id. Returns the agent, the restored grant (kept
-/// alive by the caller), the grandchild, the grandchild's record, and the
-/// tombstoned parent record id.
+/// The tombstone is a replay — the parent capability is gone — and it
+/// reaches through to the grandchild: the live restored grant and the
+/// grandchild are revoked by it (rework 5, #1), the grandchild's own
+/// record id is tombstoned with the revocation, and the grandchild's pin
+/// is released with it (rework 5, #2). Returns the agent, the provider,
+/// the restored grant (kept alive by the caller), the grandchild, the
+/// grandchild's record, and the tombstoned parent record id.
 #[cfg(feature = "test-utils")]
 fn grandchild_under_a_tombstoned_ancestor() -> (
     Agent,
+    ProviderId,
     CapHandle,
     CapHandle,
     active_rpc::CapabilityRecord,
@@ -259,15 +262,15 @@ fn grandchild_under_a_tombstoned_ancestor() -> (
     a.tombstone_record(ancestor)
         .expect("tombstone the parent record id");
     assert!(
-        !a.record_is_tombstoned(&grandchild_record.record_id),
-        "the replayed tombstone did not reach the grandchild's id"
+        a.record_is_tombstoned(&grandchild_record.record_id),
+        "the tombstone reaches the grandchild's id through the revocation (rework 5, #1)"
     );
     assert_eq!(
         a.export_pin_count(),
-        1,
-        "the replayed tombstone did not release the grandchild's pin"
+        0,
+        "the replayed tombstone releases the grandchild's pin (rework 5, #2)"
     );
-    (a, restored, grandchild, grandchild_record, ancestor)
+    (a, pa, restored, grandchild, grandchild_record, ancestor)
 }
 
 #[cfg(feature = "test-utils")]
@@ -1075,8 +1078,9 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
         "rpc/persistence"
     );
     // (c) The ancestor list, stripped while the ancestor is tombstoned by
-    // replay. The own id is not tombstoned and the pin is present, so only
-    // the payload binding can refuse it. The exported record must really
+    // replay. The own id is not tombstoned, so the refusal cannot come
+    // from the own id — it must come from the tombstoned ancestor. The
+    // exported record must really
     // carry the ancestor — a child attenuated from a durable parent seals
     // ancestor_record_ids = [parent record id] — because the pin binds the
     // exported payload: stripping a list the export never had changes
@@ -1092,7 +1096,10 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
     // child too, tombstones its own id and releases its pin, and the reseal
     // is refused with rpc/revoked before the payload check runs. After the
     // drops the ancestor names no live cap, the tombstone is a replay, and
-    // the child's id and pin survive it.
+    // the child's id survives it — but its pin does not (rework 5, #2:
+    // the tombstone releases descendant pins), and the release is
+    // recorded, so the reseal still refuses with rpc/revoked (rework 5,
+    // #7) even though the pin is gone.
     let (c, pc) = keyed_agent(secret, key_old);
     let owner_c = admitted(b"durable-owner");
     let parent = c
@@ -1130,8 +1137,8 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
     );
     assert_eq!(
         c.export_pin_count(),
-        1,
-        "the replayed tombstone did not release the child's pin"
+        0,
+        "the replayed tombstone releases the child's pin (rework 5, #2)"
     );
     let mut stripped = child_record.clone();
     stripped.ancestor_record_ids = Vec::new();
@@ -1149,7 +1156,7 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
         refused
             .expect_err("a record whose ancestor list was stripped must not re-seal")
             .code(),
-        "rpc/persistence"
+        "rpc/revoked"
     );
     // The same stripped record must not restore either (rework 3, #1):
     // its own list passes the tombstone check, but the pin still names
@@ -1627,7 +1634,7 @@ fn the_restorable_count_is_zero_while_durable_capabilities_are_disabled() {
 #[cfg(feature = "test-utils")]
 #[test]
 fn the_restorable_count_ignores_a_record_under_a_tombstoned_sealed_ancestor() {
-    let (a, _restored, _grandchild, grandchild_record, _ancestor) =
+    let (a, _pa, _restored, _grandchild, grandchild_record, _ancestor) =
         grandchild_under_a_tombstoned_ancestor();
     assert_eq!(
         a.restorable_export_pin_count(),
@@ -1645,6 +1652,113 @@ fn the_restorable_count_ignores_a_record_under_a_tombstoned_sealed_ancestor() {
             .expect_err("a record under a tombstoned sealed ancestor must not restore")
             .code(),
         "rpc/revoked"
+    );
+}
+
+/// Rework 5, #1. A sealed-ancestor tombstone revokes the live restored
+/// grant and its descendant: after the tombstone neither calls, and
+/// attenuating or exporting either is refused with rpc/revoked. The
+/// tombstone was only a restore gate before; the grants stayed callable.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_live_restored_grant_under_a_tombstoned_sealed_ancestor_is_revoked() {
+    let (a, _pa, restored, grandchild, _grandchild_record, _ancestor) =
+        grandchild_under_a_tombstoned_ancestor();
+    assert!(
+        !call_ok(&a, &restored, b"durable-owner"),
+        "the restored grant stops calling once its sealed ancestor is tombstoned"
+    );
+    assert!(
+        !call_ok(&a, &grandchild, b"durable-owner"),
+        "the grandchild stops calling once its sealed ancestor is tombstoned"
+    );
+    let attenuated = a.attenuate(&restored, durable_attrs());
+    assert!(
+        attenuated.is_err(),
+        "attenuating a revoked restored grant is refused"
+    );
+    assert_eq!(
+        attenuated
+            .expect_err("attenuating a revoked restored grant is refused")
+            .code(),
+        "rpc/revoked"
+    );
+    let exported = a.export_capability(&grandchild);
+    assert!(
+        exported.is_err(),
+        "exporting a revoked grandchild is refused"
+    );
+    assert_eq!(
+        exported
+            .expect_err("exporting a revoked grandchild is refused")
+            .code(),
+        "rpc/revoked"
+    );
+}
+
+/// Rework 5, #2. A tombstone releases the descendant pins under it: the
+/// leaf's pin is gone, nothing restorable remains, the reservation on the
+/// root's meter is untouched — another kernel may still have restored the
+/// leaf — and the leaf's provider object is reclaimed once the root drops.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_tombstoned_sealed_ancestor_releases_descendant_pins() {
+    let secret = [0x85; 32];
+    let key_old = [0xab; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a.mint_bound(&owner, pa, 0, root_attrs).expect("root");
+    let mut mid_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(8));
+    mid_attrs.persistence = CapPersistence::Durable;
+    let mid = a.attenuate(&root, mid_attrs).expect("mid");
+    let mut leaf_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    leaf_attrs.persistence = CapPersistence::Durable;
+    let leaf = a.attenuate(&mid, leaf_attrs).expect("leaf");
+    let leaf_record = a.export_capability(&leaf).expect("export the leaf");
+    assert_eq!(
+        leaf_record.ancestor_record_ids.len(),
+        2,
+        "the leaf seals the root and the mid as ancestors"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "setup: the export reserves 4 of the root's 10 calls"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "setup: the leaf's pin is present before the tombstone"
+    );
+    drop(leaf);
+    drop(mid);
+    a.run();
+    let mid_record_id = leaf_record.ancestor_record_ids[1];
+    a.tombstone_record(mid_record_id)
+        .expect("tombstone the mid record id");
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "the tombstone releases the descendant pin"
+    );
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "nothing restorable remains under the tombstoned ancestor"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        6,
+        "the tombstone keeps the reservation: another kernel may have restored the leaf"
+    );
+    drop(root);
+    a.run();
+    let drops = a.take_drops(pa);
+    assert!(
+        drops.iter().any(|(object, _)| *object == 0),
+        "the leaf's provider object is reclaimed once the root drops: {drops:?}"
     );
 }
 
@@ -1743,7 +1857,7 @@ fn an_expired_record_drops_without_an_orphan_event() {
 #[cfg(feature = "test-utils")]
 #[test]
 fn a_record_under_a_tombstoned_sealed_ancestor_drops_without_an_orphan_event() {
-    let (a, _restored, grandchild, _grandchild_record, _ancestor) =
+    let (a, _pa, _restored, grandchild, _grandchild_record, _ancestor) =
         grandchild_under_a_tombstoned_ancestor();
     let id = grandchild.id();
     assert_eq!(
@@ -2009,15 +2123,18 @@ fn a_forged_expired_restore_cannot_release_the_pin_or_be_laundered() {
     assert!(call_ok(&g, &restored_child, b"durable-owner"));
 }
 
-/// Rework 4, #1 (digest gate). A forged payload for a genuinely expired
-/// pin releases the pin — its own deadline passed — but keeps the
-/// reservation: the presented payload does not digest to the pin's, so
-/// the store's "never restored" witness does not answer for this
-/// record. The control (the genuine expired record, same setup) returns
-/// pin AND reservation, so only the payload differs.
+/// Rework 5, #3. A forged payload for a genuinely expired pin does not
+/// strand the reservation: the pin releases — its own deadline passed —
+/// and the reservation returns on the store's "never restored" witness
+/// alone, because the presented payload can no longer restore and the
+/// witness is keyed by record id, not by payload. The genuine expired
+/// record, presented after the forgery, finds the pin already gone and
+/// the reservation already returned. The control (the genuine expired
+/// record, same setup, no forgery first) returns pin AND reservation too,
+/// so the forgery changes nothing.
 #[cfg(feature = "test-utils")]
 #[test]
-fn a_forged_payload_for_a_genuinely_expired_pin_keeps_the_reservation() {
+fn a_forged_expired_payload_does_not_strand_the_reservation() {
     let secret = [0x7c; 32];
     let key_old = [0x9c; 32];
     // Forged case: the payload differs from the pin's, so the reservation
@@ -2066,8 +2183,31 @@ fn a_forged_payload_for_a_genuinely_expired_pin_keeps_the_reservation() {
     );
     assert_eq!(
         a.remaining_calls(&root).expect("remaining"),
-        6,
-        "the forged payload keeps the reservation: the digest differs"
+        10,
+        "the forged payload must not strand the reservation: the store witness returns it"
+    );
+    // The genuine expired record, presented after the forgery, finds the
+    // pin already gone and the reservation already returned.
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the genuine expired restore must still be refused"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the genuine expired restore must still be refused")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "the pin stays released after the genuine attempt"
+    );
+    assert_eq!(
+        a.remaining_calls(&root).expect("remaining"),
+        10,
+        "the genuine attempt after the forgery leaves the reservation returned"
     );
     // Control: the genuine expired record, same setup, returns pin AND
     // reservation — only the payload differs from the forged case.
@@ -2342,6 +2482,13 @@ fn a_live_pin_drops_orphaned_when_durable_is_disabled_or_the_domain_differs() {
 /// and the expiry branches consult the pin's own sealed deadline. The
 /// vacuous "assuming the previous key is uncompromised" claim must not
 /// come back: under that assumption the witness guards nothing.
+///
+/// Rework 5, #6. The caveat covers a kernel that never exported the
+/// record, the orphan event says "outstanding" rather than promising
+/// restorability unconditionally, and the ADR states the reservation
+/// rule once for both the reaper path and the lazy payload path — the
+/// store witness alone — plus the tombstone releasing every descendant
+/// pin.
 #[cfg(feature = "test-utils")]
 #[test]
 fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
@@ -2349,9 +2496,12 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
         .expect("docs/spec/security.md is readable from the crate root");
     let adr = std::fs::read_to_string("docs/adr/0010-durable-capabilities.md")
         .expect("docs/adr/0010-durable-capabilities.md is readable from the crate root");
+    let observability = std::fs::read_to_string("docs/spec/observability.md")
+        .expect("docs/spec/observability.md is readable from the crate root");
     for (name, text) in [
         ("security.md", security.as_str()),
         ("ADR-0010", adr.as_str()),
+        ("observability.md", observability.as_str()),
     ] {
         assert!(
             !text.contains("assuming the previous key is uncompromised"),
@@ -2375,5 +2525,434 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
     assert!(
         adr.contains("The forged payload the witness exists for IS one signed by the previous key"),
         "ADR-0010 must state that the witness distrusts the previous key's payload"
+    );
+    assert!(
+        security.contains("or on a kernel that never exported it"),
+        "security.md must carry the non-exporting-kernel caveat on the fresh-id forgery"
+    );
+    assert!(
+        observability.contains("the record is still outstanding — restorable while the key that sealed it is accepted, durable capabilities are enabled, and its deadline is in this kernel's clock domain"),
+        "observability.md must say outstanding, not unconditionally restorable"
+    );
+    assert!(
+        adr.contains("The reaper agrees with the lazy path"),
+        "ADR-0010 must state the reaper and lazy reservation paths agree"
+    );
+    assert!(
+        adr.contains("The reservation returns on the store witness alone"),
+        "ADR-0010 must state the reservation returns on the store witness alone"
+    );
+    assert!(
+        adr.contains("The witness is keyed by record id, not by payload"),
+        "ADR-0010 must state the witness is keyed by record id, not by payload"
+    );
+    assert!(
+        adr.contains("A tombstone releases the pin and every descendant pin"),
+        "ADR-0010 must state a tombstone releases every descendant pin"
+    );
+}
+
+/// A store that runs a hook inside `claim` (rework 5, #4): the claim is
+/// the restore's store callout, and the hook may advance the clock,
+/// tombstone the record, or restore it first — the restore must
+/// re-validate after the callout instead of trusting the pre-callout
+/// checks. Delegates every other method to an in-memory store.
+/// The claim hook: what a [`HookedStore`] runs inside `claim`, given the
+/// record id being claimed.
+#[cfg(feature = "test-utils")]
+type ClaimHook<'a> = Box<dyn FnMut(&[u8; 32]) + 'a>;
+
+#[cfg(feature = "test-utils")]
+struct HookedStore<'a> {
+    inner: MemoryRecordStore,
+    hook: ClaimHook<'a>,
+}
+
+#[cfg(feature = "test-utils")]
+impl RecordStore for HookedStore<'_> {
+    fn is_restored(&self, record_id: &[u8; 32]) -> bool {
+        self.inner.is_restored(record_id)
+    }
+
+    fn is_restored_for_reap(&self, record_id: &[u8; 32]) -> bool {
+        self.inner.is_restored_for_reap(record_id)
+    }
+
+    fn mark_restored(&mut self, record_id: &[u8; 32]) -> active_rpc::Result<()> {
+        self.inner.mark_restored(record_id)
+    }
+
+    fn claim(&mut self, record_id: &[u8; 32]) -> active_rpc::Result<()> {
+        (self.hook)(record_id);
+        self.inner.claim(record_id)
+    }
+}
+
+/// A provider that revokes a held capability when the kernel asks for its
+/// module identity (rework 5, #4 (d)): the export's provider callout must
+/// not let the revocation slip through. The trait doc says a provider
+/// must not call back into the agent; this one deliberately does, to
+/// prove the kernel re-validates after the callout — the kernel checks
+/// the provider out before asking, so the callback cannot panic on a
+/// re-entrant borrow (see `Agent::module_identity`).
+#[cfg(feature = "test-utils")]
+struct RevokingProvider {
+    agent: Agent,
+    target: Rc<RefCell<Option<CapHandle>>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for RevokingProvider {
+    fn name(&self) -> &'static str {
+        "revoking"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if let Some(target) = self.target.borrow().as_ref() {
+            let _ = self.agent.revoke(target);
+        }
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// Rework 5, #4 (a). A clock-advancing store cannot extend the restored
+/// deadline: the absolute deadline is fixed before the store callout, so
+/// a claim that moves the clock to 30 leaves the grant expiring at 50,
+/// and a call at 60 is refused.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_clock_advancing_store_cannot_extend_the_deadline() {
+    let secret = [0x88; 32];
+    let key_old = [0xaf; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.set_latency(30);
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = a
+            .mint_bound(&owner, pa, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        a.export_capability(&cap).expect("export")
+    };
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| advance_clock_once(&a, pa)),
+    };
+    let restored = a
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("the record restores");
+    assert_eq!(a.now_ms(), 30, "setup: the claim advanced the clock to 30");
+    a.set_latency(10);
+    advance_clock_once(&a, pa);
+    advance_clock_once(&a, pa);
+    assert_eq!(a.now_ms(), 50, "setup: the clock reads 50");
+    assert!(
+        !call_ok(&a, &restored, b"durable-owner"),
+        "a call at 60 must be refused: the sealed deadline is 50, not 80"
+    );
+}
+
+/// Rework 5, #4 (b). A store that tombstones the record during `claim`
+/// mints nothing: the restore re-validates after the store callout and
+/// refuses with rpc/revoked, with no grant recorded.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_tombstones_during_claim_mints_nothing() {
+    let secret = [0x89; 32];
+    let key_old = [0xb0; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let record = export_one(&a, pa);
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|id| {
+            a.tombstone_record(*id).expect("tombstone during claim");
+        }),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(refused.is_err(), "the restore must be refused");
+    assert_eq!(
+        refused.expect_err("the restore must be refused").code(),
+        "rpc/revoked"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the tombstoned restore minted no grant"
+    );
+}
+
+/// Rework 5, #4 (c). A store that restores the record during `claim`
+/// cannot mint a second grant: the outer restore re-validates after the
+/// store callout, finds the record already restored, and refuses with
+/// rpc/persistence — the inner grant is the only grant, and it calls.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_restores_during_claim_cannot_mint_a_second_grant() {
+    let secret = [0x8a; 32];
+    let key_old = [0xb1; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let record = export_one(&a, pa);
+    let inner: Rc<RefCell<Option<CapHandle>>> = Rc::new(RefCell::new(None));
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            let grant = a
+                .restore_capability_in_process_only(&record, &admitted(b"durable-owner"))
+                .expect("the inner restore mints the grant");
+            *inner.borrow_mut() = Some(grant);
+        }),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(refused.is_err(), "the outer restore must be refused");
+    assert_eq!(
+        refused
+            .expect_err("the outer restore must be refused")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        1,
+        "exactly one grant was minted: the inner one"
+    );
+    let grant = inner.borrow().clone().expect("the inner grant was stashed");
+    assert!(
+        call_ok(&a, &grant, b"durable-owner"),
+        "the inner grant calls"
+    );
+}
+
+/// Rework 5, #4 (d). A provider that revokes the capability during
+/// `module_identity` fails the export: the export re-validates after the
+/// provider callout instead of trusting the pre-callout checks, and the
+/// refusal burns nothing — the root's grant is unchanged.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_revokes_during_module_identity_fails_the_export() {
+    let secret = [0x86; 32];
+    let key_old = [0xac; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let target: Rc<RefCell<Option<CapHandle>>> = Rc::new(RefCell::new(None));
+    let provider = agent
+        .register(Box::new(RevokingProvider {
+            agent: agent.clone(),
+            target: Rc::clone(&target),
+        }))
+        .expect("register the revoking provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    *target.borrow_mut() = Some(child.clone());
+    let exported = agent.export_capability(&child);
+    assert!(exported.is_err(), "the export must fail after the revoke");
+    assert_eq!(
+        exported
+            .expect_err("the export must fail after the revoke")
+            .code(),
+        "rpc/revoked"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+}
+
+/// Rework 5, #5. Setting the current key while a window is open is not a
+/// no-op: the set always clears the previous key, so the window closes
+/// and exactly one `RecordSealKeyRetired` is emitted.
+#[cfg(feature = "test-utils")]
+#[test]
+fn setting_the_current_key_with_a_window_open_closes_the_window_and_emits_retired() {
+    let secret = [0x87; 32];
+    let key_old = [0xad; 32];
+    let key_new = [0xae; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let _record = export_one(&a, pa);
+    a.rotate_record_seal_key(key_new).expect("rotate");
+    assert!(
+        a.has_previous_record_seal_key(),
+        "setup: the rotation opens the window"
+    );
+    a.set_record_seal_key(key_new);
+    assert!(
+        !a.has_previous_record_seal_key(),
+        "setting the current key with a window open closes the window"
+    );
+    let events = a.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        1,
+        "the set emits exactly one retirement"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyReinstated))
+            .count(),
+        0,
+        "no reinstatement: the bytes set were the current key's, not the previous key's"
+    );
+}
+
+/// Rework 5, #7 (receipt path). A re-seal of a record whose sealed
+/// ancestor was tombstoned is refused with rpc/revoked — the same code
+/// restore returns — even though the tombstone already released the pin:
+/// the release is recorded, so the refusal survives the pin being gone.
+#[cfg(feature = "test-utils")]
+#[test]
+fn reseal_refuses_a_stripped_ancestor_with_rpc_revoked_when_the_pin_ancestor_is_tombstoned() {
+    let secret = [0x8b; 32];
+    let key_old = [0xb2; 32];
+    let key_new = [0xb3; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let parent = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable parent");
+    let child = a
+        .attenuate(&parent, durable_attrs())
+        .expect("attenuate a child");
+    let child_record = a.export_capability(&child).expect("export the child");
+    assert_eq!(
+        child_record.ancestor_record_ids.len(),
+        1,
+        "the child seals exactly one ancestor"
+    );
+    let ancestor = child_record.ancestor_record_ids[0];
+    drop(child);
+    drop(parent);
+    a.run();
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    a.tombstone_record(ancestor)
+        .expect("tombstone the parent record id");
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "setup: the tombstone released the child's pin"
+    );
+    let mut stripped = child_record.clone();
+    stripped.ancestor_record_ids = Vec::new();
+    stripped.seal_with(&key_old);
+    assert!(
+        stripped.seal_is_valid(&key_old),
+        "the stripped record seals under the old key"
+    );
+    let refused = a.reseal_capability_record(&stripped);
+    assert!(
+        refused.is_err(),
+        "a record whose ancestor list was stripped must not re-seal"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record whose ancestor list was stripped must not re-seal")
+            .code(),
+        "rpc/revoked"
+    );
+}
+
+/// Rework 5, #7 (surviving-pin path). When the pin survives — the
+/// ancestor was tombstoned by revoking a restored copy, whose doomed loop
+/// tombstones the shared record id without releasing descendant pins —
+/// the re-seal still refuses with rpc/revoked: the pin's own ancestor
+/// list is checked against the tombstones before the digest.
+#[cfg(feature = "test-utils")]
+#[test]
+fn reseal_refuses_a_stripped_ancestor_with_rpc_revoked_when_the_pin_survives() {
+    let secret = [0x8c; 32];
+    let key_old = [0xb4; 32];
+    let key_new = [0xb5; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    // R carries twice C's byte budget: an export reserves the whole
+    // remaining byte grant on every meter in the chain, so C's export
+    // would leave R with zero bytes and R's own export would fail.
+    let mut root_budget = Budget::calls(10);
+    root_budget.max_bytes = 128 << 20;
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(root_budget);
+    root_attrs.persistence = CapPersistence::Durable;
+    let parent = a
+        .mint_bound(&owner, pa, 0, root_attrs)
+        .expect("durable parent");
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child_c = a
+        .attenuate(&parent, child_attrs)
+        .expect("attenuate C from R");
+    let child_record = a.export_capability(&child_c).expect("export C");
+    // Export C first: an export reserves the whole remaining grant on
+    // every meter in the chain, so exporting R first would spend the
+    // grant C needs.
+    let record_r = a.export_capability(&parent).expect("export R");
+    assert_eq!(
+        child_record.ancestor_record_ids.len(),
+        1,
+        "C seals exactly one ancestor: R's record id"
+    );
+    // Both handles must drop before R restores: the already-live check
+    // counts any non-revoked cap sharing the record id, and C keeps R's
+    // record alive through the descendants counter until C itself drops.
+    drop(child_c);
+    a.run();
+    drop(parent);
+    a.run();
+    let restored_r = a
+        .restore_capability_in_process_only(&record_r, &owner)
+        .expect("R restores");
+    a.rotate_record_seal_key(key_new)
+        .expect("the rotation opens the window");
+    a.revoke(&restored_r).expect("revoke R'");
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "setup: revoking R' leaves C's pin in place"
+    );
+    let mut stripped = child_record.clone();
+    stripped.ancestor_record_ids = Vec::new();
+    stripped.seal_with(&key_old);
+    assert!(
+        stripped.seal_is_valid(&key_old),
+        "the stripped record seals under the old key"
+    );
+    let refused = a.reseal_capability_record(&stripped);
+    assert!(
+        refused.is_err(),
+        "a record whose ancestor list was stripped must not re-seal"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record whose ancestor list was stripped must not re-seal")
+            .code(),
+        "rpc/revoked"
     );
 }

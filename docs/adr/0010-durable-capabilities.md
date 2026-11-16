@@ -184,13 +184,19 @@ a **re-mint**, never a resurrection:
   still hold its grant, so returning the reservation then would mint a
   second copy of the grant (R2-PERSIST-02 review #1). The reservation
   returns only when the shared store reports the record was never restored
-  (`RecordStore::is_restored`) AND the presented payload digests to the
-  pin's (rework 4, #1); with no store to ask, the pin is released
-  and the reservation stays. A record restored on another kernel releases
+  (`RecordStore::is_restored`) (rework 5, #3).
+  The reaper agrees with the lazy path.
+  The reservation returns on the store witness alone. Once the pin's own
+  deadline has passed, the presented payload can no longer restore.
+  The witness is keyed by record id, not by payload, so the digest gate
+  only let a forged payload strand the reservation; with no store to ask,
+  the pin is released and the reservation stays. A record restored on another kernel releases
   its pin when the exporter reaps it from the shared store
   (`Agent::release_restored_pins`); the reservation stays, because it now
-  backs the restored grant. A tombstone or a revocation releases the pin
-  but never the reservation: this kernel cannot know whether another kernel
+  backs the restored grant.
+  A tombstone releases the pin and every descendant pin (rework 5, #2),
+  but never the reservation — and a revocation releases the pin but never
+  the reservation either: this kernel cannot know whether another kernel
   already restored the record.
 
   `Agent::restore_capability_with(record, peer, Some(&mut store))` takes a
