@@ -171,6 +171,85 @@ fn export_one(agent: &Agent, provider: ProviderId) -> active_rpc::CapabilityReco
     record
 }
 
+/// Durable attributes with a TTL, for the deadline tests.
+#[cfg(feature = "test-utils")]
+fn durable_ttl_attrs(ttl_ms: u64) -> CapAttrs {
+    let mut attrs = durable_attrs();
+    attrs.ttl_ms = Some(ttl_ms);
+    attrs
+}
+
+/// A grandchild exported from a restored grant, whose sealed ancestor list
+/// names a parent record id that is then tombstoned by replay (rework 3,
+/// #3/#4): mint a durable parent, attenuate a child, export the child,
+/// drop both handles, restore the child on the same kernel, attenuate the
+/// restored grant, export the grandchild, and tombstone the parent id.
+/// The tombstone is a replay — the parent capability is gone — so the
+/// grandchild's id and pin survive it, while its sealed ancestor list
+/// names a tombstoned id. Returns the agent, the restored grant (kept
+/// alive by the caller), the grandchild, the grandchild's record, and the
+/// tombstoned parent record id.
+#[cfg(feature = "test-utils")]
+fn grandchild_under_a_tombstoned_ancestor() -> (
+    Agent,
+    CapHandle,
+    CapHandle,
+    active_rpc::CapabilityRecord,
+    [u8; 32],
+) {
+    let secret = [0x78; 32];
+    let key_old = [0x98; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let parent = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable parent");
+    let child = a
+        .attenuate(&parent, durable_attrs())
+        .expect("attenuate a child");
+    let child_record = a.export_capability(&child).expect("export the child");
+    assert_eq!(
+        child_record.ancestor_record_ids.len(),
+        1,
+        "the child seals exactly one ancestor"
+    );
+    let ancestor = child_record.ancestor_record_ids[0];
+    drop(child);
+    drop(parent);
+    a.run();
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the child's pin is present before the restore"
+    );
+    let restored = a
+        .restore_capability_in_process_only(&child_record, &owner)
+        .expect("the child record restores before any tombstone");
+    assert!(call_ok(&a, &restored, b"durable-owner"));
+    let grandchild = a
+        .attenuate(&restored, durable_attrs())
+        .expect("attenuate the restored grant");
+    let grandchild_record = a
+        .export_capability(&grandchild)
+        .expect("export the grandchild");
+    assert!(
+        grandchild_record.ancestor_record_ids.contains(&ancestor),
+        "the grandchild seals the parent id as an ancestor"
+    );
+    a.tombstone_record(ancestor)
+        .expect("tombstone the parent record id");
+    assert!(
+        !a.record_is_tombstoned(&grandchild_record.record_id),
+        "the replayed tombstone did not reach the grandchild's id"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the replayed tombstone did not release the grandchild's pin"
+    );
+    (a, restored, grandchild, grandchild_record, ancestor)
+}
+
 #[cfg(feature = "test-utils")]
 #[test]
 fn rotation_window_restores_a_record_sealed_under_the_previous_key() {
@@ -291,7 +370,9 @@ fn set_record_seal_key_replaces_immediately_with_no_window() {
         1,
         "closing the window with set_ emits one retire event"
     );
-    // And with no window open, replacing the key emits none.
+    // And with no window open, replacing the key retires the old current
+    // key — and that IS on the tape now (rework 3, #5): the emergency
+    // compromised-key path used to be invisible.
     let (d, _pd) = keyed_agent(secret, key_old);
     d.set_record_seal_key(key_emergency);
     assert_eq!(
@@ -299,8 +380,8 @@ fn set_record_seal_key_replaces_immediately_with_no_window() {
             .iter()
             .filter(|event| matches!(event, Event::RecordSealKeyRetired))
             .count(),
-        0,
-        "replacing the key with no window open emits no retire event"
+        1,
+        "replacing the key with no window open retires the old current key on the tape"
     );
     let owner = admitted(b"durable-owner");
     let refused = b.restore_capability_in_process_only(&record, &owner);
@@ -624,8 +705,12 @@ fn reseal_refuses_a_tombstoned_record_and_a_record_this_kernel_never_issued() {
     );
     // (d) And the forgery never becomes a current-key credential: on a
     // kernel that only ever knew the new key, after the retire, it is
-    // refused — the laundered-restore step of the reviewer's probe cannot
-    // be reached any more.
+    // refused. That is the K1-only half of the story — the laundered
+    // restore is refused at restore on the EXPORTING kernel while the
+    // window is open (rework 3, #1: the pin witness), so the chain dies
+    // before it can mint a current-key child; a fresh-id forgery with no
+    // pin still restores during the window (residual R1, pinned by
+    // `a_forged_fresh_id_record_restores_during_the_window_residual_r1`).
     f.retire_previous_record_seal_key();
     let (g, _pg) = keyed_agent(secret, key_new);
     let owner = admitted(b"durable-owner");
@@ -926,9 +1011,28 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
             .code(),
         "rpc/persistence"
     );
-    // (b) The binding, rebound to another peer.
+    // The same forgery must not restore either (rework 3, #1): restore is
+    // the path that mints authority, and the window is still open.
+    let owner = admitted(b"durable-owner");
+    let refused = a.restore_capability_in_process_only(&inflated, &owner);
+    assert!(
+        refused.is_err(),
+        "a budget inflated by one call must not restore"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a budget inflated by one call must not restore")
+            .code(),
+        "rpc/persistence"
+    );
+    // (b) The binding, rebound to another peer. The rebound peer is a real
+    // admitted peer, so the restore below reaches the pin witness instead
+    // of stopping at the binding check: the binding check fires first by
+    // design (a wrong peer learns nothing about tombstones), and the pin
+    // check is what must refuse a record that IS bound to its caller.
+    let attacker = admitted(b"attacker-peer");
     let mut rebound = record.clone();
-    rebound.bound_to = Some([0x42; 32]);
+    rebound.bound_to = Some(attacker.fingerprint());
     rebound.seal_with(&key_old);
     assert!(
         rebound.seal_is_valid(&key_old),
@@ -939,6 +1043,14 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
     assert_eq!(
         refused
             .expect_err("a rebound record must not re-seal")
+            .code(),
+        "rpc/persistence"
+    );
+    let refused = a.restore_capability_in_process_only(&rebound, &attacker);
+    assert!(refused.is_err(), "a rebound record must not restore");
+    assert_eq!(
+        refused
+            .expect_err("a rebound record must not restore")
             .code(),
         "rpc/persistence"
     );
@@ -1018,6 +1130,21 @@ fn reseal_refuses_a_forged_payload_for_a_pinned_id() {
             .expect_err("a record whose ancestor list was stripped must not re-seal")
             .code(),
         "rpc/persistence"
+    );
+    // The same stripped record must not restore either (rework 3, #1):
+    // its own list passes the tombstone check, but the pin still names
+    // the tombstoned ancestor, so the refusal is rpc/revoked, not the
+    // payload code.
+    let refused = c.restore_capability_in_process_only(&stripped, &owner_c);
+    assert!(
+        refused.is_err(),
+        "a record whose ancestor list was stripped must not restore"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record whose ancestor list was stripped must not restore")
+            .code(),
+        "rpc/revoked"
     );
     // (d) Negative control: the genuine record still re-seals.
     let resealed = a
@@ -1173,5 +1300,553 @@ fn reseal_refuses_an_old_key_record_after_retire() {
             .expect_err("re-seal after the retire is refused")
             .code(),
         "rpc/persistence"
+    );
+}
+
+/// Rework 3, #1. The full laundering chain, refused at its first step:
+/// a pinned-id forgery cannot restore on the exporting kernel while the
+/// window is open (the pin witness), so it never mints a current-key
+/// child — and the genuine chain, run as the positive control, survives
+/// the retire and calls on a K1-only kernel.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_forged_restore_cannot_be_laundered_past_the_retire() {
+    let secret = [0x7c; 32];
+    let key_old = [0x9c; 32];
+    let key_new = [0x9d; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.rotate_record_seal_key(key_new).expect("rotate");
+    // The forged restore is refused at step 1 (rpc/persistence).
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.budget.max_calls += 1;
+    forged.budget.max_bytes += 1;
+    forged.bound_to = Some(owner.fingerprint());
+    forged.seal_with(&key_old);
+    let refused = a.restore_capability_in_process_only(&forged, &owner);
+    assert!(refused.is_err(), "the forged restore must be refused");
+    assert_eq!(
+        refused
+            .expect_err("the forged restore must be refused")
+            .code(),
+        "rpc/persistence"
+    );
+    // Positive control: the genuine chain is restored, attenuated,
+    // exported under the new key, and restores after the old key is
+    // retired — and the restored child calls.
+    let restored = a
+        .restore_capability_in_process_only(&record, &owner)
+        .expect("the genuine record restores");
+    let child = a
+        .attenuate(&restored, durable_attrs())
+        .expect("attenuate a child");
+    let child_record = a.export_capability(&child).expect("export the child");
+    a.retire_previous_record_seal_key();
+    let (g, _pg) = keyed_agent(secret, key_new);
+    let restored_child = g
+        .restore_capability_in_process_only(&child_record, &owner)
+        .expect("the current-key child restores after the retire");
+    assert!(call_ok(&g, &restored_child, b"durable-owner"));
+}
+
+/// Residual R1. A forged record with a fresh id has no pin on the
+/// exporting kernel, so the pin witness cannot bind it: it restores
+/// while the window is open. This test pins the residual — it asserts
+/// the behaviour the rework deliberately does NOT change — so a later
+/// change to it fails loudly instead of silently.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_forged_fresh_id_record_restores_during_the_window_residual_r1() {
+    let secret = [0x7d; 32];
+    let key_old = [0x9e; 32];
+    let key_new = [0x9f; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.rotate_record_seal_key(key_new).expect("rotate");
+    let genuine = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = genuine.clone();
+    forged.record_id = [0x42; 32];
+    forged.budget.max_calls += 1;
+    forged.budget.max_bytes += 1;
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "the forged fresh-id record seals under the old key"
+    );
+    let (b, _pb) = keyed_agent(secret, key_old);
+    b.rotate_record_seal_key(key_new).expect("rotate b");
+    let restored = b
+        .restore_capability_in_process_only(&forged, &owner)
+        .expect("RESIDUAL R1: a forged fresh-id record restores during the window");
+    assert!(call_ok(&b, &restored, b"durable-owner"));
+}
+
+/// Rework 3, #2. The normal export-K0 → rotate-K1 → reseal-K1 →
+/// retire-K0 flow keeps the pin restorable (count 1, drop reports
+/// cap.record-orphaned, not cap.record-stranded) in all four
+/// window/rotate edges.
+#[cfg(feature = "test-utils")]
+#[test]
+fn reseal_keeps_the_pin_restorable_after_the_retire() {
+    let secret = [0x7e; 32];
+    let key_old = [0xa0; 32];
+    let key_new = [0xa1; 32];
+    let key_third = [0xa2; 32];
+    // (a) The plain flow: reseal under the new key, then retire the old.
+    // The exporting handle is kept alive here (export_one drops it), so
+    // its drop exercises the orphan/stranded split directly.
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable cap");
+    let record = a.export_capability(&cap).expect("export");
+    a.rotate_record_seal_key(key_new).expect("rotate a");
+    let resealed = a
+        .reseal_capability_record(&record)
+        .expect("re-seal under the new key");
+    assert!(
+        resealed.seal_is_valid(&key_new),
+        "the re-sealed record verifies under the new key"
+    );
+    a.retire_previous_record_seal_key();
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the re-sealed pin stays restorable after the retire"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the pin is still present after the retire"
+    );
+    let id = cap.id();
+    drop(cap);
+    a.run();
+    assert_eq!(
+        a.events()
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordOrphaned(found) if *found == id))
+            .count(),
+        1,
+        "the re-sealed record's drop reports cap.record-orphaned"
+    );
+    assert_eq!(
+        a.events()
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordStranded(found) if *found == id))
+            .count(),
+        0,
+        "the re-sealed record's drop reports no false cap.record-stranded"
+    );
+    // (b) Same flow, but the window is closed with set instead of retire.
+    let (b, pb) = keyed_agent(secret, key_old);
+    let cap_b = b
+        .mint_bound(&owner, pb, 0, durable_attrs())
+        .expect("durable cap");
+    let record_b = b.export_capability(&cap_b).expect("export");
+    b.rotate_record_seal_key(key_new).expect("rotate b");
+    b.reseal_capability_record(&record_b)
+        .expect("re-seal under the new key");
+    b.set_record_seal_key(key_new);
+    assert_eq!(
+        b.restorable_export_pin_count(),
+        1,
+        "the re-sealed pin stays restorable when set closes the window"
+    );
+    let id_b = cap_b.id();
+    drop(cap_b);
+    b.run();
+    assert_eq!(
+        b.events()
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordOrphaned(found) if *found == id_b))
+            .count(),
+        1,
+        "the re-sealed record's drop reports cap.record-orphaned after set"
+    );
+    assert_eq!(
+        b.events()
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordStranded(found) if *found == id_b))
+            .count(),
+        0,
+        "the re-sealed record's drop reports no false cap.record-stranded after set"
+    );
+    // (c) Rotate again after the retire: the previous key is now the
+    // new key, whose fingerprint the reseal recorded.
+    let (c, pc) = keyed_agent(secret, key_old);
+    let record_c = export_one(&c, pc);
+    c.rotate_record_seal_key(key_new).expect("rotate c");
+    c.reseal_capability_record(&record_c)
+        .expect("re-seal under the new key");
+    c.retire_previous_record_seal_key();
+    c.rotate_record_seal_key(key_third)
+        .expect("rotate to a third key");
+    assert_eq!(
+        c.restorable_export_pin_count(),
+        1,
+        "the re-sealed pin stays restorable after the next rotation"
+    );
+    // (d) Rotate back: reinstating the original key keeps the pin
+    // restorable, and the original record restores again.
+    let (d, pd) = keyed_agent(secret, key_old);
+    let record_d = export_one(&d, pd);
+    d.rotate_record_seal_key(key_new).expect("rotate d");
+    d.reseal_capability_record(&record_d)
+        .expect("re-seal under the new key");
+    d.retire_previous_record_seal_key();
+    d.set_record_seal_key(key_old);
+    assert_eq!(
+        d.restorable_export_pin_count(),
+        1,
+        "the re-sealed pin stays restorable after the rotate-back"
+    );
+    let restored = d
+        .restore_capability_in_process_only(&record_d, &owner)
+        .expect("the original record restores after the rotate-back");
+    assert!(call_ok(&d, &restored, b"durable-owner"));
+}
+
+/// Rework 3, #3. A pin past its wall-clock deadline is not restorable,
+/// with no dispatch in between: the count refreshes the clock itself.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_restorable_count_ignores_a_stale_wall_clock_deadline() {
+    let secret = [0x7f; 32];
+    let key_old = [0xa3; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.use_wall_clock(true);
+    let owner = admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_ttl_attrs(30))
+        .expect("durable cap with a 30 ms lease");
+    let _record = a.export_capability(&cap).expect("export");
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the pin is restorable before the deadline"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "a pin past its wall-clock deadline is not restorable, with no dispatch in between"
+    );
+}
+
+/// Rework 3, #3. A bounded pin sealed in the virtual domain is not
+/// restorable once the kernel moves to the wall domain, and the restore
+/// is refused with the clock-mode code.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_restorable_count_ignores_a_pin_in_the_other_clock_domain() {
+    let secret = [0x80; 32];
+    let key_old = [0xa4; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_ttl_attrs(30_000))
+        .expect("durable cap with a 30 s lease");
+    let record = a.export_capability(&cap).expect("export");
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the pin is restorable in its own domain"
+    );
+    a.use_wall_clock(true);
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "a pin in the other clock domain is not restorable here"
+    );
+    let refused = a.restore_capability_in_process_only(&record, &owner);
+    assert!(
+        refused.is_err(),
+        "a record in the other clock domain must not restore"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record in the other clock domain must not restore")
+            .code(),
+        "rpc/persistence"
+    );
+}
+
+/// Rework 3, #3. The count is zero while durable capabilities are
+/// disabled — the pin is only ever restorable when they are on.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_restorable_count_is_zero_while_durable_capabilities_are_disabled() {
+    let secret = [0x81; 32];
+    let key_old = [0xa5; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let _record = export_one(&a, pa);
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the pin is restorable while durable capabilities are enabled"
+    );
+    a.set_durable_capabilities(false);
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "the count is zero while durable capabilities are disabled"
+    );
+    a.set_durable_capabilities(true);
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the count returns when durable capabilities are re-enabled"
+    );
+}
+
+/// Rework 3, #3. A pin under a tombstoned sealed ancestor is not
+/// restorable — and the genuine record is refused with rpc/revoked.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_restorable_count_ignores_a_record_under_a_tombstoned_sealed_ancestor() {
+    let (a, _restored, _grandchild, grandchild_record, _ancestor) =
+        grandchild_under_a_tombstoned_ancestor();
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "a pin under a tombstoned sealed ancestor is not restorable"
+    );
+    let owner = admitted(b"durable-owner");
+    let refused = a.restore_capability_in_process_only(&grandchild_record, &owner);
+    assert!(
+        refused.is_err(),
+        "a record under a tombstoned sealed ancestor must not restore"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a record under a tombstoned sealed ancestor must not restore")
+            .code(),
+        "rpc/revoked"
+    );
+}
+
+/// Rework 3, #3 / residual R2. The store-taking count knows a record
+/// restored on another kernel; the base count is a local pin/key/
+/// deadline view and still counts it.
+#[cfg(feature = "test-utils")]
+#[test]
+fn the_store_taking_count_knows_a_record_restored_elsewhere() {
+    let secret = [0x82; 32];
+    let key_old = [0xa6; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut store = MemoryRecordStore::new();
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let restored = b
+        .restore_capability_with(&record, &owner, Some(&mut store))
+        .expect("the record restores on the second kernel");
+    assert!(call_ok(&b, &restored, b"durable-owner"));
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the base count is a local view: it still counts a record restored elsewhere (residual R2)"
+    );
+    assert_eq!(
+        a.restorable_export_pin_count_with(&store),
+        0,
+        "the store-taking count knows the record was restored elsewhere"
+    );
+    assert_eq!(
+        a.release_restored_pins(&mut store),
+        1,
+        "reaping the store-restored pin releases one"
+    );
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "the base count is zero after the store-restored pin is reaped"
+    );
+}
+
+/// Rework 3, #4. An expired record drops without an orphan event — the
+/// count is already 0 and restore refuses, so the orphan claim would be
+/// false. `cap.dropped` still fires.
+#[cfg(feature = "test-utils")]
+#[test]
+fn an_expired_record_drops_without_an_orphan_event() {
+    let secret = [0x83; 32];
+    let key_old = [0xa7; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.use_wall_clock(true);
+    let owner = admitted(b"durable-owner");
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_ttl_attrs(30))
+        .expect("durable cap with a 30 ms lease");
+    let _record = a.export_capability(&cap).expect("export");
+    let id = cap.id();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "the count is zero before the drop"
+    );
+    drop(cap);
+    a.run();
+    let events = a.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordOrphaned(found) if *found == id))
+            .count(),
+        0,
+        "an expired record is not reported orphaned"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordStranded(found) if *found == id))
+            .count(),
+        0,
+        "an expired record is not reported stranded either"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapDropped(found) if *found == id))
+            .count(),
+        1,
+        "cap.dropped still fires for the expired record"
+    );
+}
+
+/// Rework 3, #4. A record under a tombstoned sealed ancestor drops
+/// without an orphan event.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_record_under_a_tombstoned_sealed_ancestor_drops_without_an_orphan_event() {
+    let (a, _restored, grandchild, _grandchild_record, _ancestor) =
+        grandchild_under_a_tombstoned_ancestor();
+    let id = grandchild.id();
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        0,
+        "the count is zero before the drop"
+    );
+    drop(grandchild);
+    a.run();
+    let events = a.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordOrphaned(found) if *found == id))
+            .count(),
+        0,
+        "a record under a tombstoned sealed ancestor is not reported orphaned"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapRecordStranded(found) if *found == id))
+            .count(),
+        0,
+        "a record under a tombstoned sealed ancestor is not reported stranded either"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::CapDropped(found) if *found == id))
+            .count(),
+        1,
+        "cap.dropped still fires for the tombstoned-ancestor record"
+    );
+}
+
+/// Rework 3, #5. Reinstating the previous key with a window open emits
+/// no false retirement: one `RecordSealKeyReinstated`, zero
+/// `RecordSealKeyRetired`, and the old record still restores. The other
+/// legs pin the rest of the tape: an initial set is silent, and
+/// replacing both keys with a window open retires exactly one event.
+#[cfg(feature = "test-utils")]
+#[test]
+fn set_record_seal_key_reinstating_the_previous_key_emits_no_false_retirement() {
+    let secret = [0x84; 32];
+    let key_old = [0xa8; 32];
+    let key_new = [0xa9; 32];
+    let key_third = [0xaa; 32];
+    // (a) Window open, set the previous key: no false retirement.
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    a.rotate_record_seal_key(key_new).expect("rotate a");
+    a.set_record_seal_key(key_old);
+    let events = a.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        0,
+        "reinstating the previous key emits no false retirement"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyReinstated))
+            .count(),
+        1,
+        "reinstating the previous key emits exactly one reinstated event"
+    );
+    assert_eq!(
+        a.restorable_export_pin_count(),
+        1,
+        "the pin stays restorable after the reinstatement"
+    );
+    let owner = admitted(b"durable-owner");
+    let restored = a
+        .restore_capability_in_process_only(&record, &owner)
+        .expect("the old record restores after the reinstatement");
+    assert!(call_ok(&a, &restored, b"durable-owner"));
+    // (b) An initial set emits nothing: an agent that never had a key.
+    // (A keyed_agent already has one, so a set on it is a no-window
+    // replacement, not an initial set.)
+    let b = Agent::with_secret(secret);
+    b.set_durable_capabilities(true);
+    b.set_record_seal_key(key_new);
+    let events = b.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        0,
+        "an initial set emits no retirement"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyReinstated))
+            .count(),
+        0,
+        "an initial set emits no reinstatement"
+    );
+    // (c) Window open, set a third key: exactly one retirement, covering
+    // both displaced keys, and no reinstatement.
+    let (c, _pc) = keyed_agent(secret, key_old);
+    c.rotate_record_seal_key(key_new).expect("rotate c");
+    c.set_record_seal_key(key_third);
+    let events = c.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyRetired))
+            .count(),
+        1,
+        "replacing both keys with a window open emits exactly one retirement"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::RecordSealKeyReinstated))
+            .count(),
+        0,
+        "replacing both keys with a window open emits no reinstatement"
     );
 }

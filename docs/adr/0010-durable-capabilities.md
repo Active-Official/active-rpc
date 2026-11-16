@@ -88,19 +88,32 @@ Two fields make the record a credential rather than a suggestion:
   pin recorded (the pin carries a Blake3 digest of the seal material, so
   a forged budget, binding or ancestor list is refused), refuses a
   tombstoned id (its own or a sealed ancestor's), and requires durable
-  capabilities to be enabled — so a forged previous-key record cannot be
-  carried past the retire under the current key. The original and the
+  capabilities to be enabled — so a forged previous-key record for a
+  pinned id cannot be carried past the retire under the current key,
+  assuming the previous key is uncompromised. That guarantee is the pin
+  witness: it binds only records this kernel exported. A forged record
+  with a fresh id, or on a kernel that never exported it, has no pin,
+  and restores while the window is open (residual R1); a compromised key
+  is answered with `set_record_seal_key` plus tombstoning the affected
+  ids, never with rotation. The original and the
   re-sealed artifact are one credential: restoring either spends the
   record id, so a multi-kernel migration requires the shared store — the
   second claim is refused (rework 2, F7). The witness and the window are
   per-kernel and in-memory: a restart forgets both, so the central-store
   migration cannot run after a restart — the only recovery is restore on
   a kernel configured with the old key, then re-export a new grant
-  (rework 2, F5). Rotating (when it replaces a key) and retiring emit
+  (rework 2, F5), assuming the old key is uncompromised; a compromised
+  key is answered with `set_record_seal_key` plus tombstoning, never
+  with a restore under the old key. Rotating (when it replaces a key)
+  and retiring emit
   `Event::RecordSealKeyRotated` and `Event::RecordSealKeyRetired`, and
   replacing the key with `Agent::set_record_seal_key` while a window is
-  open emits the retire event too, so the window's open and close are on
-  the tape whichever path closes it; rotating before any key is set only
+  open emits the retire event too — unless the new key is the previous
+  key, which emits `RecordSealKeyReinstated` instead, because those bytes
+  stay accepted — and replacing the current key with no window open
+  emits the retire event as well (rework 3, #5), so the window's open
+  and close are on the tape whichever path closes it; rotating before any
+  key is set only
   sets the new key and emits nothing. Retired key bytes are dropped, not
   zeroized (the crate carries no zeroize dependency); a holder of the
   `Agent` is trusted code, so this is a documented residual.
@@ -136,7 +149,14 @@ a **re-mint**, never a resurrection:
   still restorable. A record whose sealing key was retired or replaced is
   stranded, not restorable: its pin is kept (a rotate-back can make it
   restorable again) and the drop reports `cap.record-stranded` instead of
-  `cap.record-orphaned` (rework 2, F6). An *expired* record is provably unrestorable on this
+  `cap.record-orphaned` (rework 2, F6). Restorable is one shared predicate
+  (rework 3, #3/#4), used by the count and the drop alike: a record whose
+  sealing key is accepted but whose deadline passed, or whose sealed
+  ancestor is tombstoned, is not restorable either, and its drop reports
+  neither event — it is dead, not stranded. The count is a local
+  pin/key/deadline view: a record restored on another kernel still counts
+  until the exporter reaps it from the shared store (residual R2). An
+  *expired* record is provably unrestorable on this
   kernel from its own sealed fields (deadline + lease), so its pin is dead
   state, not live authority (R2-PERSIST-02): the pin carries the record's
   sealed deadline, and the kernel releases it when the deadline has passed

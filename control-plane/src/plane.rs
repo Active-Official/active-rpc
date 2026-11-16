@@ -1408,6 +1408,12 @@ impl PlaneCore {
                 detail: "previous record seal key retired; the rotation window is closed".into(),
                 ..base
             },
+            Event::RecordSealKeyReinstated => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                detail: "previous record seal key reinstated as the current key; the rotation window is closed".into(),
+                ..base
+            },
             Event::CapRecordStranded(cap) => UiEvent {
                 category: category_for("cap_lifecycle").into(),
                 kind: "cap_lifecycle".into(),
@@ -1454,6 +1460,100 @@ impl PlaneCore {
                 category: category_for("cap_lifecycle").into(),
                 kind: "receipts_enabled".into(),
                 detail: "receipt recording enabled again".into(),
+                ..base
+            },
+            // The all_variants projector test (rework 3, R3) exposed these:
+            // they used to fall through to the wildcard below, so the
+            // console showed "unrecognised kernel event" for real kernel
+            // events. Each arm follows the existing style.
+            Event::IntroSkipped { provider, reason } => UiEvent {
+                category: category_for("cap_introduce").into(),
+                kind: "cap_introduce".into(),
+                detail: format!("introduction skipped for provider {}: {reason}", provider.0),
+                ..base
+            },
+            Event::CapExported(cap) => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: "capability exported as a sealed record".into(),
+                ..base
+            },
+            Event::CapRestored(cap) => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: "capability restored from a sealed record".into(),
+                ..base
+            },
+            Event::CapRecordOrphaned(cap) => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: "exported record's handle dropped; the record is still restorable".into(),
+                ..base
+            },
+            Event::RotationCarried {
+                cap,
+                jobs,
+                promises,
+                claims,
+            } => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: format!(
+                    "rotation carried {jobs} job(s), {promises} promise(s), {claims} claim(s)"
+                ),
+                ..base
+            },
+            Event::CapRebound { cap, from, to } => UiEvent {
+                category: category_for("cap_lifecycle").into(),
+                kind: "cap_lifecycle".into(),
+                capability: Some(cap.correlation_id()),
+                detail: format!(
+                    "capability rebound from peer {} to peer {}",
+                    from.iter()
+                        .take(8)
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                    to.iter()
+                        .take(8)
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                ),
+                ..base
+            },
+            Event::ChannelCreated(channel) => UiEvent {
+                category: category_for("channel_msg").into(),
+                kind: "channel_msg".into(),
+                detail: format!("channel {} created", channel.0),
+                ..base
+            },
+            Event::ChannelSubscribed { lane, channel } => UiEvent {
+                category: category_for("channel_msg").into(),
+                kind: "channel_msg".into(),
+                lane: Some(format!("lane {}", lane.0)),
+                detail: format!("lane {} subscribed to channel {}", lane.0, channel.0),
+                ..base
+            },
+            Event::ChannelUnsubscribed { lane, channel } => UiEvent {
+                category: category_for("channel_msg").into(),
+                kind: "channel_msg".into(),
+                lane: Some(format!("lane {}", lane.0)),
+                detail: format!("lane {} unsubscribed from channel {}", lane.0, channel.0),
+                ..base
+            },
+            Event::ChannelClosed(channel) => UiEvent {
+                category: category_for("channel_msg").into(),
+                kind: "channel_msg".into(),
+                detail: format!("channel {} closed", channel.0),
+                ..base
+            },
+            Event::ChannelDestroyed { channel, dropped } => UiEvent {
+                category: category_for("channel_msg").into(),
+                kind: "channel_msg".into(),
+                detail: format!("channel {} destroyed, {dropped} message(s) dropped", channel.0),
                 ..base
             },
             // `Event` is `#[non_exhaustive]`: a variant this build does not know
@@ -3509,5 +3609,24 @@ mod ring_tests {
             ])]),
         )]);
         assert!(!mcp_echo_ok(&substring), "a substring passed");
+    }
+
+    /// Residual R3 (rework 3): the projector has a wildcard for kernel
+    /// versions this build does not know, so a variant added everywhere
+    /// except the control plane would silently become "unrecognised kernel
+    /// event". This test enumerates every `Event::all_variants` through
+    /// the projector and fails the moment one of them falls through to
+    /// the wildcard.
+    #[test]
+    fn every_kernel_event_projects_through_the_control_plane() {
+        let core = PlaneCore::new().expect("plane core");
+        let cap = core.echo_cap.id();
+        for event in Event::all_variants(cap) {
+            let projected = core.event_from_kernel(&event);
+            assert_ne!(
+                projected.detail, "unrecognised kernel event",
+                "every kernel event must project through the control plane: {event:?}"
+            );
+        }
     }
 }

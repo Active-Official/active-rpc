@@ -1901,16 +1901,26 @@ fn a_descendant_of_a_restored_capability_re_exports_its_ancestors() {
 #[test]
 fn a_legacy_record_without_an_ancestor_list_restores_under_the_old_rule() {
     // Records sealed before the ancestor field existed carry an empty
-    // list and cannot prove their ancestry: they restore under the old
-    // rule (own id only). This pins that limitation, so a deployment
-    // that needs the guarantee knows to re-export them.
-    let (agent, child_record, root_record_id) = revoked_ancestor_setup();
+    // list and cannot prove their ancestry: on a kernel that never
+    // exported them they restore under the old rule (own id only) —
+    // there is no pin to bind them. A stripped list for a PINNED id is a
+    // different shape and is refused rpc/revoked (rework 3, #1: the pin
+    // binds the ancestry; see `reseal_refuses_a_forged_payload_for_a_pinned_id`
+    // sub-case (c) in the persist05 suite). This test models the genuine
+    // legacy shape: the same record, stripped and re-sealed, restored on
+    // a fresh kernel with the same secret and seal key that never
+    // exported it, after the root is tombstoned there by replay.
+    let (_agent, child_record, root_record_id) = revoked_ancestor_setup();
     let mut legacy = child_record.clone();
     legacy.ancestor_record_ids = Vec::new();
     legacy.seal_with(&[0x91; 32]);
     let parsed = active_rpc::CapabilityRecord::from_json(&legacy.to_json())
         .expect("a stripped record still parses");
     assert!(parsed.ancestor_record_ids.is_empty());
+    let agent = Agent::with_secret([0x71; 32]);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key([0x91; 32]);
+    agent.register(Box::new(Echo)).expect("register provider");
     agent
         .tombstone_record(root_record_id)
         .expect("tombstone root");

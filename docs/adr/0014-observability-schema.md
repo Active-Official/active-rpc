@@ -104,6 +104,28 @@ for it. It carries only the correlation id, like every other capability
 event. The name is additive: no field was renamed or removed, so the
 schema version does not move.
 
+## Addendum (2026-11-16): a reinstated seal key is its own event, and the
+control plane projects every variant (rework 3)
+
+`cap.record-seal-key-reinstated` (R2-PERSIST-05 rework 3, #5) is emitted
+when `set_record_seal_key` is given the previous key's bytes while a
+window is open: the window closes and the old current key stops being
+accepted, but the "retired" bytes do not — they become the current key.
+Calling that a retirement would lie on the tape, so it is its own
+transition event, carrying no capability id, key material or fingerprint,
+like the other two seal-key transitions. Replacing the current key with
+no window open also emits `cap.record-seal-key-retired` now: the
+emergency compromised-key path used to be invisible. The name is
+additive: no field was renamed or removed, so the schema version does
+not move.
+
+The control plane's projector has a wildcard for kernel versions it does
+not know, so a variant added everywhere except the control plane would
+silently become "unrecognised kernel event" (residual R3). A test in the
+control plane now enumerates `Event::all_variants` through the
+projector and fails the moment one of them falls through to the
+wildcard.
+
 ## Consequences
 
 - A support bundle, a CI log and a dashboard are safe to share by default. That
