@@ -864,7 +864,10 @@ struct RecordPin {
     /// list was stripped after export still names the tombstoned ancestor
     /// here, so it is refused with `rpc/revoked` even though its own
     /// (stripped) list passes the tombstone check. Bounded by
-    /// `MAX_LINEAGE_DEPTH`, like every ancestor list the kernel carries.
+    /// `MAX_LINEAGE_DEPTH` at export and by the parser on restore; a live
+    /// capability's list is bounded the same way by the attenuate refusal
+    /// (rework 11, F5) — a restored grant's sealed list plus later
+    /// attenuations cannot pass the ceiling either.
     ancestor_record_ids: Vec<[u8; 32]>,
     /// Blake3 digest of the record's seal material at export time
     /// (R2-PERSIST-05 rework 2, F1): the pin binds the sealed payload, not
@@ -2799,7 +2802,7 @@ impl Agent {
         record: &crate::persistence::CapabilityRecord,
         peer: &crate::identity::AdmittedIdentity,
     ) -> Result<CapHandle> {
-        self.restore_capability_with(record, peer, None)
+        self.restore_capability_inner(record, peer, None)
     }
 
     /// Restore a durable capability, checking a durable "already restored" set.
@@ -2831,7 +2834,28 @@ impl Agent {
     /// no-longer-outstanding refusals share one order (restored -> live ->
     /// stranded) at the pre-claim, post-claim and final checks, so the same
     /// state answers identically at every site (rework 9, F3).
+    ///
+    /// The store is required, not optional (rework 11, F1): a caller with
+    /// no store uses [`Agent::restore_capability_in_process_only`]
+    /// explicitly, so a wrapper cannot silently forward a missing store
+    /// into a single-process restore.
     pub fn restore_capability_with(
+        &self,
+        record: &crate::persistence::CapabilityRecord,
+        peer: &crate::identity::AdmittedIdentity,
+        store: &mut dyn crate::persistence::RecordStore,
+    ) -> Result<CapHandle> {
+        self.restore_capability_inner(record, peer, Some(store))
+    }
+
+    /// Shared restore body: `restore_capability_with` (with a store)
+    /// and `restore_capability_in_process_only` (without one) run the
+    /// same checks in the same order; only the store differs. The
+    /// `Option` lives here, private, so no public caller can pass
+    /// `None` by accident — or by forwarding a missing store: a
+    /// store-less restore is only the explicit
+    /// `restore_capability_in_process_only` (rework 11, F1).
+    fn restore_capability_inner(
         &self,
         record: &crate::persistence::CapabilityRecord,
         peer: &crate::identity::AdmittedIdentity,
@@ -3061,7 +3085,7 @@ impl Agent {
         // whose deadline already passed therefore denies a live credential when
         // the restorer's virtual clock is ahead; restoring it on the lease alone
         // would instead hand a *fresh* lease to a record that expired in its own
-        // domain. Refusing is the safe side, and `persistence.md` records it.
+        // domain. Refusing is the safe side, and ADR-0015 records it.
         let ttl_ms = match record.expires_at {
             // (rework 10, L3) Second chance: the primary expiry refusal is
             // above, before the pre-claim helper; this arm fires only for a
@@ -4260,6 +4284,17 @@ impl Agent {
                 return Err(Error::BudgetExceeded("caps"));
             }
             if record.lineage.len() >= MAX_LINEAGE_DEPTH {
+                return Err(Error::Escalation("capability chain is too deep"));
+            }
+            // (rework 11, F5) The sealed ancestor list is the same ceiling
+            // by the other name: `mint_restored` never sets `record.lineage`
+            // (it stays empty on a restored grant), so a restored grant's
+            // sealed list — up to `MAX_LINEAGE_DEPTH` entries — never trips
+            // the check above, and each attenuation pushed one more id onto
+            // a live list the parser and the export path both refuse. A
+            // list already at the ceiling refuses here, with the same code
+            // and message: the child would carry one entry past it.
+            if record.ancestor_record_ids.len() >= MAX_LINEAGE_DEPTH {
                 return Err(Error::Escalation("capability chain is too deep"));
             }
             if record.expires_at.is_some() && record.wall_clock != kernel.wall_clock {

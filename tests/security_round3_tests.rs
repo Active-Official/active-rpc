@@ -97,7 +97,7 @@ fn a_store_that_forgets_mark_restored_fails_closed() {
         ids: std::collections::BTreeSet::new(),
     };
     let error = agent
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect_err("an unreachable store cannot claim the record");
     assert_eq!(error.code(), "rpc/persistence", "{error}");
     assert!(
@@ -108,7 +108,7 @@ fn a_store_that_forgets_mark_restored_fails_closed() {
     // The control: an honest store accepts the record once.
     let mut honest = MemoryRecordStore::new();
     agent
-        .restore_capability_with(&record, &owner, Some(&mut honest))
+        .restore_capability_with(&record, &owner, &mut honest)
         .expect("the honest store claims the record");
 }
 

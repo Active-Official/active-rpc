@@ -292,7 +292,7 @@ fn rotation_window_restores_a_record_sealed_under_the_previous_key() {
     let owner = admitted(b"durable-owner");
     let mut store = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("a record sealed under the previous key restores while the window is open");
     assert!(
         call_ok(&b, &restored, b"durable-owner"),
@@ -533,14 +533,14 @@ fn a_restored_grant_cannot_be_re_exported_but_the_resealed_record_restores_after
     let (c, _pc) = keyed_agent(secret, key_new);
     let owner = admitted(b"durable-owner");
     let migrated = c
-        .restore_capability_with(&resealed, &owner, Some(&mut store))
+        .restore_capability_with(&resealed, &owner, &mut store)
         .expect("the re-sealed record restores after the retire");
     assert!(call_ok(&c, &migrated, b"durable-owner"));
     // The outstanding record itself would still restore on the rotated
     // agent while the window is open — on a fresh window, since this agent
     // retired — but the shared store has already spent this credential.
     let (d, _pd) = rotated_agent(secret, key_old, key_new);
-    let refused = d.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = d.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the original record must not restore once the re-sealed copy did"
@@ -1776,7 +1776,7 @@ fn the_store_taking_count_knows_a_record_restored_elsewhere() {
     let mut store = MemoryRecordStore::new();
     let (b, _pb) = keyed_agent(secret, key_old);
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("the record restores on the second kernel");
     assert!(call_ok(&b, &restored, b"durable-owner"));
     assert_eq!(
@@ -2039,7 +2039,7 @@ fn a_forged_expired_restore_cannot_release_the_pin_or_be_laundered() {
         forged_expired.seal_is_valid(&key_old),
         "the forged expired record seals under the old key"
     );
-    let refused = a.restore_capability_with(&forged_expired, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&forged_expired, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the forged expired restore must be refused"
@@ -2070,7 +2070,7 @@ fn a_forged_expired_restore_cannot_release_the_pin_or_be_laundered() {
     widened.ancestor_record_ids = Vec::new();
     widened.bound_to = Some(owner.fingerprint());
     widened.seal_with(&key_old);
-    let refused = a.restore_capability_with(&widened, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&widened, &owner, &mut store);
     assert!(refused.is_err(), "the widened restore must be refused");
     let error = refused.expect_err("the widened restore must be refused");
     assert_eq!(error.code(), "rpc/persistence");
@@ -2090,10 +2090,10 @@ fn a_forged_expired_restore_cannot_release_the_pin_or_be_laundered() {
     );
     // Step 3: the genuine record still restores exactly once.
     let restored = a
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("the genuine record restores after the forgeries");
     assert!(call_ok(&a, &restored, b"durable-owner"));
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(refused.is_err(), "the genuine record restores exactly once");
     assert_eq!(
         refused
@@ -2165,7 +2165,7 @@ fn a_forged_expired_payload_does_not_strand_the_reservation() {
     forged.bound_to = Some(owner.fingerprint());
     forged.seal_with(&key_old);
     let mut store = MemoryRecordStore::new();
-    let refused = a.restore_capability_with(&forged, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&forged, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the forged expired restore must be refused"
@@ -2188,7 +2188,7 @@ fn a_forged_expired_payload_does_not_strand_the_reservation() {
     );
     // The genuine expired record, presented after the forgery, finds the
     // pin already gone and the reservation already returned.
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the genuine expired restore must still be refused"
@@ -2234,7 +2234,7 @@ fn a_forged_expired_payload_does_not_strand_the_reservation() {
     b.run();
     advance_clock_once(&b, pb);
     let mut store_b = MemoryRecordStore::new();
-    let refused = b.restore_capability_with(&record_b, &owner, Some(&mut store_b));
+    let refused = b.restore_capability_with(&record_b, &owner, &mut store_b);
     assert!(
         refused.is_err(),
         "the genuine expired restore must be refused"
@@ -2278,7 +2278,7 @@ fn a_consumed_record_with_no_pin_left_is_no_longer_outstanding() {
     a.run();
     let mut store = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("restore on B");
     assert!(call_ok(&b, &restored, b"durable-owner"));
     assert_eq!(
@@ -2287,7 +2287,7 @@ fn a_consumed_record_with_no_pin_left_is_no_longer_outstanding() {
         "A reaps the restored pin"
     );
     assert_eq!(a.export_pin_count(), 0, "A holds no pin afterwards");
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(refused.is_err(), "the reaped record must not restore on A");
     let error = refused.expect_err("the reaped record must not restore on A");
     assert_eq!(error.code(), "rpc/persistence");
@@ -3013,7 +3013,7 @@ fn a_clock_advancing_store_cannot_extend_the_deadline() {
         hook: Box::new(|_| advance_clock_once(&a, pa)),
     };
     let restored = a
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("the record restores");
     assert_eq!(a.now_ms(), 30, "setup: the claim advanced the clock to 30");
     a.set_latency(10);
@@ -3043,7 +3043,7 @@ fn a_store_that_tombstones_during_claim_mints_nothing() {
             a.tombstone_record(*id).expect("tombstone during claim");
         }),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(refused.is_err(), "the restore must be refused");
     assert_eq!(
         refused.expect_err("the restore must be refused").code(),
@@ -3078,7 +3078,7 @@ fn a_store_that_restores_during_claim_cannot_mint_a_second_grant() {
             *inner.borrow_mut() = Some(grant);
         }),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(refused.is_err(), "the outer restore must be refused");
     assert_eq!(
         refused
@@ -3343,7 +3343,7 @@ fn a_store_that_flips_the_clock_to_virtual_during_claim_mints_nothing() {
         inner: MemoryRecordStore::new(),
         hook: Box::new(|_| a.use_wall_clock(false)),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after a domain flip"
@@ -3387,7 +3387,7 @@ fn a_store_that_flips_the_clock_to_wall_during_claim_mints_nothing() {
         inner: MemoryRecordStore::new(),
         hook: Box::new(|_| a.use_wall_clock(true)),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after a domain flip"
@@ -3450,7 +3450,7 @@ fn a_provider_that_flips_the_clock_during_module_identity_mints_nothing() {
             *armed.borrow_mut() = true;
         }),
     };
-    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = agent.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after a domain flip in the re-verification callout"
@@ -3492,7 +3492,7 @@ fn a_store_that_retires_the_seal_key_during_claim_mints_nothing() {
         inner: MemoryRecordStore::new(),
         hook: Box::new(|_| b.retire_previous_record_seal_key()),
     };
-    let refused = b.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = b.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the retire"
@@ -3525,7 +3525,7 @@ fn a_store_that_sets_a_new_seal_key_during_claim_mints_nothing() {
         inner: MemoryRecordStore::new(),
         hook: Box::new(|_| a.set_record_seal_key(key_new)),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the set"
@@ -3558,7 +3558,7 @@ fn a_store_that_disables_durable_capabilities_during_claim_mints_nothing() {
         inner: MemoryRecordStore::new(),
         hook: Box::new(|_| a.set_durable_capabilities(false)),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after durable is disabled"
@@ -3597,7 +3597,7 @@ fn a_store_that_rotates_the_seal_key_during_claim_mints_nothing() {
             let _ = a.rotate_record_seal_key(key_new);
         }),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the rotation"
@@ -3660,7 +3660,7 @@ fn a_provider_that_rotates_the_seal_key_during_module_identity_mints_nothing() {
             *armed.borrow_mut() = true;
         }),
     };
-    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = agent.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after a rotation in the re-verification callout"
@@ -3857,7 +3857,7 @@ fn a_store_that_swaps_the_module_during_claim_mints_nothing() {
             *current.borrow_mut() = hash_after;
         }),
     };
-    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = agent.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the module swap"
@@ -4217,7 +4217,7 @@ fn a_provider_that_dispatches_past_the_deadline_during_module_identity_mints_not
             *armed.borrow_mut() = true;
         }),
     };
-    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = agent.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the deadline passes in the re-verification callout"
@@ -4327,7 +4327,7 @@ fn a_provider_that_tombstones_the_record_during_module_identity_mints_nothing() 
             *armed.borrow_mut() = true;
         }),
     };
-    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = agent.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the tombstone in the re-verification callout"
@@ -4598,21 +4598,32 @@ impl Provider for NestedExportProvider {
     }
 }
 
-/// A provider that sleeps past the capability's remaining lease the first
-/// time the kernel asks for its module identity (rework 8, #2): in
-/// wall-clock mode the export's post-callout expiry check must read the
-/// clock as it stands now, not the pre-callout timestamp. Same shape as
-/// `DisablingProvider`.
+/// Shared gate between the wall-clock export test and its provider
+/// (rework 11, F4): the provider records that the kernel entered
+/// `module_content_hash` and then waits until the test releases it.
 #[cfg(feature = "test-utils")]
-struct SleepingProvider {
-    done: Rc<RefCell<bool>>,
-    sleep_ms: u64,
+struct ExpiryGate {
+    entered: bool,
+    release: bool,
+}
+
+/// A provider that blocks inside `module_content_hash` until the test
+/// releases it (rework 11, F4): the wall-clock lease can only expire while
+/// the provider is inside the callout, so the export's refusal is provably
+/// post-callout. The gate is an `Arc` shared with a releaser thread that
+/// never touches the agent (the agent is not `Send`, so the test cannot run
+/// the export on another thread): the thread waits for entry, sleeps past
+/// the lease, and releases the gate. Same shape as `DisablingProvider`,
+/// except the wait is a handshake, not a fixed sleep.
+#[cfg(feature = "test-utils")]
+struct GatedExpiryProvider {
+    gate: std::sync::Arc<(std::sync::Mutex<ExpiryGate>, std::sync::Condvar)>,
 }
 
 #[cfg(feature = "test-utils")]
-impl Provider for SleepingProvider {
+impl Provider for GatedExpiryProvider {
     fn name(&self) -> &'static str {
-        "sleeping"
+        "gated-expiry"
     }
 
     fn methods(&self) -> Vec<String> {
@@ -4628,9 +4639,25 @@ impl Provider for SleepingProvider {
     }
 
     fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
-        if !*self.done.borrow() {
-            *self.done.borrow_mut() = true;
-            std::thread::sleep(std::time::Duration::from_millis(self.sleep_ms));
+        let (lock, cvar) = &*self.gate;
+        let mut gate = lock.lock().expect("gate lock");
+        if !gate.entered {
+            gate.entered = true;
+            cvar.notify_all();
+            // Wait until the test releases the gate. The 30 s backstop only
+            // guards against a dead releaser thread: a timeout proceeds
+            // instead of hanging the suite, and the test still fails loudly
+            // at its assertions if the release never came.
+            let start = std::time::Instant::now();
+            while !gate.release {
+                let (next, result) = cvar
+                    .wait_timeout(gate, std::time::Duration::from_secs(30))
+                    .expect("gate wait");
+                gate = next;
+                if result.timed_out() || start.elapsed() >= std::time::Duration::from_secs(30) {
+                    break;
+                }
+            }
         }
         Ok(ModuleIdentity::NotAModuleProvider)
     }
@@ -4705,24 +4732,27 @@ fn a_provider_that_registers_a_duplicate_name_during_module_identity_fails_the_e
     );
 }
 
-/// Rework 8, #2. In wall-clock mode a provider callout that outlives the
-/// capability's remaining lease must make export refuse: the post-callout
-/// expiry check reads the clock as it stands now (the block refreshes it
-/// first), so the export seals nothing, reserves nothing, and consumes no
-/// record id — the sealed record would otherwise carry an `expires_at` in
-/// the past with an overstated `lease_ms`, and the grant would be reserved
-/// for a record restore refuses. The 500 ms lease is ahead at the
-/// pre-callout check (mint-to-export is sub-millisecond) and past after
-/// the 1500 ms sleep in the callout, so the post-callout check refuses on
-/// the common path. (Rework 9, F5) The ~1000 ms margin tolerates a backward
-/// wall-clock step (NTP, VM resume) during the sleep: with only ~200 ms of
-/// margin a step backward let the post-callout check pass and the test flake.
-/// (Rework 10, L6) The test pins the refusal and the no-burn, not which
-/// check fired: a stall between `attenuate` and `export_capability` longer
-/// than the 500 ms lease makes the pre-callout check refuse first — correct
-/// behaviour — so the old `*done` "post-callout" claim flaked while nothing
-/// was wrong. The deterministic virtual-clock variant below pins that the
-/// post-callout check refuses.
+/// Rework 8, #2, reworked in rework 11, F4. In wall-clock mode a provider
+/// callout that outlives the capability's remaining lease must make export
+/// refuse: the post-callout expiry check reads the clock as it stands now
+/// (the block refreshes it first), so the export seals nothing, reserves
+/// nothing, and consumes no record id — the sealed record would otherwise
+/// carry an `expires_at` in the past with an overstated `lease_ms`, and the
+/// grant would be reserved for a record restore refuses. The provider blocks
+/// inside `module_content_hash` until a releaser thread lets it out, and the
+/// releaser only lets it out 3000 ms after entry — the lease is 2000 ms from
+/// the attenuate, so the release lands strictly past the deadline however
+/// late the entry was — which makes the refusal provably post-callout:
+/// `entered` is set at entry, and the pre-callout expiry check runs before
+/// `module_content_hash` is called, so a refusal before the callout could
+/// never have set it. The 2000 ms lease also gives the attenuate-to-entry
+/// path a 2 s stall budget: the old 500 ms lease plus 1500 ms sleep flaked
+/// on a pre-callout stall, and the rework-10 fix — dropping the `*done`
+/// claim — left the test unable to pin the post-callout behaviour at all.
+/// (Rework 9, F5) The ~1000 ms margin over the lease tolerates a backward
+/// wall-clock step (NTP, VM resume) during the wait. The deterministic
+/// virtual-clock variant below pins the same behaviour without any
+/// wall-clock dependence.
 #[cfg(feature = "test-utils")]
 #[test]
 fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
@@ -4732,13 +4762,18 @@ fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
     agent.set_durable_capabilities(true);
     agent.set_record_seal_key(key_old);
     agent.use_wall_clock(true);
-    let done = Rc::new(RefCell::new(false));
+    let gate = std::sync::Arc::new((
+        std::sync::Mutex::new(ExpiryGate {
+            entered: false,
+            release: false,
+        }),
+        std::sync::Condvar::new(),
+    ));
     let provider = agent
-        .register(Box::new(SleepingProvider {
-            done: Rc::clone(&done),
-            sleep_ms: 1500,
+        .register(Box::new(GatedExpiryProvider {
+            gate: std::sync::Arc::clone(&gate),
         }))
-        .expect("register the sleeping provider");
+        .expect("register the gated provider");
     let owner = admitted(b"durable-owner");
     let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
     root_attrs.persistence = CapPersistence::Durable;
@@ -4750,19 +4785,58 @@ fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
         10,
         "setup: the root holds 10 calls"
     );
-    let mut child_attrs = durable_ttl_attrs(500);
+    // The releaser thread never touches the agent (it is not `Send`): it
+    // waits for the provider to enter `module_content_hash`, sleeps 3000 ms
+    // past that entry — the lease is 2000 ms from the attenuate below, so
+    // the release lands strictly past the deadline however late the entry
+    // was — and releases the gate. If entry never happens within 10 s, it
+    // releases anyway so the test fails at the `entered` assertion instead
+    // of hanging.
+    let releaser_gate = std::sync::Arc::clone(&gate);
+    let releaser = std::thread::spawn(move || {
+        let (lock, cvar) = &*releaser_gate;
+        let start = std::time::Instant::now();
+        let entered = loop {
+            let gate = lock.lock().expect("gate lock");
+            if gate.entered {
+                break true;
+            }
+            if start.elapsed() >= std::time::Duration::from_secs(10) {
+                break false;
+            }
+            drop(gate);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        if entered {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+        }
+        let mut gate = lock.lock().expect("gate lock");
+        gate.release = true;
+        cvar.notify_all();
+    });
+    let started = agent.now_ms();
+    let mut child_attrs = durable_ttl_attrs(2000);
     child_attrs.budget = Budget::calls(4);
     let child = agent.attenuate(&root, child_attrs).expect("child");
     let exported = agent.export_capability(&child);
+    let _ = releaser.join();
+    // Entry proves the pre-callout expiry check passed: it runs before
+    // `module_content_hash` is called, so a refusal before the callout
+    // could never have set `entered`.
+    assert!(
+        gate.0.lock().expect("gate lock").entered,
+        "the export entered module_content_hash before refusing"
+    );
     assert!(
         exported.is_err(),
         "the export must fail after the lease expires in the callout"
     );
     let error = exported.expect_err("the export must fail after the lease expires in the callout");
     assert_eq!(error.code(), "rpc/revoked");
-    // (rework 10, L6) No `*done` claim here: the sleep may or may not have
-    // run before the refusal — see the doc comment above. `done` stays so
-    // the provider sleeps once, on its first call.
+    assert!(
+        agent.now_ms() >= started + 2000,
+        "the wall clock is past the 2000 ms lease after the refusal"
+    );
     assert_eq!(
         agent.remaining_calls(&root).expect("remaining"),
         10,
@@ -4835,7 +4909,7 @@ fn a_store_whose_claim_revokes_to_the_ceiling_mints_nothing() {
             let _ = hook_agent.revoke(&root_s);
         }),
     };
-    let refused = a.restore_capability_with(&record_v, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record_v, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the claim revokes to the ceiling"
@@ -4984,7 +5058,7 @@ fn a_store_whose_claim_restores_to_the_ceiling_mints_nothing() {
             let _ = hook_agent.restore_capability_in_process_only(&second, &peer);
         }),
     };
-    let refused = a.restore_capability_with(&outer, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&outer, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the claim restores to the ceiling"
@@ -5108,7 +5182,7 @@ fn a_record_restored_by_the_claim_hook_is_refused_already_restored_after_the_cla
             let _ = hook_agent.restore_capability_in_process_only(&hook_record, &peer);
         }),
     };
-    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the claim restores the record"
@@ -5175,9 +5249,9 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
         "the refused restore minted nothing"
     );
     assert_eq!(
-        a.export_pin_count(),
-        1,
-        "the refused restore releases no pin on the exporter"
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
     );
 }
 
@@ -5223,9 +5297,9 @@ fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
         "the refused restore minted nothing"
     );
     assert_eq!(
-        a.export_pin_count(),
-        1,
-        "the refused restore releases no pin on the exporter"
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
     );
 }
 
@@ -5271,9 +5345,9 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
         "the refused restore minted nothing"
     );
     assert_eq!(
-        a.export_pin_count(),
-        1,
-        "the refused restore releases no pin on the exporter"
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
     );
 }
 
@@ -5318,9 +5392,9 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
         "the refused restore minted nothing"
     );
     assert_eq!(
-        a.export_pin_count(),
-        1,
-        "the refused restore releases no pin on the exporter"
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
     );
 }
 
@@ -5373,9 +5447,9 @@ fn restore_capability_with_refuses_a_sealed_ancestor_list_past_the_lineage_ceili
         "the refused restore minted nothing"
     );
     assert_eq!(
-        a.export_pin_count(),
-        1,
-        "the refused restore releases no pin on the exporter"
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
     );
 }
 /// Rework 10, L3. An exported, expired, dropped-cap record whose pin was
@@ -5465,7 +5539,7 @@ fn a_final_ceiling_refusal_spends_the_claim_a_retry_with_the_store_refuses_and_w
             let _ = hook_agent.restore_capability_in_process_only(&second, &peer);
         }),
     };
-    let refused = a.restore_capability_with(&outer, &owner, Some(&mut store));
+    let refused = a.restore_capability_with(&outer, &owner, &mut store);
     assert!(
         refused.is_err(),
         "the restore must be refused after the claim restores to the ceiling"
@@ -5490,7 +5564,7 @@ fn a_final_ceiling_refusal_spends_the_claim_a_retry_with_the_store_refuses_and_w
     // the SAME store: the ceiling no longer refuses, so only the spent
     // claim can.
     a.set_record_id_ceiling(3).expect("ceiling 3");
-    let retry = a.restore_capability_with(&outer, &owner, Some(&mut store));
+    let retry = a.restore_capability_with(&outer, &owner, &mut store);
     assert!(
         retry.is_err(),
         "the retry against the same store must be refused at the claim"
@@ -5596,5 +5670,274 @@ fn a_virtual_clock_lease_that_expires_during_module_identity_fails_the_export() 
         agent.consumed_record_count(),
         0,
         "the refused export consumes no record id"
+    );
+}
+
+/// Rework 11, F2. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record that grants no methods with `rpc/persistence`, not
+/// `rpc/invalid-argument`: the re-parse (rework 10, L1) runs before the
+/// attrs validation, so the parser's refusal is the one the restore reports.
+/// Before rework 10 the same record refused as `rpc/invalid-argument`
+/// ("capability grants no methods") at the attrs check; the code moved
+/// silently when the re-parse landed, and ADR-0010 + `wire.md` now record
+/// that any parser refusal on a record is `rpc/persistence`. The restore
+/// runs on a second kernel with the same secret and key, which never
+/// exported the record and holds no pin.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistence() {
+    let secret = [0xcb; 32];
+    let key_old = [0xeb; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut empty = record.clone();
+    empty.methods = std::collections::BTreeSet::new();
+    empty.seal_with(&key_old);
+    assert!(
+        empty.seal_is_valid(&key_old),
+        "setup: the no-methods record is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&empty, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed record with no methods must be refused"
+    );
+    let error = refused.expect_err("a sealed record with no methods must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record grants no methods"),
+        "the refusal names the empty method set: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
+    );
+}
+
+/// Rework 11, F2. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record whose binding names the anonymous identity with
+/// `rpc/persistence`, not `rpc/identity`: the re-parse (rework 10, L1) runs
+/// before the binding check, so the parser's refusal is the one the restore
+/// reports. Before rework 10 the same record refused as `rpc/identity`
+/// ("bound to a different peer") at the binding check; the code moved
+/// silently when the re-parse landed, and ADR-0010 + `wire.md` now record
+/// that any parser refusal on a record is `rpc/persistence`. A record bound
+/// to a different *bindable* peer still refuses as `rpc/identity` — only
+/// the unbindable binding moved. The restore runs on a second kernel with
+/// the same secret and key, which never exported the record and holds no pin.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_anonymous_binding_as_persistence() {
+    let secret = [0xcc; 32];
+    let key_old = [0xec; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut anonymous = record.clone();
+    anonymous.bound_to = Some([0u8; 32]);
+    anonymous.seal_with(&key_old);
+    assert!(
+        anonymous.seal_is_valid(&key_old),
+        "setup: the anonymous-binding record is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&anonymous, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed record with an anonymous binding must be refused"
+    );
+    let error = refused.expect_err("a sealed record with an anonymous binding must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("binding names an anonymous or loopback identity"),
+        "the refusal names the anonymous binding: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        b.export_pin_count(),
+        0,
+        "the refused restore leaves no pin on the restorer"
+    );
+}
+
+/// Rework 11, F3. A malformed sealed record refused before the claim leaves
+/// the claim unspent: the parser's refusal (rework 10, L1) runs before
+/// `store.claim`, so the store never sees the record id. The restore runs on
+/// a second kernel with the same secret and key, which never exported the
+/// record and holds no pin, against a `MemoryRecordStore`: the refusal is
+/// `rpc/persistence` and the store still answers "not restored" for the id.
+/// (Moving the parse below the claim would burn the credential on every
+/// malformed presentation, and this test would fail at the `is_restored`
+/// assertion.)
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_malformed_record_refused_before_the_claim_leaves_the_claim_unspent() {
+    let secret = [0xcd; 32];
+    let key_old = [0xed; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut leased = record.clone();
+    leased.lease_ms = Some(60_000);
+    leased.expires_at = None;
+    leased.seal_with(&key_old);
+    assert!(
+        leased.seal_is_valid(&key_old),
+        "setup: the lease-without-deadline record is sealed under the key"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&leased, &owner, &mut store);
+    assert!(
+        refused.is_err(),
+        "a sealed lease-without-deadline record must be refused"
+    );
+    let error = refused.expect_err("a sealed lease-without-deadline record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record carries a lease without a deadline"),
+        "the refusal names the lease without a deadline: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&leased.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 11, F3. An expired record refused before the claim leaves the
+/// claim unspent: the pre-claim deadline return (rework 10, L3) runs before
+/// `store.claim`, so the store never sees the record id. Setup mirrors the
+/// rework-10 L3 test — an exported, expired, dropped-cap record whose pin
+/// the reaper already released — but the restore runs against a
+/// `MemoryRecordStore`: the refusal is `rpc/persistence` ("deadline has
+/// passed") and the store still answers "not restored" for the id.
+#[cfg(feature = "test-utils")]
+#[test]
+fn an_expired_record_refused_before_the_claim_leaves_the_claim_unspent() {
+    let secret = [0xce; 32];
+    let key_old = [0xee; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.set_latency(30);
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = a
+            .mint_bound(&owner, pa, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        a.export_capability(&cap).expect("export")
+    };
+    let deadline = record.expires_at.expect("the record seals a deadline");
+    assert!(
+        a.now_ms() < deadline,
+        "setup: the deadline is still ahead before the restore"
+    );
+    advance_clock_once(&a, pa);
+    advance_clock_once(&a, pa);
+    assert!(a.now_ms() >= deadline, "setup: the deadline has passed");
+    assert_eq!(
+        a.release_expired_pins(None),
+        1,
+        "setup: the reaper releases the expired pin"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "setup: no pin is left for the helper's stranded arm to read"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = a.restore_capability_with(&record, &owner, &mut store);
+    assert!(refused.is_err(), "an expired record must be refused");
+    let error = refused.expect_err("an expired record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("deadline has passed"),
+        "the refusal names the passed deadline, not the spent id: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&record.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 11, F5. Attenuating a restored grant whose sealed ancestor list
+/// is already at `MAX_LINEAGE_DEPTH` (64) is refused with
+/// `rpc/attenuation-escalation`: the parser caps the sealed list at the
+/// ceiling, but `mint_restored` never sets `record.lineage`, so the old
+/// attenuate check — `record.lineage.len() >= MAX_LINEAGE_DEPTH` — never
+/// saw the sealed list, and each attenuation pushed one more ancestor id
+/// onto a live grant the parser and the export path both refuse. The record
+/// is hand-built (64 distinct ancestor ids, correctly sealed) and restored
+/// on a second kernel with the same secret and key, which never exported it
+/// and holds no pin; the restore itself succeeds, and only the attenuation
+/// refuses.
+#[cfg(feature = "test-utils")]
+#[test]
+fn attenuating_a_restored_grant_whose_sealed_ancestor_list_is_at_the_ceiling_is_refused() {
+    let secret = [0xcf; 32];
+    let key_old = [0xef; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let cap = a
+        .mint_bound(&owner, pa, 0, root_attrs)
+        .expect("durable cap with a 10-call budget");
+    let record = a.export_capability(&cap).expect("export");
+    drop(cap);
+    let mut forged = record.clone();
+    forged.ancestor_record_ids = (1..=64u8)
+        .map(|i| {
+            let mut id = [0u8; 32];
+            id[0] = i;
+            id
+        })
+        .collect();
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the at-ceiling ancestor list is sealed under the key"
+    );
+    let restored = b
+        .restore_capability_in_process_only(&forged, &owner)
+        .expect("the restore of an at-ceiling list mints");
+    assert!(
+        call_ok(&b, &restored, b"durable-owner"),
+        "setup: the restored grant calls, so a live copy exists"
+    );
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let refused = b.attenuate(&restored, child_attrs);
+    assert!(
+        refused.is_err(),
+        "attenuating a grant whose ancestor list is at the ceiling must be refused"
+    );
+    let error = refused
+        .expect_err("attenuating a grant whose ancestor list is at the ceiling must be refused");
+    assert_eq!(error.code(), "rpc/attenuation-escalation");
+    assert!(
+        format!("{error}").contains("too deep"),
+        "the refusal names the chain depth: {error}"
     );
 }

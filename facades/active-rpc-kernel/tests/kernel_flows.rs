@@ -202,7 +202,7 @@ fn r2_facade_02_kernel_facade_restores_through_a_record_store() -> Result<()> {
     // With a store the flow reaches its deterministic identity refusal:
     // the record names no peer, so nobody can restore it.
     let err = agent
-        .restore_capability_with(&record, &peer, Some(&mut store))
+        .restore_capability_with(&record, &peer, &mut store)
         .expect_err("an unbound record must not restore");
     assert_eq!(err.code(), "rpc/identity");
     assert!(matches!(err, Error::Identity(_)));

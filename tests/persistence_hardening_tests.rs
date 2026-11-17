@@ -85,7 +85,7 @@ fn a_record_restores_once_across_kernels_sharing_a_store() {
 
     let mut store = MemoryRecordStore::new();
     let restored = first
-        .restore_capability_with(&record, &admitted(b"owner"), Some(&mut store))
+        .restore_capability_with(&record, &admitted(b"owner"), &mut store)
         .expect("the first restore");
     assert_eq!(store.len(), 1);
     drop(restored);
@@ -94,7 +94,7 @@ fn a_record_restores_once_across_kernels_sharing_a_store() {
     // grant from the same record. The store is what stops it.
     let (second, _provider) = durable_agent();
     let error = second
-        .restore_capability_with(&record, &admitted(b"owner"), Some(&mut store))
+        .restore_capability_with(&record, &admitted(b"owner"), &mut store)
         .expect_err("a record is single-use across kernels");
     assert_eq!(error.code(), "rpc/persistence");
     assert_eq!(store.len(), 1);
@@ -121,7 +121,7 @@ fn a_store_that_cannot_remember_refuses_and_revokes_the_grant() {
     let record = agent.export_capability(&cap).expect("export");
     drop(cap);
     let error = agent
-        .restore_capability_with(&record, &admitted(b"owner"), Some(&mut Broken))
+        .restore_capability_with(&record, &admitted(b"owner"), &mut Broken)
         .expect_err("a store that cannot remember refuses the restore");
     assert_eq!(error.code(), "rpc/persistence");
     // The claim happens *before* the mint, so a store that cannot claim leaves
@@ -134,7 +134,7 @@ fn a_store_that_cannot_remember_refuses_and_revokes_the_grant() {
     // The record was not consumed: a working deployment can still restore it.
     let mut store = MemoryRecordStore::new();
     let restored = agent
-        .restore_capability_with(&record, &admitted(b"owner"), Some(&mut store))
+        .restore_capability_with(&record, &admitted(b"owner"), &mut store)
         .expect("the record is intact after a failed claim");
     drop(restored);
     assert_eq!(store.len(), 1);
@@ -168,13 +168,13 @@ fn a_store_that_detects_a_conflict_leaves_one_grant() {
     drop(cap);
     let mut store = Conflict(false);
     let restored = first
-        .restore_capability_with(&record, &admitted(b"owner"), Some(&mut store))
+        .restore_capability_with(&record, &admitted(b"owner"), &mut store)
         .expect("the first restore claims the record");
     drop(restored);
 
     let (second, _provider) = durable_agent();
     let error = second
-        .restore_capability_with(&record, &admitted(b"owner"), Some(&mut store))
+        .restore_capability_with(&record, &admitted(b"owner"), &mut store)
         .expect_err("the second restore is a conflict");
     assert_eq!(error.code(), "rpc/persistence");
 }
@@ -580,7 +580,7 @@ fn a_buffered_claim_survives_a_crash_once_the_kernel_syncs_it() {
     let _ = std::fs::remove_file(&path);
     let mut store1 = Persist04BufferedFileStore::create(&path);
     let restored_b = b
-        .restore_capability_with(&record, &owner, Some(&mut store1))
+        .restore_capability_with(&record, &owner, &mut store1)
         .expect("first restore");
     assert!(
         persist04_call_ok(&b, &restored_b, b"durable-owner"),
@@ -605,7 +605,7 @@ fn a_buffered_claim_survives_a_crash_once_the_kernel_syncs_it() {
     c.set_record_seal_key(seal);
     c.register(Box::new(Persist04Echo))
         .expect("register provider");
-    match c.restore_capability_with(&record, &owner, Some(&mut store2)) {
+    match c.restore_capability_with(&record, &owner, &mut store2) {
         Ok(restored_c) => {
             let callable = persist04_call_ok(&c, &restored_c, b"durable-owner");
             panic!(
@@ -716,7 +716,7 @@ fn a_store_that_never_makes_its_claim_durable_still_double_restores() {
     let _ = std::fs::remove_file(&path);
     let mut store1 = Persist04NeverSyncStore::create(&path);
     let restored_b = b
-        .restore_capability_with(&record, &owner, Some(&mut store1))
+        .restore_capability_with(&record, &owner, &mut store1)
         .expect("first restore");
     assert!(
         persist04_call_ok(&b, &restored_b, b"durable-owner"),
@@ -744,7 +744,7 @@ fn a_store_that_never_makes_its_claim_durable_still_double_restores() {
     c.register(Box::new(Persist04Echo))
         .expect("register provider");
     let restored_c = c
-        .restore_capability_with(&record, &owner, Some(&mut store2))
+        .restore_capability_with(&record, &owner, &mut store2)
         .expect("the non-conforming store restores twice: the kernel cannot save it");
     assert!(
         persist04_call_ok(&c, &restored_c, b"durable-owner"),
@@ -802,7 +802,7 @@ fn a_failed_sync_refuses_the_restore_and_spends_the_record_in_that_store() {
         seen: BTreeSet::new(),
     };
     let error = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect_err("a sync failure refuses the restore");
     assert_eq!(error.code(), "rpc/persistence");
     // The claim happens *before* the mint, and the sync happens before the
@@ -816,14 +816,14 @@ fn a_failed_sync_refuses_the_restore_and_spends_the_record_in_that_store() {
     // is a conflict, fail-closed — the record is spent here, and the
     // operator reconciles (ADR-0010).
     let error = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect_err("the failed sync spent the record in this store");
     assert_eq!(error.code(), "rpc/persistence");
     // The failed attempt minted nothing and burned nothing outside the
     // failing store: a working store still restores the record once.
     let mut working = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut working))
+        .restore_capability_with(&record, &owner, &mut working)
         .expect("the record is intact after a failed sync");
     drop(restored);
     assert_eq!(working.len(), 1);
@@ -980,7 +980,7 @@ fn a_cross_kernel_restore_releases_the_exporter_pin() {
     );
     let mut store = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("restore on B");
     drop(restored);
     b.run();
@@ -1094,7 +1094,7 @@ fn an_expired_record_returns_its_ancestor_budget() {
     );
     let mut store = MemoryRecordStore::new();
     let error = agent
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect_err("an expired record must not restore");
     assert_eq!(error.code(), "rpc/persistence");
     assert_eq!(
@@ -1183,7 +1183,7 @@ fn a_cross_kernel_restore_keeps_the_export_reservation() {
 
     let mut store = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("restore on B");
     assert!(
         persist04_call_ok(&b, &restored, b"durable-owner"),
@@ -1476,7 +1476,7 @@ fn an_expired_record_restored_elsewhere_keeps_its_reservation_on_reap() {
     a.run();
     let mut store = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("restore on B before the deadline");
     assert!(
         persist04_call_ok(&b, &restored, b"durable-owner"),
@@ -1532,11 +1532,11 @@ fn an_expired_record_restored_elsewhere_keeps_its_reservation_on_refused_restore
     a.run();
     let mut store = MemoryRecordStore::new();
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("restore on B before the deadline");
     persist02_advance_clock(&a, pa);
     let error = a
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect_err("an expired record must not restore");
     assert_eq!(error.code(), "rpc/persistence");
     assert_eq!(
@@ -1656,7 +1656,7 @@ fn release_restored_pins_ignores_a_claim_only_store() {
         claimed: std::collections::HashSet::new(),
     };
     let restored = b
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("restore on B");
     assert!(
         persist04_call_ok(&b, &restored, b"durable-owner"),

@@ -896,7 +896,7 @@ fn a_restore_refused_by_a_full_registry_does_not_spend_the_record() {
     assert_eq!(held.len(), MAX_CAPS, "the registry is full");
     let mut store = MemoryRecordStore::new();
     let error = agent
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect_err("the registry is full");
     assert_eq!(error.code(), "rpc/budget-exceeded", "{error}");
     assert!(
@@ -906,7 +906,7 @@ fn a_restore_refused_by_a_full_registry_does_not_spend_the_record() {
 
     held.pop();
     agent
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("the record is still usable once capacity frees");
 }
 
@@ -2555,7 +2555,7 @@ fn a_restore_without_a_store_is_refused_on_a_second_kernel() {
     // store-backed path, and the grant it mints is callable.
     let mut store = MemoryRecordStore::new();
     let restored = second
-        .restore_capability_with(&record, &owner, Some(&mut store))
+        .restore_capability_with(&record, &owner, &mut store)
         .expect("the record is still usable with a store");
     let lane = second
         .create_lane("restore", Budget::default())

@@ -287,3 +287,26 @@ All twelve dispositions VERIFIED at `7805a8e`, with the suites named in round
 No authority over-refusals, no test bypassing the shipped path, no other bound
 bypass. Gates after the fix: clippy both feature sets, 283 tests with all
 features, 256 without, CLI 15, control-plane 25.
+
+## Round 2 audit — R2-PERSIST-05 review rework 10 (2026-11-17)
+
+Review of `6985f56` (DeepSeek/max, landed 08:01:16 CST 2026-11-17, exit 0,
+read-only, static-only; 49 lines / 8,042 B, file
+`f1-r2persist05-rework9-review.txt` in the segment-320 gate folder): NOT
+CLEAN — no critical/high/medium; 6 LOW, all genuine, all fixed in-round in
+commit `086575f` (fix record `records/F1-RPC/R2-PERSIST-05.md` §21; review
+reworks 1–9 are recorded in the same fix record, §§12–20). No injection
+block in this review — the prompt-injection count stays at NINE.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| Restore enforced only one parser invariant on the in-process path (zero own-id); a sealed lease-without-deadline record restored with no deadline | low | fixed: restore re-parses the sealed record through `CapabilityRecord::from_json` after the seal verifies; five new cross-kernel tests |
+| The "defence in depth" stranded block was unreachable (identical predicate to the pre-claim helper, no callout between) | low | fixed: block deleted, dead helper term removed; no test can distinguish the deleted block — that is the finding |
+| Pre-claim refusal precedence for an expired+reaped record changed silently ("no longer outstanding" instead of the deadline) | low | fixed: the deadline refusal returns before the pre-claim helper; one new test |
+| The final ceiling re-check refusal runs after `store.claim`, so the claim is spent | low | fixed (docs + test): ADR-0010 states the claim-spend rule; retry-with-store refuses at the claim, retry-without mints |
+| The zero-id fault-domain footnote did not cover the caller it now applies to (restore) | low | fixed: ADR-0010 footnote extended; `wire.md:215` names the zero-id condition |
+| The wall-clock export test's `*done` assertion still flaked on a pre-callout stall | low | fixed: the `*done` claim dropped; a new deterministic virtual-clock export test pins the post-callout expiry |
+
+Verification: five-leg gate 6771 passed / 0 failed (native-all 1880,
+native-nodft 1471, native-invariant 2, docker-all 1891, docker-default 1527);
+clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).

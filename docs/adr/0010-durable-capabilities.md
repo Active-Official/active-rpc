@@ -128,7 +128,7 @@ Two fields make the record a credential rather than a suggestion:
 
 ### Restore
 
-`Agent::restore_capability_with(record, admitted_peer, Some(&mut store))` is
+`Agent::restore_capability_with(record, admitted_peer, &mut store)` is
 a **re-mint**, never a resurrection:
 
 - the id is new (and differs even in the same kernel);
@@ -199,7 +199,7 @@ a **re-mint**, never a resurrection:
   the reservation either: this kernel cannot know whether another kernel
   already restored the record.
 
-  `Agent::restore_capability_with(record, peer, Some(&mut store))` takes a
+  `Agent::restore_capability_with(record, peer, &mut store)` takes a
   [`crate::persistence::RecordStore`]: the deployment keeps the restored ids next
   to its kill list, and a record is single-use across processes. The record is
   claimed **before** the mint: `claim` is the atomic check-and-mark, so a failed
@@ -280,7 +280,7 @@ tombstones without removing any.
 
 ### Startup order
 
-The kill list is replayed with `tombstone_record`. A zero id is not a record id: `tombstone_record` refuses `[0; 32]` with `rpc/invalid-argument` and adds nothing, so a corrupt or truncated kill list cannot consume one of `MAX_TOMBSTONES`; the replay treats the refusal as fatal, as it does any `tombstone_record` refusal, and refuses to restore anything it could not replay (rework 8, #5; rework 9, F4). The code is `rpc/invalid-argument`, not `rpc/persistence`: the kill-list API validates a caller-supplied argument, while the record parser reports the same condition on a persisted artifact as `rpc/persistence` — same message, different fault domain. `restore_capability_with` reports it the same way for a caller-built in-process record (rework 10, L5): the value never crossed the wire, but the fault is the record's, not the caller's argument. A deployment that also
+The kill list is replayed with `tombstone_record`. A zero id is not a record id: `tombstone_record` refuses `[0; 32]` with `rpc/invalid-argument` and adds nothing, so a corrupt or truncated kill list cannot consume one of `MAX_TOMBSTONES`; the replay treats the refusal as fatal, as it does any `tombstone_record` refusal, and refuses to restore anything it could not replay (rework 8, #5; rework 9, F4). The code is `rpc/invalid-argument`, not `rpc/persistence`: the kill-list API validates a caller-supplied argument, while the record parser reports the same condition on a persisted artifact as `rpc/persistence` — same message, different fault domain. `restore_capability_with` reports it the same way for a caller-built in-process record (rework 10, L5): the value never crossed the wire, but the fault is the record's, not the caller's argument. The same fault domain covers every parser refusal on a record (rework 11, F2): a record the parser refuses — no methods, a malformed method/topic/tool/path scope, a lease without a deadline, a deadline without a lease, a zero/duplicate ancestor id, an ancestor list past the lineage ceiling, or a binding that names an anonymous or loopback identity — is `rpc/persistence`, even when the restore path used to report the same shape as `rpc/invalid-argument` or `rpc/identity` before the re-parse (rework 10, L1) moved the refusal earlier. A record bound to a different *bindable* peer still refuses as `rpc/identity`. A deployment that also
 restores records at startup must replay first; the kernel makes the later
 tombstone reach a live copy, but an unrestored credential is the only one where
 the order is invisible.
@@ -350,4 +350,4 @@ post-callout re-validation of the export and the restore (seal key, durable
 policy, clock domain, peer binding, deadline, tombstones; the restore also
 re-validates the content hash — the export computes the hash in that
 callout and has no earlier hash to re-validate), the tombstone preview
-gate and its descendant-pin charge, and the rotation/re-binding gaps.
+gate and its descendant-pin charge, and the rotation/re-binding gaps. Rework 10 adds the restore re-parse tests: five cross-kernel refusals (lease without a deadline, deadline without a lease, zero ancestor id, duplicate ancestor id, ancestor list past the lineage ceiling), the pre-claim deadline precedence test, the claim-spend test, and the deterministic virtual-clock export test. Rework 11 adds the parser fault-domain tests (no methods, anonymous binding, both `rpc/persistence`), the claim-unspent tests (malformed and expired records against a store), and the at-ceiling ancestor-list attenuation refusal.
