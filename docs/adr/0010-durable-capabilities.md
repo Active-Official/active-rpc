@@ -303,7 +303,7 @@ tombstone, because eviction is fail-open. The bound is `MAX_TOMBSTONES` **plus t
 does consult the gate, and it previews every tombstone the call would add — the
 id, its descendant pins, and the revoke walk's own additions — refusing with
 `rpc/budget-exceeded` when the preview would pass the ceiling; `reintroduce_to`
-gates the same way for the single id it retires. A deployment replaying a kill list must treat a
+gates the same way for every record it retires. A deployment replaying a kill list must treat a
 `rpc/budget-exceeded` from `tombstone_record` as fatal for the replay and refuse
 to restore anything it could not replay (R-12 round 15, L3). A record whose
 deadline has passed is refused, and so is one whose clock mode differs from the
@@ -344,3 +344,9 @@ admitted peer may do.
 `tests/capability_record_tests.rs`: round trip, ephemeral refusal, policy
 refusal, passed deadline, cross-peer refusal, unknown provider, malformed and
 oversized records, and deadline preservation across restore.
+
+`tests/persistence_r2_persist_05_tests.rs`: the seal-key rotation window,
+post-callout re-validation of the export and the restore (seal key, durable
+policy, clock domain, content hash, peer binding, deadline, tombstones),
+the tombstone preview gate and its descendant-pin charge, and the
+rotation/re-binding gaps.

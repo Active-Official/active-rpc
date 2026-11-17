@@ -2817,6 +2817,179 @@ impl Provider for ArmedRotatingProvider {
     }
 }
 
+/// A provider that rebinds a held capability when the kernel asks for its
+/// module identity (rework 7, F1): the export's provider callout must not
+/// let the rebind slip through — the export must re-check the peer
+/// binding after the callout instead of sealing the pre-callout clone.
+/// Same shape as `RevokingProvider`: the trait doc says a provider must
+/// not call back into the agent; this one deliberately does, to prove
+/// the kernel re-validates after the callout.
+#[cfg(feature = "test-utils")]
+struct RebindingProvider {
+    agent: Agent,
+    target: Rc<RefCell<Option<CapHandle>>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for RebindingProvider {
+    fn name(&self) -> &'static str {
+        "rebinding"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if let Some(target) = self.target.borrow().as_ref() {
+            let _ = self.agent.reintroduce_to(
+                target,
+                &peer(b"durable-owner"),
+                &admitted(b"durable-successor"),
+            );
+        }
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// A provider that disables durable capabilities the first time the
+/// kernel asks for its module identity (rework 7, F2): the export's
+/// provider callout must not let the policy change slip through — the
+/// export must re-check the durable policy after the callout, mirroring
+/// the restore. Same shape as `RevokingProvider`.
+#[cfg(feature = "test-utils")]
+struct DisablingProvider {
+    agent: Agent,
+    done: Rc<RefCell<bool>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for DisablingProvider {
+    fn name(&self) -> &'static str {
+        "disabling"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if !*self.done.borrow() {
+            *self.done.borrow_mut() = true;
+            self.agent.set_durable_capabilities(false);
+        }
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// A provider that dispatches the first time the kernel asks for its
+/// module identity after the test arms it (rework 7, F3 expiry): the
+/// arm is set by the store hook inside `claim`, so the dispatches land
+/// in the content-hash re-verification callout — after the post-claim
+/// checks ran — and only a final expiry check placed after that callout
+/// can catch them. The hash it reports never changes, so the content
+/// check itself passes. Same shape as `ArmedFlippingProvider`.
+#[cfg(feature = "test-utils")]
+struct ArmedDispatchingProvider {
+    agent: Agent,
+    armed: Rc<RefCell<bool>>,
+    clock_provider: ProviderId,
+    hash: [u8; 32],
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for ArmedDispatchingProvider {
+    fn name(&self) -> &'static str {
+        "armed-dispatching"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if *self.armed.borrow() {
+            // Two dispatches at the test latency of 30 ms move the virtual
+            // clock 60 ms: past the 50 ms deadline the record seals.
+            advance_clock_once(&self.agent, self.clock_provider);
+            advance_clock_once(&self.agent, self.clock_provider);
+        }
+        Ok(ModuleIdentity::Hash(self.hash))
+    }
+}
+
+/// A provider that tombstones a held record id the first time the
+/// kernel asks for its module identity after the test arms it (rework 7,
+/// F3 tombstone): the arm is set by the store hook inside `claim`, so the
+/// tombstone lands in the content-hash re-verification callout — after
+/// the post-claim checks ran — and only a final tombstone check placed
+/// after that callout can catch it. The hash it reports never changes, so
+/// the content check itself passes. Same shape as
+/// `ArmedRotatingProvider`. The id is tombstoned directly, rather than by
+/// revoking a live handle: revoking a live exporter is already caught by
+/// `mint_restored`'s live-ancestor check (R-12 round 8, F7), so it cannot
+/// isolate the final check — the dropped exporter's id is the case only
+/// the final check sees.
+#[cfg(feature = "test-utils")]
+struct ArmedTombstoningProvider {
+    agent: Agent,
+    armed: Rc<RefCell<bool>>,
+    record_id: Rc<RefCell<Option<[u8; 32]>>>,
+    hash: [u8; 32],
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for ArmedTombstoningProvider {
+    fn name(&self) -> &'static str {
+        "armed-tombstoning"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if *self.armed.borrow() {
+            if let Some(id) = *self.record_id.borrow() {
+                let _ = self.agent.tombstone_record(id);
+            }
+        }
+        Ok(ModuleIdentity::Hash(self.hash))
+    }
+}
+
 /// Rework 5, #4 (a). A clock-advancing store cannot extend the restored
 /// deadline: the absolute deadline is fixed before the store callout, so
 /// a claim that moves the clock to 30 leaves the grant expiring at 50,
@@ -3845,5 +4018,494 @@ fn a_provider_that_rotates_the_seal_key_during_export_fails_the_export() {
     assert!(
         call_ok(&agent, &root, b"durable-owner"),
         "the root still calls after the refused export"
+    );
+}
+
+/// Rework 7, F1. A provider that rebinds the capability during
+/// `module_identity` must make export refuse: the export re-checks the
+/// peer binding after the provider callout, so it cannot seal a record
+/// bound to the retired peer — and the pin created afterwards would
+/// escape the rotation's sweep, which selects only existing pins. The
+/// refusal burns nothing — the grant is intact, no pin, no consumed id —
+/// and the capability itself is bound to the successor afterwards.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_rebinds_the_export_during_module_identity_fails_the_export() {
+    let secret = [0xb6; 32];
+    let key_old = [0xd0; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let target: Rc<RefCell<Option<CapHandle>>> = Rc::new(RefCell::new(None));
+    let provider = agent
+        .register(Box::new(RebindingProvider {
+            agent: agent.clone(),
+            target: Rc::clone(&target),
+        }))
+        .expect("register the rebinding provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    *target.borrow_mut() = Some(child.clone());
+    let exported = agent.export_capability(&child);
+    assert!(exported.is_err(), "the export must fail after the rebind");
+    let error = exported.expect_err("the export must fail after the rebind");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("binding changed"),
+        "the refusal names the changed binding: {error}"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        0,
+        "the refused export leaves no pin"
+    );
+    assert_eq!(
+        agent.consumed_record_count(),
+        0,
+        "the refused export consumes no record id"
+    );
+    assert!(
+        call_ok(&agent, &child, b"durable-successor"),
+        "the rebind landed: the child calls as the successor"
+    );
+    assert!(
+        !call_ok(&agent, &child, b"durable-owner"),
+        "the rebind landed: the child no longer calls as the retired owner"
+    );
+}
+
+/// Rework 7, F2. A provider that disables durable capabilities during
+/// `module_identity` must make export refuse: the export re-checks the
+/// durable policy after the provider callout, mirroring the restore, so
+/// an operator tightening the policy mid-flight is not bypassed and no
+/// record is sealed, no grant reserved, no id consumed. The refusal
+/// burns nothing: re-enabling durable lets the same capability export.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_disables_durable_during_module_identity_fails_the_export() {
+    let secret = [0xb7; 32];
+    let key_old = [0xd1; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let done = Rc::new(RefCell::new(false));
+    let provider = agent
+        .register(Box::new(DisablingProvider {
+            agent: agent.clone(),
+            done: Rc::clone(&done),
+        }))
+        .expect("register the disabling provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    let exported = agent.export_capability(&child);
+    assert!(
+        exported.is_err(),
+        "the export must fail after durable is disabled"
+    );
+    let error = exported.expect_err("the export must fail after durable is disabled");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("durable capabilities are not enabled"),
+        "the refusal names the disabled policy: {error}"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        0,
+        "the refused export leaves no pin"
+    );
+    assert_eq!(
+        agent.consumed_record_count(),
+        0,
+        "the refused export consumes no record id"
+    );
+    agent.set_durable_capabilities(true);
+    let _record = agent
+        .export_capability(&child)
+        .expect("the re-export succeeds: the refused export consumed nothing");
+    assert_eq!(
+        agent.export_pin_count(),
+        1,
+        "the re-export seals exactly one pin"
+    );
+}
+
+/// Rework 7, F3 (expiry). A provider that dispatches inside the second
+/// `module_identity` callout — the content-hash re-verification — must
+/// make restore refuse: the dispatch advances the virtual clock past
+/// the sealed deadline, and minting after it would mint an
+/// already-expired grant and burn the claim. The store hook arms the
+/// dispatch inside `claim`, after the pre-callout module check already
+/// ran, so the dispatch lands exactly in the re-verification callout;
+/// the hash never changes, so the content check passes and only the
+/// final expiry check can refuse.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_dispatches_past_the_deadline_during_module_identity_mints_nothing() {
+    let secret = [0xb8; 32];
+    let key_old = [0xd2; 32];
+    let hash = [0x66; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    agent.set_latency(30);
+    let (echo, _) = Echo::new();
+    let clock_provider = agent.register(Box::new(echo)).expect("register echo");
+    let armed = Rc::new(RefCell::new(false));
+    let provider = agent
+        .register(Box::new(ArmedDispatchingProvider {
+            agent: agent.clone(),
+            armed: Rc::clone(&armed),
+            clock_provider,
+            hash,
+        }))
+        .expect("register the dispatching provider");
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = agent
+            .mint_bound(&owner, provider, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        agent.export_capability(&cap).expect("export")
+    };
+    let deadline = record.expires_at.expect("the record seals a deadline");
+    assert_eq!(
+        record.content_hash,
+        Some(hash),
+        "setup: the record seals the module hash"
+    );
+    assert!(
+        agent.now_ms() < deadline,
+        "setup: the deadline is still ahead before the restore"
+    );
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            *armed.borrow_mut() = true;
+        }),
+    };
+    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the deadline passes in the re-verification callout"
+    );
+    let error = refused.expect_err(
+        "the restore must be refused after the deadline passes in the re-verification callout",
+    );
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("deadline has passed"),
+        "the refusal names the passed deadline: {error}"
+    );
+    assert!(
+        agent.now_ms() >= deadline,
+        "setup: the dispatches moved the clock past the deadline: now={} deadline={}",
+        agent.now_ms(),
+        deadline
+    );
+    assert_eq!(
+        agent.restored_record_count(),
+        0,
+        "the expired restore minted no grant"
+    );
+}
+
+/// Rework 7, F3 (tombstone). A provider that tombstones the record id
+/// inside the second `module_identity` callout — the content-hash
+/// re-verification — must make restore refuse: the tombstone lands after
+/// the post-claim block ran its last tombstone checks, and minting after
+/// it would mint a grant dispatch refuses (the minted cap carries the
+/// tombstoned id after the rewrite) and emit a `CapRestored` for a
+/// tombstoned id, with the claim already spent. The store hook arms the
+/// tombstone inside `claim`, after the pre-callout module check already
+/// ran, so the tombstone lands exactly in the re-verification callout;
+/// the hash never changes, so the content check passes and only the
+/// final tombstone check can refuse. The id is tombstoned directly,
+/// rather than by revoking a live handle: the exporter handle is dropped
+/// before the restore, so no live revoked cap stands in the mint's
+/// lineage — `mint_restored`'s live-ancestor check (R-12 round 8, F7)
+/// cannot see a replay tombstone, and a live-exporter revoke variant of
+/// this test passes pre-fix through F7 alone (probe1).
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_tombstones_the_record_during_module_identity_mints_nothing() {
+    let secret = [0xb9; 32];
+    let key_old = [0xd3; 32];
+    let hash = [0x77; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let armed = Rc::new(RefCell::new(false));
+    let record_id: Rc<RefCell<Option<[u8; 32]>>> = Rc::new(RefCell::new(None));
+    let provider = agent
+        .register(Box::new(ArmedTombstoningProvider {
+            agent: agent.clone(),
+            armed: Rc::clone(&armed),
+            record_id: Rc::clone(&record_id),
+            hash,
+        }))
+        .expect("register the tombstoning provider");
+    let owner = admitted(b"durable-owner");
+    // The parent keeps byte headroom over the child: the child's export
+    // reserves the child's remaining bytes on every meter in the chain,
+    // so identical byte budgets would leave the parent with nothing to
+    // call with (same shape as `tombstone_ceiling_chain`).
+    let mut parent_budget = Budget::calls(10);
+    parent_budget.max_bytes = 128 << 20;
+    let mut parent_attrs = CapAttrs::new(&["echo"]).with_budget(parent_budget);
+    parent_attrs.persistence = CapPersistence::Durable;
+    let parent = agent
+        .mint_bound(&owner, provider, 0, parent_attrs)
+        .expect("durable parent");
+    let mut child_budget = Budget::calls(4);
+    child_budget.max_bytes = 64 << 20;
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(child_budget);
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent
+        .attenuate(&parent, child_attrs)
+        .expect("attenuate a child");
+    let record = agent.export_capability(&child).expect("export the child");
+    *record_id.borrow_mut() = Some(record.record_id);
+    assert_eq!(
+        record.ancestor_record_ids.len(),
+        1,
+        "the child seals exactly one ancestor: the parent"
+    );
+    let ancestor = record.ancestor_record_ids[0];
+    assert_eq!(
+        record.content_hash,
+        Some(hash),
+        "setup: the record seals the module hash"
+    );
+    drop(child);
+    agent.run();
+    assert_eq!(
+        agent.export_pin_count(),
+        1,
+        "setup: the child's pin is present before the restore"
+    );
+    assert!(
+        !agent.record_is_tombstoned(&record.record_id),
+        "setup: the record id is not tombstoned before the restore"
+    );
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            *armed.borrow_mut() = true;
+        }),
+    };
+    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the tombstone in the re-verification callout"
+    );
+    let error = refused.expect_err(
+        "the restore must be refused after the tombstone in the re-verification callout",
+    );
+    assert_eq!(error.code(), "rpc/revoked");
+    assert!(
+        agent.record_is_tombstoned(&record.record_id),
+        "the tombstone landed on the record id"
+    );
+    assert!(
+        !agent.record_is_tombstoned(&ancestor),
+        "the replay tombstone does not reach the sealed ancestor"
+    );
+    assert_eq!(
+        agent.restored_record_count(),
+        0,
+        "the tombstoned restore minted no grant"
+    );
+    assert!(
+        !agent
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::CapRestored(_))),
+        "no CapRestored is emitted for a tombstoned id"
+    );
+    assert!(
+        call_ok(&agent, &parent, b"durable-owner"),
+        "the replay tombstone leaves the live parent callable"
+    );
+}
+
+/// Rework 7, F4. A chain whose descendant-pin charge only the preview's
+/// `pin_ancestor_index` loop can see: root C exports (record X), child B
+/// exports (its pin seals X as an ancestor), both handles drop, and X is
+/// restored as C' — a new tree whose only live seed for X is C' itself.
+/// The dropped B's pin still names X in `pin_ancestor_index`, but B's cap
+/// stands in the old tree, unreachable from C', and no doomed cap is a pin
+/// root, so the preview's orphan scan cannot see it: only the
+/// `pin_ancestor_index[record_id]` loop charges B's id. The review's
+/// proposed dropped-chain test does not isolate the loop (probe `f4probe`:
+/// with the loop deleted the old ceiling test and the dropped-chain test
+/// both still pass — the orphan scan charges the same ids through pin
+/// lineage, since the live root is in both pins' lineages). Returns the
+/// agent, the provider, the restored grant (kept alive by the caller),
+/// the root record id X, and B's record id.
+#[cfg(feature = "test-utils")]
+fn tombstone_preview_chain() -> (Agent, ProviderId, CapHandle, [u8; 32], [u8; 32]) {
+    let secret = [0xbb; 32];
+    let key_old = [0xd4; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let mut root_budget = Budget::calls(10);
+    root_budget.max_bytes = 128 << 20;
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(root_budget);
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a
+        .mint_bound(&owner, pa, 0, root_attrs)
+        .expect("durable root");
+    let mut leaf_budget = Budget::calls(4);
+    leaf_budget.max_bytes = 64 << 20;
+    let mut leaf_attrs = CapAttrs::new(&["echo"]).with_budget(leaf_budget);
+    leaf_attrs.persistence = CapPersistence::Durable;
+    let leaf = a.attenuate(&root, leaf_attrs).expect("durable leaf");
+    let leaf_record = a.export_capability(&leaf).expect("export the leaf");
+    let root_record = a.export_capability(&root).expect("export the root");
+    let root_id = root_record.record_id;
+    let leaf_id = leaf_record.record_id;
+    assert_eq!(
+        leaf_record.ancestor_record_ids,
+        vec![root_id],
+        "the leaf seals exactly one ancestor: the root"
+    );
+    drop(leaf);
+    a.run();
+    drop(root);
+    a.run();
+    assert_eq!(
+        a.export_pin_count(),
+        2,
+        "setup: both pins survive the drops"
+    );
+    let restored = a
+        .restore_capability_in_process_only(&root_record, &owner)
+        .expect("the root record restores");
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "setup: the restore releases the root pin; only the leaf pin survives"
+    );
+    (a, pa, restored, root_id, leaf_id)
+}
+
+/// Rework 7, F4. Tombstoning a record whose descendant pin only the
+/// preview's `pin_ancestor_index` loop charges must refuse when the
+/// ceiling leaves no headroom for it: the gate charges the root id and
+/// the dropped leaf's id, so a set one short of `MAX_TOMBSTONES` refuses
+/// a two-entry tombstone and adds nothing — the restored grant stays
+/// live. Deleting the loop makes this test fail while the old ceiling
+/// test still passes (probe `f4probe2`).
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_tombstone_preview_charges_a_pin_only_the_ancestor_index_sees() {
+    let (a, _pa, restored, root_id, leaf_id) = tombstone_preview_chain();
+    for i in 0..(MAX_TOMBSTONES - 1) {
+        let mut id = [0u8; 32];
+        id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        a.tombstone_record(id).expect("fill the tombstone set");
+    }
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES - 1,
+        "setup: the set is one short of the ceiling"
+    );
+    let refused = a.tombstone_record(root_id);
+    assert!(
+        refused.is_err(),
+        "the tombstone must be refused: the preview charges the dropped leaf pin, so it would add two entries to a set one short of the ceiling"
+    );
+    assert_eq!(
+        refused.expect_err("the tombstone must be refused").code(),
+        "rpc/budget-exceeded"
+    );
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES - 1,
+        "the refused tombstone adds nothing"
+    );
+    assert!(
+        !a.record_is_tombstoned(&root_id),
+        "the refused tombstone leaves the root untombstoned"
+    );
+    assert!(
+        !a.record_is_tombstoned(&leaf_id),
+        "the refused tombstone leaves the leaf untombstoned"
+    );
+    assert!(
+        call_ok(&a, &restored, b"durable-owner"),
+        "the refused tombstone leaves the restored grant callable"
+    );
+}
+
+/// Rework 7, F4 (control). The same restored chain tombstones cleanly
+/// when the ceiling allows it: the root and the leaf ids are both
+/// tombstoned, and the restored grant no longer calls. This proves the
+/// refusal above is the gate, not the setup.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_tombstone_of_a_restored_chain_tombstones_the_dropped_leaf_when_the_ceiling_allows() {
+    let (a, _pa, restored, root_id, leaf_id) = tombstone_preview_chain();
+    for i in 0..(MAX_TOMBSTONES - 2) {
+        let mut id = [0u8; 32];
+        id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        a.tombstone_record(id).expect("fill the tombstone set");
+    }
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES - 2,
+        "setup: the set is two short of the ceiling"
+    );
+    a.tombstone_record(root_id)
+        .expect("the tombstone fits under the ceiling");
+    assert!(
+        a.record_is_tombstoned(&root_id),
+        "the tombstone reaches the root id"
+    );
+    assert!(
+        a.record_is_tombstoned(&leaf_id),
+        "the tombstone reaches the leaf id through its pin"
+    );
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES,
+        "the tombstone adds exactly the two chain ids"
+    );
+    assert!(
+        !call_ok(&a, &restored, b"durable-owner"),
+        "the tombstoned restored grant no longer calls"
     );
 }

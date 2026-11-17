@@ -2375,7 +2375,12 @@ impl Agent {
         // never runs under a kernel borrow (see `module_identity`). Every
         // value the rest of the export needs is already in owned locals
         // (`record`, `remaining_calls`, `remaining_bytes`, `lineage`,
-        // `pin_lineage`), so the re-borrow cannot observe a changed kernel.
+        // `pin_lineage`) — but they are snapshots, and the re-borrow below
+        // CAN observe a changed kernel: the provider may call back into
+        // this `Agent` during the callout and revoke, rebind, or re-key
+        // (rework 7, F1/F2), so the re-validation block re-checks the
+        // tombstone set, the deadline, the binding, the durable policy,
+        // the seal key, and the meters before anything is reserved.
         // A module provider with no module at the object names a dead object:
         // the export is refused rather than sealing a record no kernel can
         // restore. A provider that does not serve modules seals no hash.
@@ -2439,6 +2444,36 @@ impl Agent {
             if kernel.record_key != Some(key) {
                 return Err(Error::persistence(
                     "the record seal key changed during the export",
+                ));
+            }
+            // (rework 7, F1) Re-check the peer binding after the provider
+            // callout: `module_identity` runs with no kernel borrow held,
+            // and the provider may call back into this `Agent` —
+            // `reintroduce_to` mutates a live capability's
+            // `attrs.bound_to` with no kernel borrow of its own, so it
+            // can run inside the callout and rebind the very capability
+            // being exported. The sealed record below is built from the
+            // pre-callout clone, so sealing without this comparison would
+            // hand out a record bound to the retired peer — and the pin
+            // created afterwards would escape the rotation's sweep, which
+            // selects only existing pins. Any change refuses before the
+            // reserve, so the refusal burns nothing.
+            if fresh.attrs.bound_to != record.attrs.bound_to {
+                return Err(Error::persistence(
+                    "the capability binding changed during the export",
+                ));
+            }
+            // (rework 7, F2) Re-check the durable policy after the
+            // provider callout, mirroring the restore: a provider that
+            // calls `set_durable_capabilities(false)` inside
+            // `module_identity` must not get its record sealed, the
+            // grant reserved, and the id consumed — an operator
+            // tightening the policy mid-flight (possibly incident
+            // response) would otherwise be bypassed, and the record
+            // would become restorable the moment durable is re-enabled.
+            if !kernel.allow_durable {
+                return Err(Error::persistence(
+                    "durable capabilities are not enabled for this agent",
                 ));
             }
             for id in &chain {
@@ -3336,6 +3371,51 @@ impl Agent {
             return Err(Error::persistence(
                 "the record seal key changed during the restore",
             ));
+        }
+        // (rework 7, F3) Final expiry/tombstone re-validation after
+        // the last provider callout, immediately before minting: the
+        // content-hash re-verification above is itself a provider
+        // callout, and a provider that dispatches inside
+        // `module_identity` advances the virtual clock past the sealed
+        // deadline, or revokes the exporter there — both after the
+        // post-claim block ran its last expiry/tombstone checks. Minting
+        // after either would mint an already-expired grant, or a grant
+        // whose record id is already tombstoned, and burn the claim.
+        // The deadline compared here is the absolute
+        // `restored_expires_at` fixed before the callouts, against the
+        // clock as it stands now; the domain was just re-checked above,
+        // so the comparison reads the deadline in its own domain.
+        {
+            let mut kernel = self.cell.borrow_mut();
+            refresh_clock(&mut kernel);
+            let now = kernel.now_ms;
+            if kernel.revoked_records.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
+            if let Some(tombstoned) = record
+                .ancestor_record_ids
+                .iter()
+                .find(|id| kernel.revoked_records.contains(*id))
+            {
+                return Err(Error::Revoked(record_token(tombstoned)));
+            }
+            if kernel.ancestor_tombstoned_pins.contains(&record.record_id) {
+                return Err(Error::Revoked(record_token(&record.record_id)));
+            }
+            if let Some(pin) = kernel.record_pins.get(&record.record_id) {
+                if let Some(tombstoned) = pin
+                    .ancestor_record_ids
+                    .iter()
+                    .find(|id| kernel.revoked_records.contains(*id))
+                {
+                    return Err(Error::Revoked(record_token(tombstoned)));
+                }
+            }
+            if restored_expires_at.is_some_and(|expires_at| {
+                record.wall_clock == kernel.wall_clock && now >= expires_at
+            }) {
+                return Err(Error::persistence("the record's deadline has passed"));
+            }
         }
         let restored = self.mint_restored(
             peer,
@@ -10283,6 +10363,13 @@ fn tombstone_preview(kernel: &Kernel, record_id: [u8; 32], live: &[CapId]) -> us
     }
     // The orphan scan, as in `revoke_subtree`: pins whose exporter or
     // lineage is doomed, each tombstoned with its own descendant pins.
+    // (rework 7, F4) This branch is effectively unreachable from
+    // `tombstone_record`: a genuine export pin always names the
+    // tombstoned id in its cumulative ancestor list, so
+    // `mark_tombstoned` releases it — and tombstones its descendants —
+    // before the real scan runs. The branch stays as the mirror of
+    // `revoke_subtree`, where a live chain can doom a pin without
+    // tombstoning its id first.
     if newly_doomed > 0 && doomed.iter().any(|id| kernel.pin_roots.contains_key(id)) {
         for (pin_record_id, pin) in kernel.record_pins.iter() {
             if already_tombstoned(pin_record_id) || released_by_mark.contains(pin_record_id) {
