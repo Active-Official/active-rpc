@@ -4713,10 +4713,16 @@ fn a_provider_that_registers_a_duplicate_name_during_module_identity_fails_the_e
 /// the past with an overstated `lease_ms`, and the grant would be reserved
 /// for a record restore refuses. The 500 ms lease is ahead at the
 /// pre-callout check (mint-to-export is sub-millisecond) and past after
-/// the 1500 ms sleep in the callout, so only the post-callout check can
-/// refuse. (Rework 9, F5) The ~1000 ms margin tolerates a backward
+/// the 1500 ms sleep in the callout, so the post-callout check refuses on
+/// the common path. (Rework 9, F5) The ~1000 ms margin tolerates a backward
 /// wall-clock step (NTP, VM resume) during the sleep: with only ~200 ms of
 /// margin a step backward let the post-callout check pass and the test flake.
+/// (Rework 10, L6) The test pins the refusal and the no-burn, not which
+/// check fired: a stall between `attenuate` and `export_capability` longer
+/// than the 500 ms lease makes the pre-callout check refuse first — correct
+/// behaviour — so the old `*done` "post-callout" claim flaked while nothing
+/// was wrong. The deterministic virtual-clock variant below pins that the
+/// post-callout check refuses.
 #[cfg(feature = "test-utils")]
 #[test]
 fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
@@ -4754,10 +4760,9 @@ fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
     );
     let error = exported.expect_err("the export must fail after the lease expires in the callout");
     assert_eq!(error.code(), "rpc/revoked");
-    assert!(
-        *done.borrow(),
-        "setup: the sleep ran inside the callout, so the refusal is post-callout"
-    );
+    // (rework 10, L6) No `*done` claim here: the sleep may or may not have
+    // run before the refusal — see the doc comment above. `done` stays so
+    // the provider sleeps once, on its first call.
     assert_eq!(
         agent.remaining_calls(&root).expect("remaining"),
         10,
@@ -5123,5 +5128,473 @@ fn a_record_restored_by_the_claim_hook_is_refused_already_restored_after_the_cla
     assert!(
         store.is_restored(&record.record_id),
         "the outer claim is spent"
+    );
+}
+
+/// Rework 10, L1. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record that carries a lease without a deadline: the parser refuses
+/// it (`CapabilityRecord::from_json`), and the restore path must too — before
+/// rework 10 the record restored with `ttl_ms = None`, silently dropping the
+/// sealed lease and minting a grant with no deadline. The restore runs on a
+/// second kernel with the same secret and key, which never exported the
+/// record and holds no pin: the exporting kernel's pin witness would catch
+/// the tampering, so the cross-kernel restore is the case only the parser
+/// re-validation closes. The refusal runs after the seal verifies, so an
+/// unsealed record cannot steer it, and it mints nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
+    let secret = [0xc3; 32];
+    let key_old = [0xe3; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut leased = record.clone();
+    leased.lease_ms = Some(60_000);
+    leased.expires_at = None;
+    leased.seal_with(&key_old);
+    assert!(
+        leased.seal_is_valid(&key_old),
+        "setup: the lease-without-deadline record is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&leased, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed lease-without-deadline record must be refused"
+    );
+    let error = refused.expect_err("a sealed lease-without-deadline record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record carries a lease without a deadline"),
+        "the refusal names the lease without a deadline: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the refused restore releases no pin on the exporter"
+    );
+}
+
+/// Rework 10, L1. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record that carries a deadline without a lease: the parser refuses
+/// it with the same message the restore's deadline arm already used, so the
+/// re-validation only moves the refusal before the claim — the record still
+/// cannot restore. (This shape already refused pre-fix, at the deadline arm;
+/// the test pins the message as observed through the re-validation.) The
+/// restore runs on a second kernel with the same secret and key, which never
+/// exported the record and holds no pin.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
+    let secret = [0xc4; 32];
+    let key_old = [0xe4; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut bounded = record.clone();
+    bounded.expires_at = Some(a.now_ms() + 60_000);
+    bounded.lease_ms = None;
+    bounded.seal_with(&key_old);
+    assert!(
+        bounded.seal_is_valid(&key_old),
+        "setup: the deadline-without-lease record is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&bounded, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed deadline-without-lease record must be refused"
+    );
+    let error = refused.expect_err("a sealed deadline-without-lease record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a bounded record carries no lease"),
+        "the refusal names the deadline without a lease: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the refused restore releases no pin on the exporter"
+    );
+}
+
+/// Rework 10, L1. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record with a zero ancestor id: the parser refuses it, and the
+/// restore path must too — before rework 10 the record minted and wrote an
+/// unreachable `ancestor_index[0]` entry, because `tombstone_record`
+/// refuses 0. The restore runs on a second kernel with the same secret and
+/// key, which never exported the record and holds no pin: the exporting
+/// kernel's pin witness would catch the tampering, so the cross-kernel
+/// restore is the case only the parser re-validation closes. The refusal
+/// runs after the seal verifies, and it mints nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
+    let secret = [0xc5; 32];
+    let key_old = [0xe5; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.ancestor_record_ids = vec![[0u8; 32]];
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the zero-ancestor record is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&forged, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed zero-ancestor record must be refused"
+    );
+    let error = refused.expect_err("a sealed zero-ancestor record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("ancestor record id is not a record id"),
+        "the refusal names the zero ancestor id: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the refused restore releases no pin on the exporter"
+    );
+}
+
+/// Rework 10, L1. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record whose ancestor list repeats an id: the parser refuses it,
+/// and the restore path must too — a duplicate names one ancestor twice.
+/// The restore runs on a second kernel with the same secret and key, which
+/// never exported the record and holds no pin: the exporting kernel's pin
+/// witness would catch the tampering, so the cross-kernel restore is the
+/// case only the parser re-validation closes. The refusal runs after the
+/// seal verifies, and it mints nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
+    let secret = [0xc6; 32];
+    let key_old = [0xe6; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.ancestor_record_ids = vec![[0x77; 32], [0x77; 32]];
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the duplicate-ancestor record is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&forged, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed duplicate-ancestor record must be refused"
+    );
+    let error = refused.expect_err("a sealed duplicate-ancestor record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("ancestor record list repeats an id"),
+        "the refusal names the repeated ancestor id: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the refused restore releases no pin on the exporter"
+    );
+}
+
+/// Rework 10, L1. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record whose ancestor list is longer than `MAX_LINEAGE_DEPTH`
+/// (64): the parser refuses it, and the restore path must too — before
+/// rework 10 the list was accepted into `ancestor_index`, and every later
+/// export of that grant failed `Escalation`. The restore runs on a second
+/// kernel with the same secret and key, which never exported the record and
+/// holds no pin: the exporting kernel's pin witness would catch the
+/// tampering, so the cross-kernel restore is the case only the parser
+/// re-validation closes. The refusal runs after the seal verifies, and it
+/// mints nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_ancestor_list_past_the_lineage_ceiling() {
+    let secret = [0xc7; 32];
+    let key_old = [0xe7; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.ancestor_record_ids = (1..=65u8)
+        .map(|i| {
+            let mut id = [0u8; 32];
+            id[0] = i;
+            id
+        })
+        .collect();
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the over-long ancestor list is sealed under the key"
+    );
+    let refused = b.restore_capability_in_process_only(&forged, &owner);
+    assert!(
+        refused.is_err(),
+        "a sealed over-long ancestor list must be refused"
+    );
+    let error = refused.expect_err("a sealed over-long ancestor list must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("ancestor record list exceeds the lineage ceiling"),
+        "the refusal names the lineage ceiling: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the refused restore releases no pin on the exporter"
+    );
+}
+/// Rework 10, L3. An exported, expired, dropped-cap record whose pin was
+/// already released answers with the deadline, not "no longer outstanding":
+/// the pre-claim helper ran before the deadline arm, while the post-claim
+/// and final sites run expiry first — and the pin release for an expired
+/// record drops the pin the helper's stranded arm reads, so the old order
+/// answered "no longer outstanding" for a record whose deadline had passed.
+/// ADR-0010 says a passed deadline is the refusal. The pin is released here
+/// by the reaper before the restore, so the test pins the precedence itself,
+/// not the restore path's own release.
+#[cfg(feature = "test-utils")]
+#[test]
+fn an_expired_dropped_record_with_its_pin_released_is_refused_for_its_deadline() {
+    let secret = [0xc8; 32];
+    let key_old = [0xe8; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.set_latency(30);
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = a
+            .mint_bound(&owner, pa, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        a.export_capability(&cap).expect("export")
+    };
+    let deadline = record.expires_at.expect("the record seals a deadline");
+    assert!(
+        a.now_ms() < deadline,
+        "setup: the deadline is still ahead before the restore"
+    );
+    advance_clock_once(&a, pa);
+    advance_clock_once(&a, pa);
+    assert!(a.now_ms() >= deadline, "setup: the deadline has passed");
+    assert_eq!(
+        a.release_expired_pins(None),
+        1,
+        "setup: the reaper releases the expired pin"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "setup: no pin is left for the helper's stranded arm to read"
+    );
+    let refused = a.restore_capability_in_process_only(&record, &owner);
+    assert!(refused.is_err(), "an expired record must be refused");
+    let error = refused.expect_err("an expired record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("deadline has passed"),
+        "the refusal names the passed deadline, not the spent id: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        0,
+        "the refused restore releases no further pin"
+    );
+}
+
+/// Rework 10, L4. A refusal at the final record-id ceiling re-check spends
+/// the store claim: the outer restore is refused after the claim restores to
+/// the ceiling (rework 9, F1), and raising the ceiling and retrying against
+/// the SAME store still refuses — at the claim, not the ceiling — with no
+/// grant; the same retry with no store mints, proving the loss is the claim,
+/// not the ceiling. ADR-0010's ceiling paragraph states the rule.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_final_ceiling_refusal_spends_the_claim_a_retry_with_the_store_refuses_and_without_it_mints() {
+    let secret = [0xc9; 32];
+    let key_old = [0xe9; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let first = export_one(&a, pa);
+    let second = export_one(&a, pa);
+    let outer = export_one(&a, pa);
+    a.set_record_id_ceiling(2).expect("ceiling 2");
+    let hook_agent = a.clone();
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(move |_| {
+            let peer = admitted(b"durable-owner");
+            let _ = hook_agent.restore_capability_in_process_only(&first, &peer);
+            let _ = hook_agent.restore_capability_in_process_only(&second, &peer);
+        }),
+    };
+    let refused = a.restore_capability_with(&outer, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the claim restores to the ceiling"
+    );
+    let error =
+        refused.expect_err("the restore must be refused after the claim restores to the ceiling");
+    assert_eq!(error.code(), "rpc/budget-exceeded");
+    assert!(
+        format!("{error}").contains("records"),
+        "the refusal names the record-id ceiling: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        2,
+        "the refused restore minted no grant"
+    );
+    assert!(
+        store.is_restored(&outer.record_id),
+        "the outer claim is spent"
+    );
+    // Raise the ceiling past the set the claim filled, and retry against
+    // the SAME store: the ceiling no longer refuses, so only the spent
+    // claim can.
+    a.set_record_id_ceiling(3).expect("ceiling 3");
+    let retry = a.restore_capability_with(&outer, &owner, Some(&mut store));
+    assert!(
+        retry.is_err(),
+        "the retry against the same store must be refused at the claim"
+    );
+    let error = retry.expect_err("the retry against the same store must be refused at the claim");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("already restored by this deployment"),
+        "the retry refusal names the spent claim: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        2,
+        "the refused retry minted no grant"
+    );
+    // The same retry with no store mints: the loss is the claim, not the
+    // ceiling — the ceiling is 3 and the set holds 2.
+    let minted = a
+        .restore_capability_in_process_only(&outer, &owner)
+        .expect("the retry with no store mints once the ceiling is raised");
+    assert!(
+        call_ok(&a, &minted, b"durable-owner"),
+        "the retried grant calls"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        3,
+        "the no-store retry minted the grant"
+    );
+}
+
+/// Rework 10, L6. The deterministic virtual-clock version of the wall-clock
+/// test above: a provider that dispatches inside `module_content_hash` — two
+/// dispatches at the 30 ms test latency move the virtual clock 60 ms, past
+/// the 50 ms lease — must make export refuse at the post-callout expiry
+/// check. In virtual-clock mode nothing outside the callout can advance the
+/// clock, so a stall between `attenuate` and `export_capability` cannot make
+/// the pre-callout check fire first: the refusal here is provably
+/// post-callout, and `now_ms` past the lease after the refusal proves the
+/// dispatches ran inside the callout. The refusal seals nothing, reserves
+/// nothing, and consumes no record id.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_virtual_clock_lease_that_expires_during_module_identity_fails_the_export() {
+    let secret = [0xca; 32];
+    let key_old = [0xea; 32];
+    let hash = [0x66; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    agent.set_latency(30);
+    let (echo, _) = Echo::new();
+    let clock_provider = agent.register(Box::new(echo)).expect("register echo");
+    let armed = Rc::new(RefCell::new(true));
+    let provider = agent
+        .register(Box::new(ArmedDispatchingProvider {
+            agent: agent.clone(),
+            armed: Rc::clone(&armed),
+            clock_provider,
+            hash,
+        }))
+        .expect("register the dispatching provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = durable_ttl_attrs(50);
+    child_attrs.budget = Budget::calls(4);
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    assert!(
+        agent.now_ms() < 50,
+        "setup: the 50 ms lease is still ahead before the export"
+    );
+    let exported = agent.export_capability(&child);
+    assert!(
+        exported.is_err(),
+        "the export must fail after the lease expires in the callout"
+    );
+    let error = exported.expect_err("the export must fail after the lease expires in the callout");
+    assert_eq!(error.code(), "rpc/revoked");
+    assert!(
+        agent.now_ms() >= 50,
+        "the dispatches inside the callout moved the virtual clock past the lease"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        0,
+        "the refused export leaves no pin"
+    );
+    assert_eq!(
+        agent.consumed_record_count(),
+        0,
+        "the refused export consumes no record id"
     );
 }

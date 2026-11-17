@@ -2823,7 +2823,11 @@ impl Agent {
     /// after the store callouts, so a callback that restored ids during the
     /// claim cannot push the restored set past the ceiling (rework 9, F1). A
     /// record whose id is `[0; 32]` is refused after the seal verifies — the id
-    /// is not a record id (rework 9, F2). The already-restored / already-live /
+    /// is not a record id (rework 9, F2). The record is also re-parsed through
+    /// `CapabilityRecord::from_json` after the seal verifies, so every parser
+    /// invariant (lease/deadline pairing, ancestor ids, lineage ceiling)
+    /// holds on the in-process path too (rework 10, L1). The already-restored /
+    /// already-live /
     /// no-longer-outstanding refusals share one order (restored -> live ->
     /// stranded) at the pre-claim, post-claim and final checks, so the same
     /// state answers identically at every site (rework 9, F3).
@@ -2884,6 +2888,20 @@ impl Agent {
         if record.record_id == [0u8; 32] {
             return Err(Error::persistence("the record id is not a record id"));
         }
+        // (rework 10, L1) The zero id is only one of the parser's
+        // invariants: `CapabilityRecord::from_json` also refuses a lease
+        // without a deadline, a deadline without a lease, a zero or
+        // duplicate ancestor id, and an ancestor list past
+        // `MAX_LINEAGE_DEPTH` — and the restore path enforced none of
+        // them, so a sealed lease-without-deadline record restored with
+        // no deadline at all. Re-parse the record's own canonical
+        // rendering after the seal verifies: the rendering is canonical
+        // by construction, so the only refusals this can produce are the
+        // parser's field validations, each naming a condition the
+        // restore refuses later anyway (or one of the L1 conditions).
+        // The parsed record is discarded; the already-sealed value
+        // stays the authority.
+        crate::persistence::CapabilityRecord::from_json(&record.to_json())?;
         // The binding is about the caller, so it is reported before any state
         // of this kernel: a wrong peer learns nothing about whether a record id
         // was tombstoned (round 4, #3). A record that names no peer would
@@ -2930,8 +2948,8 @@ impl Agent {
         }
         // The record's deadline is sealed, and this kernel can read it in its
         // own domain: if it has passed, the record can never be restored
-        // again on this kernel — whatever this attempt is refused for below
-        // — so release its export pin now (R2-PERSIST-02). But the release
+        // again on this kernel, so release its export pin now and refuse
+        // here with the deadline (rework 10, L3) (R2-PERSIST-02). But the release
         // is gated on the PIN's own sealed deadline, not the presented
         // one (rework 4, #1): the presented deadline is sealed by
         // whichever key is accepted, including the previous key during
@@ -2950,12 +2968,13 @@ impl Agent {
         // tombstoned record (whose pin is already gone, and whose
         // reservation stays because another kernel may hold the restored
         // grant) trigger no release; a forged record that is also expired
-        // releases nothing here, and the deadline refusal below still
+        // releases nothing here, and the deadline refusal here still
         // applies (the pin witness runs after the attrs validation,
         // before the claim); and before the "already live"
         // check below, so an expired record whose exporting handle is still
-        // live is released too — that is the common case, and the expiry
-        // branch further down only sees attempts that get that far. A record
+        // live is released too — that is the common case. The expiry branch
+        // further down stays as a second chance for a record whose deadline
+        // passes between the two clock refreshes. A record
         // this kernel never exported has no pin here and this is a no-op.
         // The store is consulted with no kernel borrow held: a store may
         // call back into this `Agent`.
@@ -2974,6 +2993,16 @@ impl Agent {
                 .unwrap_or(false);
             let mut kernel = self.cell.borrow_mut();
             release_expired_pin(&mut kernel, record, never_restored);
+            // (rework 10, L3) The refusal happens HERE, before the
+            // pre-claim helper below: the release above drops the pin,
+            // so the helper would otherwise answer "no longer
+            // outstanding" for a record whose deadline has passed — the
+            // post-claim and final sites answer expiry first, and
+            // ADR-0010 says a passed deadline is the refusal. The
+            // deadline arm further down stays as a second chance for a
+            // record whose deadline passes between the two clock
+            // refreshes.
+            return Err(Error::persistence("the record's deadline has passed"));
         }
         {
             let kernel = self.cell.borrow();
@@ -3034,6 +3063,9 @@ impl Agent {
         // would instead hand a *fresh* lease to a record that expired in its own
         // domain. Refusing is the safe side, and `persistence.md` records it.
         let ttl_ms = match record.expires_at {
+            // (rework 10, L3) Second chance: the primary expiry refusal is
+            // above, before the pre-claim helper; this arm fires only for a
+            // deadline that passes between the two clock refreshes.
             Some(expires_at) if expires_at <= now => {
                 // The record can never be restored again on this kernel, so
                 // release its export pin instead of leaking it for the
@@ -3085,11 +3117,18 @@ impl Agent {
             .check()
             .map_err(|_| Error::persistence("the record's budget disables a ceiling"))?;
         let attrs = record.attrs(ttl_ms);
-        // Every deterministic refusal the mint would apply is settled before the
-        // claim: a registry at its ceiling or a malformed method name used to
-        // burn the record's single-use claim for a transient refusal, so the
+        // Every deterministic refusal the mint would apply is settled before
+        // the claim, except the ceiling re-checks (rework 10, L4): a
+        // registry at its ceiling or a malformed method name used to burn
+        // the record's single-use claim for a transient refusal, so the
         // credential could never be restored even after capacity freed
-        // (round 41, F7).
+        // (round 41, F7). The ceilings cannot be settled here — a
+        // provider/store callback between this point and the mint can fill
+        // the set, so the record-id ceiling and the durable-tombstone
+        // ceiling are re-checked at the last point before minting, and
+        // `MAX_CAPS` is re-checked inside `mint_restored`. A refusal at
+        // any of those re-checks spends the claim, fail-closed: the record
+        // cannot be restored again from that store (ADR-0010).
         if !peer.can_bind() {
             return Err(Error::Identity("the peer cannot be bound"));
         }
@@ -3098,25 +3137,14 @@ impl Agent {
             return Err(Error::InvalidArgument("capability grants no methods"));
         }
         check_method_names(&attrs)?;
-        // Defence in depth (rework 4, #1): an id this kernel exported and
-        // consumed, never restored here, with no pin left, is no longer
-        // outstanding — its pin was released (genuinely expired, or reaped
-        // after a restore elsewhere), so a restore here would mint
-        // authority over an object the pin no longer keeps resident
-        // (round 32, #3). Refuse it before the witness and the claim (rework 9, F3: the pre-claim helper above already covers this; the check stays as defence in depth). A
-        // record this kernel never exported is not consumed here, and a
-        // live export still holds its pin, so neither is refused.
-        {
-            let kernel = self.cell.borrow();
-            if kernel.consumed_records.contains(&record.record_id)
-                && !kernel.restored_records.contains(&record.record_id)
-                && !kernel.record_pins.contains_key(&record.record_id)
-            {
-                return Err(Error::persistence(
-                    "the record this kernel exported is no longer outstanding",
-                ));
-            }
-        }
+        // (rework 10, L2) The stranded check that used to sit here is gone:
+        // it tested the identical predicate as the pre-claim helper
+        // (`check_restore_still_outstanding`, above), with no callout or
+        // state change between them, so the block was unreachable and the
+        // "defence in depth" comment claimed a second layer that did not
+        // exist. The check lives in the helper, at the pre-claim, post-claim
+        // and final sites — no test can distinguish the deleted block, which
+        // is the finding.
         // The pin witness (R2-PERSIST-05 rework 3, #1): the re-seal is not
         // the only path that mints authority from a sealed record — restore
         // is, and until now it never consulted the pin's payload binding.
@@ -3138,8 +3166,9 @@ impl Agent {
         // branches above already gated any pin release on the pin's own
         // sealed deadline (rework 4, #1), so a forged expired record
         // cannot release the pin before this block runs; and a record
-        // this kernel exported whose pin is gone is refused just above
-        // as no longer outstanding. A record this kernel never exported
+        // this kernel exported whose pin is gone is refused by the
+        // pre-claim helper as no longer outstanding. A record this kernel
+        // never exported
         // has no pin, and the check cannot apply to it: a forged record
         // with a fresh id restores while the window is open (residual
         // R1, ADR-0010).
@@ -3477,7 +3506,9 @@ impl Agent {
             // store/provider callback during the callouts can restore
             // records itself, and the outer restore already passed its
             // pre-claim ceiling check — without this, the mint would push
-            // the restored set one past the ceiling per nesting level.
+            // the restored set one past the ceiling per nesting level. A
+            // refusal here spends the claim, as any re-validation failure
+            // after the claim does (rework 10, L4).
             if kernel.restored_records.len() >= kernel.record_id_ceiling {
                 return Err(Error::BudgetExceeded("records"));
             }
@@ -3718,6 +3749,9 @@ impl Agent {
         if !kernel.facts.contains_key(&provider) {
             return Err(Error::InvalidArgument("unknown provider"));
         }
+        // (rework 10, L4) The `MAX_CAPS` re-check, mirroring the pre-claim
+        // check: a provider/store callback between the two can fill the
+        // capability set, and a refusal here spends the claim.
         if kernel.caps.len() >= MAX_CAPS {
             return Err(Error::BudgetExceeded("caps"));
         }
@@ -9761,9 +9795,10 @@ fn durable_ceiling_reached(kernel: &Kernel) -> bool {
 /// exported and consumed whose pin is gone (so the credential is no longer
 /// outstanding) must all refuse, with the claim already spent.
 ///
-/// One helper, called at BOTH re-validation points — the post-claim block
-/// and the final F3 block immediately before `mint_restored` — so the two
-/// sites cannot drift apart again. The final block needs them because the
+/// One helper, called at all three re-validation points — the pre-claim
+/// check, the post-claim block, and the final F3 block immediately before
+/// `mint_restored` — so the sites cannot drift apart again. The final block
+/// needs them because the
 /// content-hash re-verification between the two blocks is itself a
 /// provider callout: defence in depth today, since the provider checkout
 /// in `module_identity` makes a nested restore of the same record fail
@@ -9784,10 +9819,10 @@ fn check_restore_still_outstanding(kernel: &Kernel, record_id: &[u8; 32]) -> Res
     }) {
         return Err(Error::persistence("the record is already live"));
     }
-    if kernel.consumed_records.contains(record_id)
-        && !kernel.restored_records.contains(record_id)
-        && !kernel.record_pins.contains_key(record_id)
-    {
+    // The `!restored_records` term used to sit here, but the early return
+    // above makes it always true: an already-restored id never reaches
+    // this arm (rework 10, L2).
+    if kernel.consumed_records.contains(record_id) && !kernel.record_pins.contains_key(record_id) {
         return Err(Error::persistence(
             "the record this kernel exported is no longer outstanding",
         ));
