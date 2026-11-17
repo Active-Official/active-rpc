@@ -347,6 +347,7 @@ oversized records, and deadline preservation across restore.
 
 `tests/persistence_r2_persist_05_tests.rs`: the seal-key rotation window,
 post-callout re-validation of the export and the restore (seal key, durable
-policy, clock domain, content hash, peer binding, deadline, tombstones),
-the tombstone preview gate and its descendant-pin charge, and the
-rotation/re-binding gaps.
+policy, clock domain, peer binding, deadline, tombstones; the restore also
+re-validates the content hash — the export computes the hash in that
+callout and has no earlier hash to re-validate), the tombstone preview
+gate and its descendant-pin charge, and the rotation/re-binding gaps.

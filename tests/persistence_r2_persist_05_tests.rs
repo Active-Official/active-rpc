@@ -1987,8 +1987,8 @@ fn set_record_seal_key_reinstating_the_previous_key_emits_no_false_retirement() 
 
 /// Rework 4, #1. The pin witness is bypassed by a caller-supplied expired
 /// deadline — fixed: both expiry branches gate the release on the pin's
-/// own sealed deadline, and the reservation returns only when the
-/// presented payload digests to the pin's. A forged expired same-id
+/// own sealed deadline, and the reservation returns on the store witness
+/// alone. A forged expired same-id
 /// record sealed under the old key releases nothing: the pin stays, the
 /// ancestor meter stays reserved, the widened same-id record is refused
 /// with "sealed fields differ", and the genuine record still restores
@@ -3748,7 +3748,8 @@ fn tombstone_ceiling_chain() -> CeilingChain {
 #[test]
 fn a_tombstone_whose_descendants_would_pass_the_ceiling_is_refused() {
     let (a, _pa, root, _mid, _leaf, root_id, mid_id, leaf_id) = tombstone_ceiling_chain();
-    for i in 0..(MAX_TOMBSTONES - 2) {
+    // The fill skips the zero id: [0; 32] is not a record id (rework 8, #5).
+    for i in 1..(MAX_TOMBSTONES - 1) {
         let mut id = [0u8; 32];
         id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         a.tombstone_record(id).expect("fill the tombstone set");
@@ -4433,7 +4434,8 @@ fn tombstone_preview_chain() -> (Agent, ProviderId, CapHandle, [u8; 32], [u8; 32
 #[test]
 fn a_tombstone_preview_charges_a_pin_only_the_ancestor_index_sees() {
     let (a, _pa, restored, root_id, leaf_id) = tombstone_preview_chain();
-    for i in 0..(MAX_TOMBSTONES - 1) {
+    // The fill skips the zero id: [0; 32] is not a record id (rework 8, #5).
+    for i in 1..MAX_TOMBSTONES {
         let mut id = [0u8; 32];
         id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         a.tombstone_record(id).expect("fill the tombstone set");
@@ -4479,7 +4481,8 @@ fn a_tombstone_preview_charges_a_pin_only_the_ancestor_index_sees() {
 #[test]
 fn a_tombstone_of_a_restored_chain_tombstones_the_dropped_leaf_when_the_ceiling_allows() {
     let (a, _pa, restored, root_id, leaf_id) = tombstone_preview_chain();
-    for i in 0..(MAX_TOMBSTONES - 2) {
+    // The fill skips the zero id: [0; 32] is not a record id (rework 8, #5).
+    for i in 1..(MAX_TOMBSTONES - 1) {
         let mut id = [0u8; 32];
         id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         a.tombstone_record(id).expect("fill the tombstone set");
@@ -4507,5 +4510,323 @@ fn a_tombstone_of_a_restored_chain_tombstones_the_dropped_leaf_when_the_ceiling_
     assert!(
         !call_ok(&a, &restored, b"durable-owner"),
         "the tombstoned restored grant no longer calls"
+    );
+}
+
+/// A provider that registers a second provider under its own name the first
+/// time the kernel asks for its module identity (rework 8, #1): the export's
+/// provider callout must not let the duplicate registration slip through —
+/// the export must re-count the provider-name facts after the callout,
+/// because `Agent::register` performs no name-uniqueness check and is
+/// callable from `module_content_hash` (the provider is checked out, so no
+/// borrow conflict). Same shape as `DisablingProvider`.
+#[cfg(feature = "test-utils")]
+struct DuplicatingNameProvider {
+    agent: Agent,
+    done: Rc<RefCell<bool>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for DuplicatingNameProvider {
+    fn name(&self) -> &'static str {
+        "duplicating-name"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if !*self.done.borrow() {
+            *self.done.borrow_mut() = true;
+            let _ = self.agent.register(Box::new(DuplicatingNameProvider {
+                agent: self.agent.clone(),
+                done: Rc::new(RefCell::new(true)),
+            }));
+        }
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// A provider that sleeps past the capability's remaining lease the first
+/// time the kernel asks for its module identity (rework 8, #2): in
+/// wall-clock mode the export's post-callout expiry check must read the
+/// clock as it stands now, not the pre-callout timestamp. Same shape as
+/// `DisablingProvider`.
+#[cfg(feature = "test-utils")]
+struct SleepingProvider {
+    done: Rc<RefCell<bool>>,
+    sleep_ms: u64,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for SleepingProvider {
+    fn name(&self) -> &'static str {
+        "sleeping"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if !*self.done.borrow() {
+            *self.done.borrow_mut() = true;
+            std::thread::sleep(std::time::Duration::from_millis(self.sleep_ms));
+        }
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// Rework 8, #1. A provider that registers a second provider under the same
+/// name during `module_identity` must make export refuse: the export
+/// re-counts the provider-name facts after the provider callout, so the
+/// sealed record cannot name an ambiguous provider — a record sealed
+/// under a duplicated name would be permanently unrestorable (restore
+/// refuses "the record's provider name is ambiguous") while the whole
+/// remaining grant is reserved, the record id consumed, and a pin holds
+/// the object for the kernel's lifetime. The refusal burns nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_registers_a_duplicate_name_during_module_identity_fails_the_export() {
+    let secret = [0xba; 32];
+    let key_old = [0xda; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let done = Rc::new(RefCell::new(false));
+    let provider = agent
+        .register(Box::new(DuplicatingNameProvider {
+            agent: agent.clone(),
+            done: Rc::clone(&done),
+        }))
+        .expect("register the duplicating provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    let exported = agent.export_capability(&child);
+    assert!(
+        exported.is_err(),
+        "the export must fail after the duplicate registration"
+    );
+    let error = exported.expect_err("the export must fail after the duplicate registration");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("ambiguous"),
+        "the refusal names the ambiguous provider name: {error}"
+    );
+    assert!(
+        *done.borrow(),
+        "setup: the duplicate registration ran inside the callout"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        0,
+        "the refused export leaves no pin"
+    );
+    assert_eq!(
+        agent.consumed_record_count(),
+        0,
+        "the refused export consumes no record id"
+    );
+}
+
+/// Rework 8, #2. In wall-clock mode a provider callout that outlives the
+/// capability's remaining lease must make export refuse: the post-callout
+/// expiry check reads the clock as it stands now (the block refreshes it
+/// first), so the export seals nothing, reserves nothing, and consumes no
+/// record id — the sealed record would otherwise carry an `expires_at` in
+/// the past with an overstated `lease_ms`, and the grant would be reserved
+/// for a record restore refuses. The 500 ms lease is ahead at the
+/// pre-callout check (mint-to-export is sub-millisecond) and past after
+/// the 700 ms sleep in the callout, so only the post-callout check can
+/// refuse.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
+    let secret = [0xbb; 32];
+    let key_old = [0xdb; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    agent.use_wall_clock(true);
+    let done = Rc::new(RefCell::new(false));
+    let provider = agent
+        .register(Box::new(SleepingProvider {
+            done: Rc::clone(&done),
+            sleep_ms: 700,
+        }))
+        .expect("register the sleeping provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = durable_ttl_attrs(500);
+    child_attrs.budget = Budget::calls(4);
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    let exported = agent.export_capability(&child);
+    assert!(
+        exported.is_err(),
+        "the export must fail after the lease expires in the callout"
+    );
+    let error = exported.expect_err("the export must fail after the lease expires in the callout");
+    assert_eq!(error.code(), "rpc/revoked");
+    assert!(
+        *done.borrow(),
+        "setup: the sleep ran inside the callout, so the refusal is post-callout"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        0,
+        "the refused export leaves no pin"
+    );
+    assert_eq!(
+        agent.consumed_record_count(),
+        0,
+        "the refused export consumes no record id"
+    );
+}
+
+/// Rework 8, #4. A store whose `claim` revokes a durable chain must make
+/// restore refuse: the revoke pushes revoked + live durable to
+/// `MAX_TOMBSTONES`, and the restore — which is a mint — must not mint one
+/// more live durable cap past the ceiling. The ceiling is re-checked at
+/// the last point before minting (F3), not just before the claim: the set
+/// is one short of the ceiling before the claim (65,534 fill entries plus
+/// the one live durable root), and the claim's revoke of that root adds
+/// two entries (the root's id and the dropped child's pin id it releases),
+/// so only the final check can refuse. The record under restore is from
+/// a separate chain, so no tombstone check fires for it.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_whose_claim_revokes_to_the_ceiling_mints_nothing() {
+    let secret = [0xbc; 32];
+    let key_old = [0xdc; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let root_s = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable sacrificial root");
+    let child_t = a
+        .attenuate(&root_s, durable_attrs())
+        .expect("durable sacrificial child");
+    let _record_t = a.export_capability(&child_t).expect("export the child");
+    drop(child_t);
+    a.run();
+    let root_u = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("durable restore-chain root");
+    let child_v = a
+        .attenuate(&root_u, durable_attrs())
+        .expect("durable restore-chain child");
+    let record_v = a.export_capability(&child_v).expect("export the child");
+    drop(child_v);
+    a.run();
+    drop(root_u);
+    a.run();
+    // The fill skips the zero id: [0; 32] is not a record id (rework 8, #5).
+    for i in 1..(MAX_TOMBSTONES - 1) {
+        let mut id = [0u8; 32];
+        id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        a.tombstone_record(id).expect("fill the tombstone set");
+    }
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES - 2,
+        "setup: the set is two short of the ceiling"
+    );
+    let hook_agent = a.clone();
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(move |_| {
+            let _ = hook_agent.revoke(&root_s);
+        }),
+    };
+    let refused = a.restore_capability_with(&record_v, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the claim revokes to the ceiling"
+    );
+    let error =
+        refused.expect_err("the restore must be refused after the claim revokes to the ceiling");
+    assert_eq!(error.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the refused restore minted no grant"
+    );
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES,
+        "the revoke added exactly two entries"
+    );
+}
+
+/// Rework 8, #5. `tombstone_record` refuses a non-record id: `[0; 32]` is
+/// not a record id (`CapabilityRecord::from_json` refuses it), so the
+/// kill-list API must too — a deployment replaying a corrupt/truncated
+/// kill list must not consume one of `MAX_TOMBSTONES` on the zero id.
+/// The refusal adds nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn tombstone_record_refuses_the_zero_record_id() {
+    let secret = [0xbd; 32];
+    let agent = Agent::with_secret(secret);
+    let refused = agent.tombstone_record([0u8; 32]);
+    assert!(refused.is_err(), "the zero id is not a record id");
+    let error = refused.expect_err("the zero id is not a record id");
+    assert_eq!(error.code(), "rpc/invalid-argument");
+    assert!(
+        format!("{error}").contains("not a record id"),
+        "the refusal names the non-record id: {error}"
+    );
+    assert_eq!(
+        agent.record_tombstone_count(),
+        0,
+        "the refused tombstone adds nothing"
     );
 }

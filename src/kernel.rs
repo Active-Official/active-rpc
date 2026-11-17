@@ -2408,6 +2408,17 @@ impl Agent {
         // pre-callout checks measured. A refusal here burns nothing: the
         // reserve below has not run yet.
         {
+            // (rework 8, #2) Refresh the wall clock FIRST, before any
+            // re-validation reads it: in wall-clock mode `now_ms` only
+            // advances by `refresh_clock`, so without this the `is_expired`
+            // check below compares against the pre-callout timestamp and a
+            // provider callout that outlives the lease passes — sealing an
+            // already-expired record and burning the grant. The rework-5
+            // comment's "letting its deadline pass" holds in wall-clock
+            // mode only with this refresh (in virtual mode a re-entrant
+            // dispatch advances `now_ms` on its own). This matches the
+            // restore's post-claim block, which refreshes first too.
+            refresh_clock(&mut kernel);
             let fresh = kernel
                 .caps
                 .get(&cap.id())
@@ -2474,6 +2485,29 @@ impl Agent {
             if !kernel.allow_durable {
                 return Err(Error::persistence(
                     "durable capabilities are not enabled for this agent",
+                ));
+            }
+            // (rework 8, #1) Re-count the provider-name facts after the
+            // provider callout: `Agent::register` performs no
+            // name-uniqueness check, and it is callable from a provider's
+            // `module_content_hash` (the provider is checked out, so no
+            // borrow conflict). A provider that lazily registers a second
+            // provider with the same name during the callout would make
+            // the sealed record permanently unrestorable — restore
+            // refuses "the record's provider name is ambiguous" — while
+            // the export succeeds, reserving the whole remaining grant,
+            // consuming the record id, and pinning the object for the
+            // kernel's lifetime. Repeat the pre-callout count for the
+            // same name, with the same message, before the reserve.
+            if kernel
+                .facts
+                .values()
+                .filter(|facts| facts.name == provider_name)
+                .count()
+                > 1
+            {
+                return Err(Error::persistence(
+                    "the record's provider name is ambiguous",
                 ));
             }
             for id in &chain {
@@ -3257,28 +3291,10 @@ impl Agent {
             }) {
                 return Err(Error::persistence("the record's deadline has passed"));
             }
-            if kernel.restored_records.contains(&record.record_id) {
-                return Err(Error::persistence("the record was already restored"));
-            }
-            if kernel
-                .record_index
-                .get(&record.record_id)
-                .is_some_and(|sharing| {
-                    sharing
-                        .iter()
-                        .any(|id| kernel.caps.get(id).is_some_and(|live| !live.revoked))
-                })
-            {
-                return Err(Error::persistence("the record is already live"));
-            }
-            if kernel.consumed_records.contains(&record.record_id)
-                && !kernel.restored_records.contains(&record.record_id)
-                && !kernel.record_pins.contains_key(&record.record_id)
-            {
-                return Err(Error::persistence(
-                    "the record this kernel exported is no longer outstanding",
-                ));
-            }
+            // (rework 8, #3) The already-restored / already-live /
+            // no-longer-outstanding checks, shared with the final F3 block
+            // below — one helper, so the two sites cannot drift apart.
+            check_restore_still_outstanding(&kernel, &record.record_id)?;
         }
         // (rework 6, #2) The seal-key / durable-policy re-validation
         // lives after the content-hash re-verification, at the last point
@@ -3385,6 +3401,22 @@ impl Agent {
         // `restored_expires_at` fixed before the callouts, against the
         // clock as it stands now; the domain was just re-checked above,
         // so the comparison reads the deadline in its own domain.
+        // (rework 8, #3) The already-restored / already-live /
+        // no-longer-outstanding checks are repeated here too, through
+        // the shared helper: the post-claim block's comment claims
+        // "Every deterministic refusal … is settled again here", and
+        // this final block must hold that line as well. Defence in
+        // depth today — the provider checkout in `module_identity`
+        // makes a nested restore of the same record fail ("unknown
+        // provider"), and every store callout runs before the
+        // post-claim block, so no reachable double-mint could be
+        // constructed — but a future callout after this block would
+        // reopen it, so these checks stay at this last point before
+        // minting. (rework 8, #4) The durable ceiling is re-checked
+        // here too: a store/provider callback during the callouts can
+        // push revoked + live durable to `MAX_TOMBSTONES`, and a
+        // restore is a mint — the ADR's invariant is enforced at the
+        // last point that can observe it, not just before the claim.
         {
             let mut kernel = self.cell.borrow_mut();
             refresh_clock(&mut kernel);
@@ -3415,6 +3447,10 @@ impl Agent {
                 record.wall_clock == kernel.wall_clock && now >= expires_at
             }) {
                 return Err(Error::persistence("the record's deadline has passed"));
+            }
+            check_restore_still_outstanding(&kernel, &record.record_id)?;
+            if durable_ceiling_reached(&kernel) {
+                return Err(Error::BudgetExceeded("tombstones"));
             }
         }
         let restored = self.mint_restored(
@@ -4272,6 +4308,17 @@ impl Agent {
     /// otherwise keep a copy of a revoked credential alive for its whole lease,
     /// because dispatch never consults the tombstone set.
     pub fn tombstone_record(&self, record_id: [u8; 32]) -> Result<()> {
+        // (rework 8, #5) A zero id is not a record id:
+        // `CapabilityRecord::from_json` refuses it, so the kill-list API
+        // must too — a deployment replaying a corrupt/truncated kill list
+        // would otherwise insert `[0; 32]`, consuming one of
+        // `MAX_TOMBSTONES`, and a later genuine replay could then be
+        // refused `rpc/budget-exceeded`, which ADR-0010 says must be
+        // treated as fatal. Refuse before the preview, so nothing is
+        // added; the message matches the parser's.
+        if record_id == [0u8; 32] {
+            return Err(Error::InvalidArgument("the record id is not a record id"));
+        }
         let mut kernel = self.cell.borrow_mut();
         // The registry keeps record id -> capabilities, so the caps a
         // tombstone must revoke come from one lookup instead of a scan of
@@ -9671,6 +9718,46 @@ fn durable_ceiling_reached(kernel: &Kernel) -> bool {
         >= MAX_TOMBSTONES
 }
 
+/// The three already-restored / already-live / no-longer-outstanding checks
+/// a restore runs before minting (rework 8, #3): a record already restored
+/// here, a record whose copy is still live here, and a record this kernel
+/// exported and consumed whose pin is gone (so the credential is no longer
+/// outstanding) must all refuse, with the claim already spent.
+///
+/// One helper, called at BOTH re-validation points — the post-claim block
+/// and the final F3 block immediately before `mint_restored` — so the two
+/// sites cannot drift apart again. The final block needs them because the
+/// content-hash re-verification between the two blocks is itself a
+/// provider callout: defence in depth today, since the provider checkout
+/// in `module_identity` makes a nested restore of the same record fail
+/// ("unknown provider") and every store callout (`claim`, `sync`,
+/// `is_restored`) runs before the post-claim block, so no reachable
+/// double-mint could be constructed — but a future callout after the
+/// final block would reopen it, so these checks must stay at this last
+/// point before minting. The messages match the pre-callout checks
+/// verbatim.
+fn check_restore_still_outstanding(kernel: &Kernel, record_id: &[u8; 32]) -> Result<()> {
+    if kernel.restored_records.contains(record_id) {
+        return Err(Error::persistence("the record was already restored"));
+    }
+    if kernel.record_index.get(record_id).is_some_and(|sharing| {
+        sharing
+            .iter()
+            .any(|id| kernel.caps.get(id).is_some_and(|live| !live.revoked))
+    }) {
+        return Err(Error::persistence("the record is already live"));
+    }
+    if kernel.consumed_records.contains(record_id)
+        && !kernel.restored_records.contains(record_id)
+        && !kernel.record_pins.contains_key(record_id)
+    {
+        return Err(Error::persistence(
+            "the record this kernel exported is no longer outstanding",
+        ));
+    }
+    Ok(())
+}
+
 /// Longest method label a queued-call event carries.
 ///
 /// The trace needs the method to pin what a queued call asked for; a method
@@ -11430,5 +11517,107 @@ mod durable_counter_tests {
         );
         agent.revoke(&root).expect("revoke the tree");
         assert_counter_matches(&agent);
+    }
+}
+
+#[cfg(test)]
+mod restore_recheck_tests {
+    use super::*;
+
+    struct Echo;
+
+    impl Provider for Echo {
+        fn name(&self) -> &'static str {
+            "echo"
+        }
+
+        fn methods(&self) -> Vec<String> {
+            vec!["echo".to_string()]
+        }
+
+        fn mutating(&self, _method: &str) -> bool {
+            false
+        }
+
+        fn invoke(&mut self, _object: u64, _call: &Call) -> Result<Response> {
+            Ok(Response::Value(Value::Int(1)))
+        }
+    }
+
+    /// Rework 8, #3. The shared restore re-check refuses each of its three
+    /// cases at the helper level: an id already restored here, an id whose
+    /// copy is still live here, and an id this kernel exported and consumed
+    /// whose pin is gone (no longer outstanding) — and it passes a fresh
+    /// id. No production path reaches the final F3 block's copy today
+    /// (the provider checkout in `module_identity` makes a nested restore
+    /// fail "unknown provider", and every store callout runs before the
+    /// post-claim block), so the guard is unit-level: it pins the helper
+    /// itself, so a future callout that reopens the double-mint cannot
+    /// silently drop one of the three checks from either call site.
+    #[test]
+    fn the_shared_restore_recheck_refuses_restored_live_and_stranded_ids() {
+        let agent = Agent::with_secret([0x5c; 32]);
+        let provider = agent.register(Box::new(Echo)).expect("register provider");
+        let fresh = [0x41; 32];
+        {
+            let kernel = agent.cell.borrow();
+            assert!(
+                check_restore_still_outstanding(&kernel, &fresh).is_ok(),
+                "a fresh id passes the re-check"
+            );
+        }
+        {
+            let mut kernel = agent.cell.borrow_mut();
+            kernel.restored_records.insert(fresh);
+        }
+        {
+            let kernel = agent.cell.borrow();
+            let error = check_restore_still_outstanding(&kernel, &fresh)
+                .expect_err("an already-restored id must be refused");
+            assert_eq!(error.code(), "rpc/persistence");
+            assert!(
+                format!("{error}").contains("already restored"),
+                "the refusal names the already-restored record: {error}"
+            );
+        }
+        {
+            let mut kernel = agent.cell.borrow_mut();
+            kernel.restored_records.remove(&fresh);
+        }
+        let live = agent
+            .mint(provider, 0, CapAttrs::new(&["echo"]))
+            .expect("mint a live capability");
+        let live_record_id = agent
+            .cell
+            .borrow()
+            .caps
+            .get(&live.id())
+            .expect("the minted cap is indexed")
+            .record_id;
+        {
+            let kernel = agent.cell.borrow();
+            let error = check_restore_still_outstanding(&kernel, &live_record_id)
+                .expect_err("a still-live id must be refused");
+            assert_eq!(error.code(), "rpc/persistence");
+            assert!(
+                format!("{error}").contains("already live"),
+                "the refusal names the already-live record: {error}"
+            );
+        }
+        let stranded = [0x42; 32];
+        {
+            let mut kernel = agent.cell.borrow_mut();
+            kernel.consumed_records.insert(stranded);
+        }
+        {
+            let kernel = agent.cell.borrow();
+            let error = check_restore_still_outstanding(&kernel, &stranded)
+                .expect_err("a consumed id with no pin must be refused");
+            assert_eq!(error.code(), "rpc/persistence");
+            assert!(
+                format!("{error}").contains("no longer outstanding"),
+                "the refusal names the stranded record: {error}"
+            );
+        }
     }
 }
