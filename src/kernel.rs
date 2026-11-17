@@ -2175,7 +2175,9 @@ impl Agent {
     /// only through the handle that owns it: an imported (id-only) handle has no
     /// authority of its own to persist. The record carries no capability id and
     /// no secret; it carries the capability's record id, which a revocation
-    /// tombstones.
+    /// tombstones. The record-id ceiling is re-checked after the provider
+    /// callout, before anything is reserved, so a nested export during the
+    /// callout cannot push the consumed set past the ceiling (rework 9, F1).
     pub fn export_capability(
         &self,
         cap: &CapHandle,
@@ -2510,6 +2512,16 @@ impl Agent {
                     "the record's provider name is ambiguous",
                 ));
             }
+            // (rework 9, F1) Re-check the record-id ceiling after the
+            // provider callout, mirroring the restore's final re-check: a
+            // provider that exports on another provider inside
+            // `module_content_hash` consumes a record id while this export
+            // already passed its pre-callout ceiling check, and the outer
+            // export would otherwise consume one more past the ceiling.
+            // The refusal is before the reserve, so it burns nothing.
+            if kernel.consumed_records.len() >= kernel.record_id_ceiling {
+                return Err(Error::BudgetExceeded("records"));
+            }
             for id in &chain {
                 let meter = meter_for(&kernel, *id)?
                     .ok_or(Error::Persistence("the capability has no meter"))?;
@@ -2806,6 +2818,15 @@ impl Agent {
     /// kernel calls [`crate::persistence::RecordStore::sync`] right after
     /// `claim`, so a buffered store flushes + fsyncs before the grant exists
     /// (R2-PERSIST-04); a failed `sync` refuses the restore with no grant minted.
+    ///
+    /// The record-id ceiling is re-checked at the last point before minting,
+    /// after the store callouts, so a callback that restored ids during the
+    /// claim cannot push the restored set past the ceiling (rework 9, F1). A
+    /// record whose id is `[0; 32]` is refused after the seal verifies — the id
+    /// is not a record id (rework 9, F2). The already-restored / already-live /
+    /// no-longer-outstanding refusals share one order (restored -> live ->
+    /// stranded) at the pre-claim, post-claim and final checks, so the same
+    /// state answers identically at every site (rework 9, F3).
     pub fn restore_capability_with(
         &self,
         record: &crate::persistence::CapabilityRecord,
@@ -2851,6 +2872,17 @@ impl Agent {
             return Err(Error::persistence(
                 "the record is not sealed by this deployment",
             ));
+        }
+        // (rework 9, F2) A zero id is not a record id:
+        // `CapabilityRecord::from_json` refuses it, and so does
+        // `tombstone_record`, so the restore path must too — an
+        // in-process-built record with `record_id == [0; 32]` would
+        // otherwise mint, share `record_index[0]` with every other
+        // zero-id grant, and consume a tombstone slot on revoke. The
+        // check runs after the seal verifies, so an unsealed record
+        // cannot steer the refusal. The message matches the parser's.
+        if record.record_id == [0u8; 32] {
+            return Err(Error::persistence("the record id is not a record id"));
         }
         // The binding is about the caller, so it is reported before any state
         // of this kernel: a wrong peer learns nothing about whether a record id
@@ -2945,28 +2977,16 @@ impl Agent {
         }
         {
             let kernel = self.cell.borrow();
-            // Restoring is a re-mint, so N restores of one credential would be N
-            // independent grants that a single revocation cannot reach.
-            // The registry's record id -> capabilities index answers this in
-            // one lookup; a scan of every capability made a restore set
-            // quadratic at the ceiling (R-12 round 8, F5).
-            if kernel
-                .record_index
-                .get(&record.record_id)
-                .is_some_and(|sharing| {
-                    sharing
-                        .iter()
-                        .any(|id| kernel.caps.get(id).is_some_and(|live| !live.revoked))
-                })
-            {
-                return Err(Error::persistence("the record is already live"));
-            }
-            // A credential is restored once: the budgets inside it were
-            // reserved at export, and restoring them again would mint a second
-            // grant from the same record.
-            if kernel.restored_records.contains(&record.record_id) {
-                return Err(Error::persistence("the record was already restored"));
-            }
+            // (rework 9, F3) One shared order with the post-claim and
+            // final re-checks (restored -> live -> stranded): the
+            // hand-rolled pre-claim copies were reversed (live before
+            // restored), so a record that is both restored here and live
+            // answered "already live" before the claim and "already
+            // restored" after it. The helper keeps the indexed lookup (a
+            // scan of every capability made a restore set quadratic at the
+            // ceiling, R-12 round 8, F5). The ceiling checks stay where
+            // they are, below.
+            check_restore_still_outstanding(&kernel, &record.record_id)?;
             if kernel.restored_records.len() >= kernel.record_id_ceiling {
                 return Err(Error::BudgetExceeded("records"));
             }
@@ -3083,7 +3103,7 @@ impl Agent {
         // outstanding — its pin was released (genuinely expired, or reaped
         // after a restore elsewhere), so a restore here would mint
         // authority over an object the pin no longer keeps resident
-        // (round 32, #3). Refuse it before the witness and the claim. A
+        // (round 32, #3). Refuse it before the witness and the claim (rework 9, F3: the pre-claim helper above already covers this; the check stays as defence in depth). A
         // record this kernel never exported is not consumed here, and a
         // live export still holds its pin, so neither is refused.
         {
@@ -3451,6 +3471,15 @@ impl Agent {
             check_restore_still_outstanding(&kernel, &record.record_id)?;
             if durable_ceiling_reached(&kernel) {
                 return Err(Error::BudgetExceeded("tombstones"));
+            }
+            // (rework 9, F1) Re-check the record-id ceiling at the last
+            // point before minting, beside the durable-ceiling re-check: a
+            // store/provider callback during the callouts can restore
+            // records itself, and the outer restore already passed its
+            // pre-claim ceiling check — without this, the mint would push
+            // the restored set one past the ceiling per nesting level.
+            if kernel.restored_records.len() >= kernel.record_id_ceiling {
+                return Err(Error::BudgetExceeded("records"));
             }
         }
         let restored = self.mint_restored(
@@ -4307,6 +4336,14 @@ impl Agent {
     /// carrying the id: a restore path that ran before the replay would
     /// otherwise keep a copy of a revoked credential alive for its whole lease,
     /// because dispatch never consults the tombstone set.
+    ///
+    /// A zero id is not a record id: `[0; 32]` is refused with
+    /// `rpc/invalid-argument` and adds nothing, so a corrupt or truncated kill
+    /// list cannot consume one of `MAX_TOMBSTONES` (rework 8, #5). The code is
+    /// `rpc/invalid-argument` because this API validates a caller-supplied
+    /// argument; the record parser reports the same condition on a persisted
+    /// artifact as `rpc/persistence` — same message, different fault domain
+    /// (rework 9, F4).
     pub fn tombstone_record(&self, record_id: [u8; 32]) -> Result<()> {
         // (rework 8, #5) A zero id is not a record id:
         // `CapabilityRecord::from_json` refuses it, so the kill-list API
@@ -11617,6 +11654,40 @@ mod restore_recheck_tests {
             assert!(
                 format!("{error}").contains("no longer outstanding"),
                 "the refusal names the stranded record: {error}"
+            );
+        }
+    }
+
+    /// Rework 9, F3. The helper reports "already restored" when an id is
+    /// both restored and live: restored is checked first, so the pre-claim,
+    /// post-claim and final sites — which all call this helper now — answer
+    /// identically for the same state.
+    #[test]
+    fn the_shared_restore_recheck_reports_already_restored_when_an_id_is_both_restored_and_live() {
+        let agent = Agent::with_secret([0x5d; 32]);
+        let provider = agent.register(Box::new(Echo)).expect("register provider");
+        let live = agent
+            .mint(provider, 0, CapAttrs::new(&["echo"]))
+            .expect("mint a live capability");
+        let live_record_id = agent
+            .cell
+            .borrow()
+            .caps
+            .get(&live.id())
+            .expect("the minted cap is indexed")
+            .record_id;
+        {
+            let mut kernel = agent.cell.borrow_mut();
+            kernel.restored_records.insert(live_record_id);
+        }
+        {
+            let kernel = agent.cell.borrow();
+            let error = check_restore_still_outstanding(&kernel, &live_record_id)
+                .expect_err("a both-restored-and-live id must be refused");
+            assert_eq!(error.code(), "rpc/persistence");
+            assert!(
+                format!("{error}").contains("already restored"),
+                "the refusal names the already-restored record: {error}"
             );
         }
     }

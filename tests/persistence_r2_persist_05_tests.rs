@@ -4556,6 +4556,48 @@ impl Provider for DuplicatingNameProvider {
     }
 }
 
+/// A provider that exports a held capability on a second provider the first
+/// time the kernel asks for its module identity (rework 9, F1): the export's
+/// provider callout must not let the nested export slip through — the export
+/// must re-check the record-id ceiling after the callout, because the nested
+/// export consumes a record id while the outer export already passed its
+/// pre-callout ceiling check. Same shape as `DuplicatingNameProvider`.
+#[cfg(feature = "test-utils")]
+struct NestedExportProvider {
+    agent: Agent,
+    target: Rc<RefCell<Option<CapHandle>>>,
+    done: Rc<RefCell<bool>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for NestedExportProvider {
+    fn name(&self) -> &'static str {
+        "nested-export"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if !*self.done.borrow() {
+            *self.done.borrow_mut() = true;
+            if let Some(target) = self.target.borrow().as_ref() {
+                let _ = self.agent.export_capability(target);
+            }
+        }
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
 /// A provider that sleeps past the capability's remaining lease the first
 /// time the kernel asks for its module identity (rework 8, #2): in
 /// wall-clock mode the export's post-callout expiry check must read the
@@ -4671,8 +4713,10 @@ fn a_provider_that_registers_a_duplicate_name_during_module_identity_fails_the_e
 /// the past with an overstated `lease_ms`, and the grant would be reserved
 /// for a record restore refuses. The 500 ms lease is ahead at the
 /// pre-callout check (mint-to-export is sub-millisecond) and past after
-/// the 700 ms sleep in the callout, so only the post-callout check can
-/// refuse.
+/// the 1500 ms sleep in the callout, so only the post-callout check can
+/// refuse. (Rework 9, F5) The ~1000 ms margin tolerates a backward
+/// wall-clock step (NTP, VM resume) during the sleep: with only ~200 ms of
+/// margin a step backward let the post-callout check pass and the test flake.
 #[cfg(feature = "test-utils")]
 #[test]
 fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
@@ -4686,7 +4730,7 @@ fn a_wall_clock_lease_that_expires_during_module_identity_fails_the_export() {
     let provider = agent
         .register(Box::new(SleepingProvider {
             done: Rc::clone(&done),
-            sleep_ms: 700,
+            sleep_ms: 1500,
         }))
         .expect("register the sleeping provider");
     let owner = admitted(b"durable-owner");
@@ -4828,5 +4872,256 @@ fn tombstone_record_refuses_the_zero_record_id() {
         agent.record_tombstone_count(),
         0,
         "the refused tombstone adds nothing"
+    );
+}
+
+/// Rework 9, F1 (export). A provider that exports to the ceiling during
+/// `module_content_hash` must make the outer export refuse
+/// `rpc/budget-exceeded` ("records"): the record-id ceiling is re-checked
+/// after the provider callout, so the outer export cannot consume one more
+/// id past the ceiling the nested export just filled. The refusal burns
+/// nothing: the outer grant stays intact, no pin is left for it, and the
+/// consumed count is exactly the setup export plus the nested export.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_exports_to_the_ceiling_during_module_identity_fails_the_outer_export() {
+    let secret = [0xbe; 32];
+    let key_old = [0xde; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let owner = admitted(b"durable-owner");
+    let (echo, _) = Echo::new();
+    let echo_provider = agent.register(Box::new(echo)).expect("register echo");
+    let _first = export_one(&agent, echo_provider);
+    assert_eq!(
+        agent.consumed_record_count(),
+        1,
+        "setup: the first export consumes one record id"
+    );
+    let target = agent
+        .mint_bound(&owner, echo_provider, 0, durable_attrs())
+        .expect("nested-export target");
+    let done = Rc::new(RefCell::new(false));
+    let target_cell = Rc::new(RefCell::new(Some(target)));
+    let provider = agent
+        .register(Box::new(NestedExportProvider {
+            agent: agent.clone(),
+            target: Rc::clone(&target_cell),
+            done: Rc::clone(&done),
+        }))
+        .expect("register the nested-export provider");
+    agent.set_record_id_ceiling(2).expect("ceiling 2");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    let exported = agent.export_capability(&child);
+    assert!(
+        exported.is_err(),
+        "the outer export must be refused after the nested export fills the ceiling"
+    );
+    let error = exported
+        .expect_err("the outer export must be refused after the nested export fills the ceiling");
+    assert_eq!(error.code(), "rpc/budget-exceeded");
+    assert!(
+        format!("{error}").contains("records"),
+        "the refusal names the record-id ceiling: {error}"
+    );
+    assert!(
+        *done.borrow(),
+        "setup: the nested export ran inside the callout"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        2,
+        "the refused export leaves no pin: the setup export and the nested export each hold one"
+    );
+    assert_eq!(
+        agent.consumed_record_count(),
+        2,
+        "the refused export consumes no record id of its own"
+    );
+}
+
+/// Rework 9, F1 (restore). A store whose `claim` restores to the ceiling
+/// must make the outer restore refuse `rpc/budget-exceeded` ("records"):
+/// the record-id ceiling is re-checked at the last point before minting,
+/// so a callback that filled the restored set during the claim cannot push
+/// the outer restore one past the ceiling. The refusal mints nothing, and
+/// the outer claim is spent (fail-closed).
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_whose_claim_restores_to_the_ceiling_mints_nothing() {
+    let secret = [0xbf; 32];
+    let key_old = [0xdf; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let first = export_one(&a, pa);
+    let second = export_one(&a, pa);
+    let outer = export_one(&a, pa);
+    a.set_record_id_ceiling(2).expect("ceiling 2");
+    let hook_agent = a.clone();
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(move |_| {
+            let peer = admitted(b"durable-owner");
+            let _ = hook_agent.restore_capability_in_process_only(&first, &peer);
+            let _ = hook_agent.restore_capability_in_process_only(&second, &peer);
+        }),
+    };
+    let refused = a.restore_capability_with(&outer, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the claim restores to the ceiling"
+    );
+    let error =
+        refused.expect_err("the restore must be refused after the claim restores to the ceiling");
+    assert_eq!(error.code(), "rpc/budget-exceeded");
+    assert!(
+        format!("{error}").contains("records"),
+        "the refusal names the record-id ceiling: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        2,
+        "the refused restore minted no grant"
+    );
+    assert!(
+        store.is_restored(&outer.record_id),
+        "the outer claim is spent"
+    );
+}
+
+/// Rework 9, F2. `restore_capability_with` refuses a hand-built, correctly
+/// sealed zero-id record: `[0; 32]` is not a record id
+/// (`CapabilityRecord::from_json` refuses it, and `tombstone_record`
+/// refuses it), so the restore path must too — a zero-id grant would share
+/// `record_index[0]` with every other zero-id grant, and a later revoke
+/// would consume a tombstone slot on an id the set already holds. The
+/// refusal runs after the seal verifies, so an unsealed record cannot steer
+/// it, and it mints nothing.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_zero_record_id() {
+    let secret = [0xc0; 32];
+    let key_old = [0xe0; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut zero = record.clone();
+    zero.record_id = [0u8; 32];
+    zero.seal_with(&key_old);
+    assert!(
+        zero.seal_is_valid(&key_old),
+        "setup: the zero-id record is sealed under the key"
+    );
+    let refused = a.restore_capability_in_process_only(&zero, &owner);
+    assert!(refused.is_err(), "a sealed zero-id record must be refused");
+    let error = refused.expect_err("a sealed zero-id record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("not a record id"),
+        "the refusal names the non-record id: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert_eq!(
+        a.export_pin_count(),
+        1,
+        "the refused restore releases no pin"
+    );
+}
+
+/// Rework 9, F3 (pre-claim). A record that is both restored here and still
+/// live is refused "already restored" before the claim: the pre-claim
+/// checks share one order with the post-claim and final re-checks
+/// (restored -> live -> stranded), so the same state answers identically
+/// at every site instead of "already live" before the claim and "already
+/// restored" after it.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_record_that_is_both_restored_and_live_is_refused_already_restored_before_the_claim() {
+    let secret = [0xc1; 32];
+    let key_old = [0xe1; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let restored = a
+        .restore_capability_in_process_only(&record, &owner)
+        .expect("the first restore mints");
+    assert!(
+        call_ok(&a, &restored, b"durable-owner"),
+        "setup: the restored grant calls, so a live copy exists"
+    );
+    let refused = a.restore_capability_in_process_only(&record, &owner);
+    assert!(refused.is_err(), "the second restore must be refused");
+    let error = refused.expect_err("the second restore must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("already restored"),
+        "the refusal names the already-restored record: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        1,
+        "the refused restore minted no second grant"
+    );
+}
+
+/// Rework 9, F3 (post-claim). The same both-restored-and-live state answers
+/// identically after the claim: a store whose `claim` restores the record
+/// under restore makes the outer restore refuse "already restored" at the
+/// post-claim re-check — the same message the pre-claim check gives for the
+/// same state.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_record_restored_by_the_claim_hook_is_refused_already_restored_after_the_claim() {
+    let secret = [0xc2; 32];
+    let key_old = [0xe2; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let hook_agent = a.clone();
+    let hook_record = record.clone();
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(move |_| {
+            let peer = admitted(b"durable-owner");
+            let _ = hook_agent.restore_capability_in_process_only(&hook_record, &peer);
+        }),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the claim restores the record"
+    );
+    let error =
+        refused.expect_err("the restore must be refused after the claim restores the record");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("already restored"),
+        "the refusal names the already-restored record: {error}"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        1,
+        "only the claim's nested restore minted"
+    );
+    assert!(
+        store.is_restored(&record.record_id),
+        "the outer claim is spent"
     );
 }

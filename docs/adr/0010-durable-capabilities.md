@@ -142,7 +142,7 @@ a **re-mint**, never a resurrection:
   a copy is live, because revocation walks ids and could not reach an
   independent copy; and one after the copy is dropped, because the record is
   spent. A kernel remembers the ids it restored, so dropping the handle does
-  not make the credential restorable again **in that process**. A restart
+  not make the credential restorable again **in that process**. The three refusals share one order (restored -> live -> stranded) at every check site — before the claim, after the claim, and at the final check before minting — so a record that is both restored here and still live is refused as already restored at each site, never as already live at one and already restored at another (rework 9, F3). A restart
   starts with an empty set, which is why the kill list has to be replayed — and
   why the "already restored" set has to be durable too: the seal key is
   deployment-wide, so a second kernel (or a restart) would otherwise restore the
@@ -262,7 +262,7 @@ Export is a transfer, not a copy, and the kernel treats it as one:
   as a caller argument error;
 - both id sets are bounded (`MAX_RECORD_IDS`, 65 536). Past the ceiling a new
   export or restore is refused with `rpc/budget-exceeded` rather than growing
-  the set without bound.
+  the set without bound. The check is re-run after the provider and store callouts, at the last point before the reserve (export) or the mint (restore): a callback during the callouts can consume or restore ids itself, and only the re-check sees the set as the callout left it (rework 9, F1). The durable-tombstone ceiling is re-checked the same way at the final restore check (rework 8, #4).
 
 A tombstone is a kill switch, not only a restore filter: `tombstone_record`
 revokes every live capability carrying that record id (and its subtree), so a
@@ -280,7 +280,7 @@ tombstones without removing any.
 
 ### Startup order
 
-The kill list is replayed with `tombstone_record`. A deployment that also
+The kill list is replayed with `tombstone_record`. A zero id is not a record id: `tombstone_record` refuses `[0; 32]` with `rpc/invalid-argument` and adds nothing, so a corrupt or truncated kill list cannot consume one of `MAX_TOMBSTONES`; the replay treats the refusal as fatal, as it does any `tombstone_record` refusal, and refuses to restore anything it could not replay (rework 8, #5; rework 9, F4). The code is `rpc/invalid-argument`, not `rpc/persistence`: the kill-list API validates a caller-supplied argument, while the record parser reports the same condition on a persisted artifact as `rpc/persistence` — same message, different fault domain. A deployment that also
 restores records at startup must replay first; the kernel makes the later
 tombstone reach a live copy, but an unrestored credential is the only one where
 the order is invisible.
