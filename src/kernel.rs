@@ -987,17 +987,22 @@ pub struct Kernel {
     /// the kernel dies. Maintained with `record_pins`: added on export,
     /// removed by `release_pin`.
     pin_ancestor_index: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
-    /// Record ids whose pins were released by a replay tombstone — a
-    /// tombstone with no live cap naming the id (rework 5, #7).
+    /// Record ids whose pins were released by a tombstone that did not
+    /// tombstone the ids themselves — a replay tombstone (no live cap
+    /// names the id) or a peer rotation (rework 5, #7; rework 6, #7).
     ///
     /// The pin is gone, so a later restore or re-seal of the record cannot
     /// consult its ancestor list — but the refusal is still a revocation,
     /// not a missing pin: a stripped record must not come back as
     /// `rpc/persistence` ("no longer outstanding" / "not an outstanding
     /// record") when the reason its pin is gone is a tombstoned ancestor.
-    /// Only a replay tombstone records here: when the tombstone revoked a
-    /// live chain the descendant ids are tombstoned directly (see
-    /// `mark_tombstoned`) and no receipt is needed. One entry per released
+    /// A replay tombstone records here, and so does a peer rotation:
+    /// when the tombstone revoked a live chain the descendant ids are
+    /// tombstoned directly (see `mark_tombstoned`) and no receipt is
+    /// needed — but `reintroduce_to` retires unrestored records with
+    /// `mark_tombstoned(..., false)`, so a rotation's released descendant
+    /// pins are recorded here the same way, and a later restore or re-seal
+    /// of one still answers `rpc/revoked`. One entry per released
     /// pin, insert-only like `consumed_records`, which the record-id
     /// ceiling already bounds: a pin exists only for an exported
     /// (consumed) record id, so this set can never hold more ids than
@@ -2422,6 +2427,20 @@ impl Agent {
                 kernel.push_event(Event::CapExpired(cap.id()));
                 return Err(Error::Revoked(cap_token(cap.id())));
             }
+            // (rework 6, #6) Re-read the seal key after the provider
+            // callout: `module_identity` runs with no kernel borrow held,
+            // and the provider may call back into this `Agent` — rotating,
+            // setting, or retiring the seal key. Sealing under the
+            // pre-callout key would mint a record under a replaced (or
+            // dead) key, so any change refuses before the reserve (the
+            // reserve below has not run yet, so the refusal burns
+            // nothing). A set of the identical bytes changes nothing and
+            // still exports.
+            if kernel.record_key != Some(key) {
+                return Err(Error::persistence(
+                    "the record seal key changed during the export",
+                ));
+            }
             for id in &chain {
                 let meter = meter_for(&kernel, *id)?
                     .ok_or(Error::Persistence("the capability has no meter"))?;
@@ -2753,10 +2772,12 @@ impl Agent {
         // `reseal_capability_record` used to be is closed the same way:
         // re-sealing is a witnessed operation now, not a bare seal check.
         let sealed_under_current = record.seal_is_valid(&key);
+        // (rework 6, #2) The previous key is captured here, beside the
+        // current key, so the post-callout re-validation can tell whether
+        // the key the record verified under is still accepted.
+        let previous_key = self.previous_record_key();
         let verified_under_previous = !sealed_under_current
-            && self
-                .previous_record_key()
-                .is_some_and(|previous| record.seal_is_valid(&previous));
+            && previous_key.is_some_and(|previous| record.seal_is_valid(&previous));
         if !sealed_under_current && !verified_under_previous {
             return Err(Error::persistence(
                 "the record is not sealed by this deployment",
@@ -3191,6 +3212,11 @@ impl Agent {
                     return Err(Error::Revoked(record_token(tombstoned)));
                 }
             }
+            // (rework 6, #1) The clock-domain equality check lives
+            // after the content-hash re-verification, at the last point
+            // before minting — see below. The expiry check here only
+            // refuses when the domains still agree, so a flipped domain
+            // falls through to that final check.
             if record.expires_at.is_some_and(|expires_at| {
                 record.wall_clock == kernel.wall_clock && now >= expires_at
             }) {
@@ -3218,6 +3244,98 @@ impl Agent {
                     "the record this kernel exported is no longer outstanding",
                 ));
             }
+        }
+        // (rework 6, #2) The seal-key / durable-policy re-validation
+        // lives after the content-hash re-verification, at the last point
+        // before minting — see below.
+        // (rework 6, #4) Re-verify the content hash after the store
+        // callouts, before minting: the store may call back into this
+        // `Agent` and swap the module the record was exported for, and
+        // the pre-callout check ran before the claim. The same match as
+        // the pre-callout check, so a swapped module, a removed module,
+        // or a provider that stopped serving modules all refuse here,
+        // with the claim already spent (fail-closed, as any
+        // re-validation failure after the claim).
+        match (
+            record.content_hash,
+            self.module_identity(provider, record.object)?,
+        ) {
+            (Some(expected), ModuleIdentity::Hash(actual)) if actual == expected => {}
+            (Some(_), ModuleIdentity::Hash(_)) => {
+                return Err(Error::persistence(
+                    "the record's module does not match the module installed on this provider",
+                ));
+            }
+            (Some(_), ModuleIdentity::NoSuchObject) => {
+                return Err(Error::persistence(
+                    "the record's module is not installed on this provider",
+                ));
+            }
+            (Some(_), ModuleIdentity::NotAModuleProvider) => {
+                return Err(Error::persistence(
+                    "the record names a module but the provider does not serve modules",
+                ));
+            }
+            (None, ModuleIdentity::NoSuchObject) => {
+                return Err(Error::persistence(
+                    "the record's module is not installed on this provider",
+                ));
+            }
+            (None, _) => {}
+        }
+        // (rework 6, #1) Re-run the clock-domain equality check from
+        // before the callouts, at the last point before minting: the
+        // content-hash re-verification above is itself a provider
+        // callout, and a provider that flips the clock domain inside
+        // `module_identity` must be caught here — a check placed before
+        // it would miss exactly that flip. The store may also call back
+        // into this `Agent` and flip the domain inside `claim`/`sync`
+        // (the store is explicitly allowed to call back), and minting
+        // after a flip would stamp the sealed deadline in the wrong
+        // domain — a wall deadline read as a virtual one (expiry
+        // bypass) or a virtual deadline read as a wall one (born
+        // expired). Refuse, as the pre-callout check does. The `kernel`
+        // borrow of the post-claim block is out of scope here, so the
+        // check reads the domain through the public accessor (a fresh
+        // borrow, the same value, at the last point before minting).
+        if record.expires_at.is_some() && record.wall_clock != self.uses_wall_clock() {
+            return Err(Error::persistence(
+                "the record's clock mode differs from this kernel's",
+            ));
+        }
+        // (rework 6, #2) Re-read the seal key and the durable policy
+        // after the store callouts — and after the content-hash
+        // re-verification above, which is itself a provider callout: a
+        // provider that rotates the seal key or disables durable
+        // capabilities inside `module_identity` must be caught here,
+        // before minting, not at the post-claim block. The seal was
+        // verified against the pre-callout key, so minting after a change
+        // would mint under trust inputs that no longer hold. Any change
+        // to the current key refuses, as does losing the previous key a
+        // record verified under — a rotate therefore refuses too, because
+        // the current key changed (the stricter reading; the record
+        // carries the call for the next review to relax if it disagrees).
+        // A set of the identical bytes with no window open changes
+        // nothing and still mints; a set while a window is open closes
+        // the window, which refuses only a record that verified under
+        // the previous key.
+        if !self.durable_capabilities_allowed() {
+            return Err(Error::persistence(
+                "durable capabilities are not enabled for this agent",
+            ));
+        }
+        let key_now = self
+            .record_key()
+            .ok_or_else(|| Error::persistence("no record seal key is configured"))?;
+        if key_now != key {
+            return Err(Error::persistence(
+                "the record seal key changed during the restore",
+            ));
+        }
+        if verified_under_previous && self.previous_record_key() != previous_key {
+            return Err(Error::persistence(
+                "the record seal key changed during the restore",
+            ));
         }
         let restored = self.mint_restored(
             peer,
@@ -4075,11 +4193,6 @@ impl Agent {
     /// because dispatch never consults the tombstone set.
     pub fn tombstone_record(&self, record_id: [u8; 32]) -> Result<()> {
         let mut kernel = self.cell.borrow_mut();
-        if kernel.revoked_records.len() >= MAX_TOMBSTONES
-            && !kernel.revoked_records.contains(&record_id)
-        {
-            return Err(Error::BudgetExceeded("tombstones"));
-        }
         // The registry keeps record id -> capabilities, so the caps a
         // tombstone must revoke come from one lookup instead of a scan of
         // every capability (R-12 round 8, F5). The kill switch reaches
@@ -4103,6 +4216,36 @@ impl Agent {
             .unwrap_or_default();
         if let Some(standing) = kernel.ancestor_index.get(&record_id) {
             live.extend(standing.iter().copied());
+        }
+        // (rework 6, #5) The live chain counts only live caps: an entry
+        // naming a revoked capability is a dead chain, not a live one,
+        // and counting it would upgrade a replay to a live tombstone. An
+        // entry naming a dropped cap counts only when it is the kept index
+        // entry of a restored copy — `remove_cap_record` removes every
+        // other entry on drop, so a missing cap in the index can only be
+        // one this kernel restored, and its chain was live here (the
+        // dropped-restored-copy test pins that). Revoked seeds are dropped
+        // from the walk too: `revoke_subtree` skips them either way.
+        live.retain(|id| {
+            kernel
+                .caps
+                .get(id)
+                .map_or(kernel.restored_records.contains(&record_id), |cap| {
+                    !cap.revoked
+                })
+        });
+        // (rework 6, #3) The gate charges every tombstone the call would
+        // add — the id, its descendant pins, and the revoke walk's own
+        // additions — not just the id: descendant tombstones used to
+        // bypass the gate, so a chain could push the set past
+        // `MAX_TOMBSTONES` and wedge the durable surface. The preview is
+        // computed before anything is mutated, so a refusal adds nothing;
+        // a call that adds nothing (a pure replay) is never refused, so a
+        // kernel the revokes already pushed past the ceiling can still
+        // replay its kill list.
+        let new_tombstones = tombstone_preview(&kernel, record_id, &live);
+        if new_tombstones > 0 && kernel.revoked_records.len() + new_tombstones > MAX_TOMBSTONES {
+            return Err(Error::BudgetExceeded("tombstones"));
         }
         // A tombstoned record can never be restored, and the documented
         // orphan workflow drops the handle before the tombstone, so no live
@@ -10060,6 +10203,108 @@ fn release_descendant_pins(kernel: &mut Kernel, record_id: [u8; 32]) -> Vec<[u8;
     descendants
 }
 
+/// The tombstone ids one `tombstone_record` call would newly add
+/// (rework 6, #3): the id itself, its descendant pins when the tombstone
+/// revoked a live chain, and the revoke walk's own additions — one per
+/// doomed durable capability, plus the orphan scan's pins and their
+/// descendant pins. Ids already in the set are not counted: a replayed
+/// id costs nothing.
+///
+/// The walk mirrors `revoke_subtree` exactly (same seed expansion, same
+/// orphan predicate, same one-level descendant release) so the gate cannot
+/// undercount: if the two ever disagree, the gate must be the one that
+/// refuses, never the one that lets the set past the ceiling. Pins the
+/// `mark_tombstoned` step already releases are skipped in the orphan scan
+/// — the real scan runs after that release, so it never sees them — and
+/// the scan is skipped entirely when no doomed id is a pin root, as the
+/// real one is. A pin whose id the doomed loop will add is NOT skipped:
+/// the loop runs after the scan, so the real scan still sees it.
+fn tombstone_preview(kernel: &Kernel, record_id: [u8; 32], live: &[CapId]) -> usize {
+    let mut new: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let already_tombstoned = |id: &[u8; 32]| kernel.revoked_records.contains(id);
+    // The ids `mark_tombstoned` releases, so the orphan scan below can
+    // tell them apart from the pins it will still see.
+    let mut released_by_mark: BTreeSet<[u8; 32]> = BTreeSet::new();
+    // `mark_tombstoned` inserts nothing when the id is already there.
+    if !already_tombstoned(&record_id) {
+        new.insert(record_id);
+        released_by_mark.insert(record_id);
+        if !live.is_empty() {
+            if let Some(descendants) = kernel.pin_ancestor_index.get(&record_id) {
+                for id in descendants {
+                    if !already_tombstoned(id) {
+                        new.insert(*id);
+                        released_by_mark.insert(*id);
+                    }
+                }
+            }
+        }
+    }
+    if live.is_empty() {
+        return new.len();
+    }
+    // The revoke walk, mirrored from `revoke_subtree`: the doomed closure
+    // over the live seeds, expanded through the record index and the child
+    // index, skipping already-revoked caps. A seed naming a dropped
+    // restored copy still counts as newly doomed, as in the real walk.
+    let mut doomed: BTreeSet<CapId> = BTreeSet::new();
+    let mut stack: Vec<CapId> = live.to_vec();
+    let mut record_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut newly_doomed = 0usize;
+    while let Some(id) = stack.pop() {
+        if !doomed.insert(id) {
+            continue;
+        }
+        if kernel.caps.get(&id).is_some_and(|record| record.revoked) {
+            continue;
+        }
+        newly_doomed += 1;
+        let cap_record_id = kernel.caps.get(&id).map(|record| record.record_id);
+        if let Some(cap_record_id) = cap_record_id {
+            if record_ids.insert(cap_record_id) {
+                if let Some(sharing) = kernel.record_index.get(&cap_record_id) {
+                    stack.extend(sharing.iter().copied());
+                }
+            }
+        }
+        if let Some(descendants) = kernel.children.get(&id) {
+            stack.extend(descendants.iter().copied());
+        }
+    }
+    // The doomed loop inserts one tombstone per doomed durable capability.
+    for id in &doomed {
+        if let Some(record) = kernel.caps.get(id) {
+            if record.attrs.persistence == CapPersistence::Durable
+                && !already_tombstoned(&record.record_id)
+            {
+                new.insert(record.record_id);
+            }
+        }
+    }
+    // The orphan scan, as in `revoke_subtree`: pins whose exporter or
+    // lineage is doomed, each tombstoned with its own descendant pins.
+    if newly_doomed > 0 && doomed.iter().any(|id| kernel.pin_roots.contains_key(id)) {
+        for (pin_record_id, pin) in kernel.record_pins.iter() {
+            if already_tombstoned(pin_record_id) || released_by_mark.contains(pin_record_id) {
+                continue;
+            }
+            if doomed.contains(&pin.cap)
+                || pin.lineage.iter().any(|ancestor| doomed.contains(ancestor))
+            {
+                new.insert(*pin_record_id);
+                if let Some(descendants) = kernel.pin_ancestor_index.get(pin_record_id) {
+                    for id in descendants {
+                        if !already_tombstoned(id) {
+                            new.insert(*id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    new.len()
+}
+
 /// Insert a tombstone and release its pin; `false` when it was already
 /// tombstoned.
 ///
@@ -10071,6 +10316,9 @@ fn release_descendant_pins(kernel: &mut Kernel, record_id: [u8; 32]) -> Vec<[u8;
 /// is a replay — no live cap names the id — the descendant ids survive
 /// and only `ancestor_tombstoned_pins` records why their pins are gone, so
 /// a later restore or re-seal still answers `rpc/revoked` (rework 5, #7).
+/// `reintroduce_to` passes `false` for the same reason — its records are
+/// retired by rotation, not revoked — so a rotation's released descendant
+/// pins are recorded here too (rework 6, #7).
 fn mark_tombstoned(kernel: &mut Kernel, record_id: [u8; 32], tombstone_descendants: bool) -> bool {
     let newly = kernel.revoked_records.insert(record_id);
     if newly {

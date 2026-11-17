@@ -269,11 +269,14 @@ revokes every live capability carrying that record id (and its subtree), so a
 restore that ran before the kill list was replayed cannot outlive the replay.
 
 A revocation cannot refuse, so it does not consult the tombstone ceiling: it
-adds one tombstone per durable capability it kills. The invariant that keeps the
-set bounded lives on the other side — a durable mint, and a restore (which is a
+adds one tombstone per durable capability it kills,
+plus one per orphaned export pin it reaches and their descendant pins. The invariant that keeps the set
+bounded lives on the other side — a durable mint, and a restore (which is a
 mint), is refused when `revoked + live durable` would pass `MAX_TOMBSTONES`, and
 a revoked capability leaves the live term as its tombstone enters the set, so a
-revoke moves one entry from one side to the other.
+revoke moves one entry from one side to the other for the capabilities it kills;
+an orphaned pin it reaches has no live term to leave, so the pins it reaches add
+tombstones without removing any.
 
 ### Startup order
 
@@ -294,13 +297,13 @@ object. A name-based object identity would be a record format change.
 Tombstones live in memory, so a process restart would otherwise resurrect every
 record exported before the kill switch. A deployment replays its persistent kill
 list with `Agent::tombstone_record` at startup and can read the set back with
-`record_is_tombstoned` and `record_tombstone_count`. Only a durable record is
-tombstoned (an ephemeral one can never be restored) and the set has a ceiling: a
-new durable mint is refused rather than evicting a tombstone, because eviction
-is fail-open. The bound is `MAX_TOMBSTONES` **plus** the live durable
-capabilities a revocation may add: `revoke` cannot refuse, so it does not
-consult the gate, and a kernel at the tombstone ceiling can still exceed the set
-by revoking. A deployment replaying a kill list must treat a
+`record_is_tombstoned` and `record_tombstone_count`. Only a durable record is tombstoned (an ephemeral one can never be restored)
+and the set has a ceiling: a new durable mint is refused rather than evicting a
+tombstone, because eviction is fail-open. The bound is `MAX_TOMBSTONES` **plus the live durable capabilities and the outstanding export pins a revocation may add**: `revoke` cannot refuse, so it does not consult the gate, and a kernel at the tombstone ceiling can still exceed the set by revoking. `tombstone_record`
+does consult the gate, and it previews every tombstone the call would add — the
+id, its descendant pins, and the revoke walk's own additions — refusing with
+`rpc/budget-exceeded` when the preview would pass the ceiling; `reintroduce_to`
+gates the same way for the single id it retires. A deployment replaying a kill list must treat a
 `rpc/budget-exceeded` from `tombstone_record` as fatal for the replay and refuse
 to restore anything it could not replay (R-12 round 15, L3). A record whose
 deadline has passed is refused, and so is one whose clock mode differs from the

@@ -21,7 +21,7 @@ use active_rpc::cap::{CapAttrs, CapPersistence};
 #[cfg(feature = "test-utils")]
 use active_rpc::identity::{IdentityPolicy, PeerIdentity};
 #[cfg(feature = "test-utils")]
-use active_rpc::kernel::{ModuleIdentity, Provider};
+use active_rpc::kernel::{ModuleIdentity, Provider, MAX_TOMBSTONES};
 #[cfg(feature = "test-utils")]
 use active_rpc::persistence::{MemoryRecordStore, RecordStore};
 #[cfg(feature = "test-utils")]
@@ -2531,8 +2531,16 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
         "security.md must carry the non-exporting-kernel caveat on the fresh-id forgery"
     );
     assert!(
-        observability.contains("the record is still outstanding — restorable while the key that sealed it is accepted, durable capabilities are enabled, and its deadline is in this kernel's clock domain"),
-        "observability.md must say outstanding, not unconditionally restorable"
+        observability.contains("the record is still outstanding — its pin is kept, so the record becomes restorable again when the key that sealed it is accepted"),
+        "observability.md must say outstanding with its pin kept, not unconditionally restorable"
+    );
+    assert!(
+        observability.contains("tombstoned (by a revoke, a kill switch, a tombstone of a sealed ancestor, or a rotation away from the bound peer)"),
+        "observability.md must name the ancestor tombstone in the orphaned reach"
+    );
+    assert!(
+        !observability.contains("restorable while the key that sealed it is accepted, durable capabilities are enabled, and its deadline is in this kernel's clock domain"),
+        "observability.md must not present durable-enabled and same-domain as conditions of the orphan report"
     );
     assert!(
         adr.contains("The reaper agrees with the lazy path"),
@@ -2549,6 +2557,32 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
     assert!(
         adr.contains("A tombstone releases the pin and every descendant pin"),
         "ADR-0010 must state a tombstone releases every descendant pin"
+    );
+    assert!(
+        adr.contains("plus one per orphaned export pin it reaches and their descendant pins"),
+        "ADR-0010 must state a revocation adds one tombstone per orphaned pin it reaches"
+    );
+    assert!(
+        adr.contains("an orphaned pin it reaches has no live term to leave"),
+        "ADR-0010 must state an orphaned pin has no live term to leave"
+    );
+    assert!(
+        adr.contains("plus the live durable capabilities and the outstanding export pins a revocation may add"),
+        "ADR-0010 must state the true ceiling bound"
+    );
+    assert!(
+        adr.contains("it previews every tombstone the call would add"),
+        "ADR-0010 must state tombstone_record previews the call"
+    );
+    let kernel = std::fs::read_to_string("src/kernel.rs")
+        .expect("src/kernel.rs is readable from the crate root");
+    assert!(
+        kernel.contains("A replay tombstone records here, and so does a peer rotation"),
+        "kernel.rs must say a peer rotation records in ancestor_tombstoned_pins too"
+    );
+    assert!(
+        !kernel.contains("Only a replay tombstone records here"),
+        "kernel.rs must not claim only a replay tombstone records"
     );
 }
 
@@ -2624,6 +2658,162 @@ impl Provider for RevokingProvider {
             let _ = self.agent.revoke(target);
         }
         Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// A provider whose module content hash the test can swap (rework 6, #4):
+/// the export seals the hash the provider reports at export time, and the
+/// store hook swaps it inside `claim` — the restore must re-verify the
+/// hash after the store callout instead of trusting the pre-callout
+/// check. The trait doc says a provider must not call back into the
+/// agent; this one deliberately does not — the swap is shared state the
+/// hook mutates, and the provider only reads it.
+#[cfg(feature = "test-utils")]
+struct SwappableModuleProvider {
+    current: Rc<RefCell<[u8; 32]>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for SwappableModuleProvider {
+    fn name(&self) -> &'static str {
+        "swappable"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        Ok(ModuleIdentity::Hash(*self.current.borrow()))
+    }
+}
+
+/// A provider that rotates the seal key when the kernel asks for its
+/// module identity (rework 6, #6): the export's provider callout must
+/// not let the rotation slip through — the export must re-read the key
+/// after the callout instead of sealing under the pre-callout key.
+/// Same shape as `RevokingProvider`: the trait doc says a provider must
+/// not call back into the agent; this one deliberately does, to prove
+/// the kernel re-validates after the callout.
+#[cfg(feature = "test-utils")]
+struct RotatingProvider {
+    agent: Agent,
+    new_key: [u8; 32],
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for RotatingProvider {
+    fn name(&self) -> &'static str {
+        "rotating"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        let _ = self.agent.rotate_record_seal_key(self.new_key);
+        Ok(ModuleIdentity::NotAModuleProvider)
+    }
+}
+
+/// A provider that flips the clock domain the first time the kernel asks
+/// for its module identity after the test arms it (rework 6, #1/#4): the
+/// arm is set by the store hook inside `claim`, so the flip lands in the
+/// content-hash re-verification callout — after the post-claim checks ran
+/// — and only a domain check placed after that callout can catch it. The
+/// hash it reports never changes, so the content check itself passes and
+/// only the domain check can refuse. Same shape as `RotatingProvider`:
+/// the trait doc says a provider must not call back into the agent; this
+/// one deliberately does, to prove the kernel re-validates after the
+/// callout.
+#[cfg(feature = "test-utils")]
+struct ArmedFlippingProvider {
+    agent: Agent,
+    armed: Rc<RefCell<bool>>,
+    hash: [u8; 32],
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for ArmedFlippingProvider {
+    fn name(&self) -> &'static str {
+        "armed-flipping"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if *self.armed.borrow() {
+            self.agent.use_wall_clock(false);
+        }
+        Ok(ModuleIdentity::Hash(self.hash))
+    }
+}
+
+/// A provider that rotates the seal key the first time the kernel asks
+/// for its module identity after the test arms it (rework 6, #2/#4): the
+/// arm is set by the store hook inside `claim`, so the rotation lands in
+/// the content-hash re-verification callout — after the post-claim checks
+/// ran — and only a key re-read placed after that callout can catch it.
+/// The hash it reports never changes, so the content check itself passes
+/// and only the key check can refuse.
+#[cfg(feature = "test-utils")]
+struct ArmedRotatingProvider {
+    agent: Agent,
+    armed: Rc<RefCell<bool>>,
+    new_key: [u8; 32],
+    hash: [u8; 32],
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for ArmedRotatingProvider {
+    fn name(&self) -> &'static str {
+        "armed-rotating"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        if *self.armed.borrow() {
+            let _ = self.agent.rotate_record_seal_key(self.new_key);
+        }
+        Ok(ModuleIdentity::Hash(self.hash))
     }
 }
 
@@ -2954,5 +3144,706 @@ fn reseal_refuses_a_stripped_ancestor_with_rpc_revoked_when_the_pin_survives() {
             .expect_err("a record whose ancestor list was stripped must not re-seal")
             .code(),
         "rpc/revoked"
+    );
+}
+
+/// Rework 6, #1 (wall to virtual). A store that flips the clock domain
+/// inside `claim` must make restore refuse: the sealed deadline is a wall
+/// instant, and minting after the flip would stamp it in the virtual
+/// domain, where the wall lease never elapses the same way.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_flips_the_clock_to_virtual_during_claim_mints_nothing() {
+    let secret = [0x90; 32];
+    let key_old = [0xc0; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    a.use_wall_clock(true);
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = a
+            .mint_bound(&owner, pa, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        a.export_capability(&cap).expect("export")
+    };
+    assert!(record.wall_clock, "setup: the record seals a wall deadline");
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| a.use_wall_clock(false)),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after a domain flip"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the restore must be refused after a domain flip")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the flipped restore minted no grant"
+    );
+}
+
+/// Rework 6, #1 (virtual to wall). The other direction: a store that
+/// flips the clock domain to wall-clock inside `claim` must make restore
+/// refuse too — the sealed deadline is a virtual instant, and minting
+/// after the flip would stamp it in the wall domain, where it is already
+/// long past.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_flips_the_clock_to_wall_during_claim_mints_nothing() {
+    let secret = [0x91; 32];
+    let key_old = [0xc1; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = a
+            .mint_bound(&owner, pa, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        a.export_capability(&cap).expect("export")
+    };
+    assert!(
+        !record.wall_clock,
+        "setup: the record seals a virtual deadline"
+    );
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| a.use_wall_clock(true)),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after a domain flip"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the restore must be refused after a domain flip")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the flipped restore minted no grant"
+    );
+}
+
+/// Rework 6, #1/#4 (reorder). A provider that flips the clock domain
+/// inside the content-hash re-verification callout must make restore
+/// refuse: the re-verification is itself a provider callout, so the
+/// domain check must sit after it — a check placed before it would mint
+/// in the wrong domain. The store hook arms the flip inside `claim`,
+/// after the pre-callout module check already ran, so the flip lands
+/// exactly in the re-verification callout; the hash never changes, so
+/// the content check passes and only the domain check can refuse.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_flips_the_clock_during_module_identity_mints_nothing() {
+    let secret = [0x9a; 32];
+    let key_old = [0xcd; 32];
+    let hash = [0x44; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    agent.use_wall_clock(true);
+    let armed = Rc::new(RefCell::new(false));
+    let provider = agent
+        .register(Box::new(ArmedFlippingProvider {
+            agent: agent.clone(),
+            armed: Rc::clone(&armed),
+            hash,
+        }))
+        .expect("register the flipping provider");
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = agent
+            .mint_bound(&owner, provider, 0, durable_ttl_attrs(50))
+            .expect("durable cap with a 50 ms lease");
+        agent.export_capability(&cap).expect("export")
+    };
+    assert!(record.wall_clock, "setup: the record seals a wall deadline");
+    assert_eq!(
+        record.content_hash,
+        Some(hash),
+        "setup: the record seals the module hash"
+    );
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            *armed.borrow_mut() = true;
+        }),
+    };
+    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after a domain flip in the re-verification callout"
+    );
+    let error = refused.expect_err(
+        "the restore must be refused after a domain flip in the re-verification callout",
+    );
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("clock mode differs"),
+        "the refusal names the clock-domain mismatch: {error}"
+    );
+    assert_eq!(
+        agent.restored_record_count(),
+        0,
+        "the flipped restore minted no grant"
+    );
+}
+
+/// Rework 6, #2 (retire). A store that retires the previous seal key
+/// inside `claim` must make restore refuse: the record verified under
+/// the retired key, so minting after the retire would mint under trust
+/// inputs that no longer hold.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_retires_the_seal_key_during_claim_mints_nothing() {
+    let secret = [0x92; 32];
+    let key_old = [0xc2; 32];
+    let key_new = [0xc3; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let (b, _pb) = rotated_agent(secret, key_old, key_new);
+    assert!(
+        b.has_previous_record_seal_key(),
+        "setup: the rotation opens the window"
+    );
+    let owner = admitted(b"durable-owner");
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| b.retire_previous_record_seal_key()),
+    };
+    let refused = b.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the retire"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the restore must be refused after the retire")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the retired restore minted no grant"
+    );
+}
+
+/// Rework 6, #2 (set). A store that sets a new seal key inside `claim`
+/// must make restore refuse: the record verified under the replaced key.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_sets_a_new_seal_key_during_claim_mints_nothing() {
+    let secret = [0x93; 32];
+    let key_old = [0xc4; 32];
+    let key_new = [0xc5; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let record = export_one(&a, pa);
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| a.set_record_seal_key(key_new)),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the set"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the restore must be refused after the set")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the re-keyed restore minted no grant"
+    );
+}
+
+/// Rework 6, #2 (durable policy). A store that disables durable
+/// capabilities inside `claim` must make restore refuse: the mint would
+/// otherwise run under a policy the operator just turned off.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_disables_durable_capabilities_during_claim_mints_nothing() {
+    let secret = [0x94; 32];
+    let key_old = [0xc6; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let record = export_one(&a, pa);
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| a.set_durable_capabilities(false)),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after durable is disabled"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the restore must be refused after durable is disabled")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the disabled restore minted no grant"
+    );
+}
+
+/// Rework 6, #2 (rotate, broad reading). A store that rotates the seal
+/// key inside `claim` must make restore refuse too: the current key
+/// changed under the restore, so the verification no longer matches the
+/// key the mint would run under. The review names retire/set; the fix
+/// refuses on any current-key change, and the record carries the call
+/// for the next review to relax if it disagrees.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_rotates_the_seal_key_during_claim_mints_nothing() {
+    let secret = [0x95; 32];
+    let key_old = [0xc7; 32];
+    let key_new = [0xc8; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let record = export_one(&a, pa);
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            let _ = a.rotate_record_seal_key(key_new);
+        }),
+    };
+    let refused = a.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the rotation"
+    );
+    assert_eq!(
+        refused
+            .expect_err("the restore must be refused after the rotation")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        a.restored_record_count(),
+        0,
+        "the rotated restore minted no grant"
+    );
+}
+
+/// Rework 6, #2/#4 (reorder). A provider that rotates the seal key
+/// inside the content-hash re-verification callout must make restore
+/// refuse: the re-verification is itself a provider callout, so the key
+/// re-read must sit after it — a check placed before it would mint under
+/// the replaced key. The store hook arms the rotation inside `claim`,
+/// after the pre-callout module check already ran, so the rotation lands
+/// exactly in the re-verification callout; the hash never changes, so
+/// the content check passes and only the key check can refuse.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_rotates_the_seal_key_during_module_identity_mints_nothing() {
+    let secret = [0x9b; 32];
+    let key_old = [0xce; 32];
+    let key_new = [0xcf; 32];
+    let hash = [0x55; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let armed = Rc::new(RefCell::new(false));
+    let provider = agent
+        .register(Box::new(ArmedRotatingProvider {
+            agent: agent.clone(),
+            armed: Rc::clone(&armed),
+            new_key: key_new,
+            hash,
+        }))
+        .expect("register the rotating provider");
+    let owner = admitted(b"a-durable-owner");
+    let record = {
+        let cap = agent
+            .mint_bound(&owner, provider, 0, durable_attrs())
+            .expect("durable cap");
+        agent.export_capability(&cap).expect("export")
+    };
+    assert_eq!(
+        record.content_hash,
+        Some(hash),
+        "setup: the record seals the module hash"
+    );
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            *armed.borrow_mut() = true;
+        }),
+    };
+    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after a rotation in the re-verification callout"
+    );
+    let error = refused
+        .expect_err("the restore must be refused after a rotation in the re-verification callout");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("seal key changed"),
+        "the refusal names the seal-key change: {error}"
+    );
+    assert_eq!(
+        agent.restored_record_count(),
+        0,
+        "the rotated restore minted no grant"
+    );
+}
+
+/// Rework 6, #3. A durable chain with explicit byte headroom, so the
+/// leaf and the mid exports both succeed: the leaf reserves 64 MiB, the
+/// mid keeps 32 MiB of its 96 MiB. The alias keeps the eight-element
+/// return under clippy's type-complexity ceiling: the agent, the provider,
+/// the three handles (kept alive by the caller, so the chain stays live),
+/// and the root, mid, and leaf record ids.
+#[cfg(feature = "test-utils")]
+type CeilingChain = (
+    Agent,
+    ProviderId,
+    CapHandle,
+    CapHandle,
+    CapHandle,
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+);
+
+#[cfg(feature = "test-utils")]
+fn tombstone_ceiling_chain() -> CeilingChain {
+    let secret = [0x96; 32];
+    let key_old = [0xc9; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let mut root_budget = Budget::calls(10);
+    root_budget.max_bytes = 128 << 20;
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(root_budget);
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = a
+        .mint_bound(&owner, pa, 0, root_attrs)
+        .expect("durable root");
+    let mut mid_budget = Budget::calls(8);
+    mid_budget.max_bytes = 96 << 20;
+    let mut mid_attrs = CapAttrs::new(&["echo"]).with_budget(mid_budget);
+    mid_attrs.persistence = CapPersistence::Durable;
+    let mid = a.attenuate(&root, mid_attrs).expect("durable mid");
+    let mut leaf_budget = Budget::calls(4);
+    leaf_budget.max_bytes = 64 << 20;
+    let mut leaf_attrs = CapAttrs::new(&["echo"]).with_budget(leaf_budget);
+    leaf_attrs.persistence = CapPersistence::Durable;
+    let leaf = a.attenuate(&mid, leaf_attrs).expect("durable leaf");
+    let leaf_record = a.export_capability(&leaf).expect("export the leaf");
+    let mid_record = a.export_capability(&mid).expect("export the mid");
+    assert_eq!(
+        mid_record.ancestor_record_ids.len(),
+        1,
+        "the mid seals exactly one ancestor: the root"
+    );
+    let root_id = mid_record.ancestor_record_ids[0];
+    (
+        a,
+        pa,
+        root,
+        mid,
+        leaf,
+        root_id,
+        mid_record.record_id,
+        leaf_record.record_id,
+    )
+}
+
+/// Rework 6, #3. Tombstoning a chain whose descendant tombstones would
+/// pass the ceiling must refuse, fail-closed: the gate charges the
+/// descendant tombstones, so a set two short of `MAX_TOMBSTONES` refuses
+/// a three-entry tombstone and adds nothing — the chain stays live.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_tombstone_whose_descendants_would_pass_the_ceiling_is_refused() {
+    let (a, _pa, root, _mid, _leaf, root_id, mid_id, leaf_id) = tombstone_ceiling_chain();
+    for i in 0..(MAX_TOMBSTONES - 2) {
+        let mut id = [0u8; 32];
+        id[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        a.tombstone_record(id).expect("fill the tombstone set");
+    }
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES - 2,
+        "setup: the set is two short of the ceiling"
+    );
+    let refused = a.tombstone_record(root_id);
+    assert!(
+        refused.is_err(),
+        "the tombstone must be refused: it would add three entries to a set two short of the ceiling"
+    );
+    assert_eq!(
+        refused.expect_err("the tombstone must be refused").code(),
+        "rpc/budget-exceeded"
+    );
+    assert_eq!(
+        a.record_tombstone_count(),
+        MAX_TOMBSTONES - 2,
+        "the refused tombstone adds nothing"
+    );
+    assert!(
+        !a.record_is_tombstoned(&root_id),
+        "the refused tombstone leaves the root untombstoned"
+    );
+    assert!(
+        !a.record_is_tombstoned(&mid_id),
+        "the refused tombstone leaves the mid untombstoned"
+    );
+    assert!(
+        !a.record_is_tombstoned(&leaf_id),
+        "the refused tombstone leaves the leaf untombstoned"
+    );
+    assert!(
+        call_ok(&a, &root, b"durable-owner"),
+        "the refused tombstone leaves the root callable"
+    );
+}
+
+/// Rework 6, #3 (control). The same chain tombstones cleanly when the
+/// ceiling allows it: the root, the mid, and the leaf ids are all
+/// tombstoned, and the root no longer calls. This proves the refusal
+/// above is the gate, not the setup.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_tombstone_of_a_live_chain_tombstones_the_descendants_when_the_ceiling_allows() {
+    let (a, _pa, root, _mid, _leaf, root_id, mid_id, leaf_id) = tombstone_ceiling_chain();
+    a.tombstone_record(root_id)
+        .expect("the tombstone fits under the ceiling");
+    assert!(
+        a.record_is_tombstoned(&root_id),
+        "the tombstone reaches the root id"
+    );
+    assert!(
+        a.record_is_tombstoned(&mid_id),
+        "the tombstone reaches the mid id"
+    );
+    assert!(
+        a.record_is_tombstoned(&leaf_id),
+        "the tombstone reaches the leaf id"
+    );
+    assert!(
+        !call_ok(&a, &root, b"durable-owner"),
+        "the tombstoned root no longer calls"
+    );
+}
+
+/// Rework 6, #4. A store that swaps the module inside `claim` must make
+/// restore refuse: the content hash is re-verified after the store
+/// callout, so a record can no longer mint authority over a module that
+/// was swapped in under it.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_store_that_swaps_the_module_during_claim_mints_nothing() {
+    let secret = [0x97; 32];
+    let key_old = [0xca; 32];
+    let hash_before = [0x11; 32];
+    let hash_after = [0x22; 32];
+    let current = Rc::new(RefCell::new(hash_before));
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let provider = agent
+        .register(Box::new(SwappableModuleProvider {
+            current: Rc::clone(&current),
+        }))
+        .expect("register the swappable provider");
+    let owner = admitted(b"durable-owner");
+    let record = {
+        let cap = agent
+            .mint_bound(&owner, provider, 0, durable_attrs())
+            .expect("durable cap");
+        agent.export_capability(&cap).expect("export")
+    };
+    assert_eq!(
+        record.content_hash,
+        Some(hash_before),
+        "setup: the record seals the module hash at export time"
+    );
+    let mut store = HookedStore {
+        inner: MemoryRecordStore::new(),
+        hook: Box::new(|_| {
+            *current.borrow_mut() = hash_after;
+        }),
+    };
+    let refused = agent.restore_capability_with(&record, &owner, Some(&mut store));
+    assert!(
+        refused.is_err(),
+        "the restore must be refused after the module swap"
+    );
+    let error = refused.expect_err("the restore must be refused after the module swap");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("does not match"),
+        "the refusal names the module mismatch: {error}"
+    );
+    assert_eq!(
+        agent.restored_record_count(),
+        0,
+        "the swapped restore minted no grant"
+    );
+}
+
+/// Rework 6, #5. A replayed id with only revoked index entries must NOT
+/// be treated as a live chain: the tombstone is a replay, so the
+/// descendant pin is released with a receipt — the descendant id
+/// survives — instead of being tombstoned with the live chain.
+///
+/// The construction: an ephemeral anchor is the first mint on the agent,
+/// so its record id is `CapId::derive_record(secret, 0, None)` — the
+/// kernel restarts serials at 0 and the first mint takes serial 0. The
+/// descendant record is built by cloning an exported record, naming the
+/// anchor id in its ancestor list, giving it a fresh id, and re-sealing
+/// it under the test key (a durable child cannot be attenuated from an
+/// ephemeral parent, so the anchor's id is never carried by attenuation).
+/// Restoring that record on the same kernel starts a new tree with no
+/// pin, so the descendant exported under the restored copy has a lineage
+/// that never names the anchor — only its sealed ancestor list does.
+/// Dropping both handles and revoking the anchor (an ephemeral revoke
+/// tombstones nothing) leaves the anchor itself as the only index entry
+/// naming its id, and it is revoked.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_replayed_id_with_only_revoked_entries_is_not_a_live_chain() {
+    let secret = [0x98; 32];
+    let key = [0xcb; 32];
+    let owner = admitted(b"durable-owner");
+    let (b, pb) = keyed_agent(secret, key);
+    let anchor_id = CapId::derive_record(&secret, 0, None);
+    let anchor = b
+        .mint(pb, 0, CapAttrs::new(&["echo"]))
+        .expect("ephemeral anchor, first mint");
+    let base = {
+        let root = b
+            .mint_bound(&owner, pb, 0, durable_attrs())
+            .expect("durable root");
+        let record = b.export_capability(&root).expect("export the base record");
+        drop(root);
+        record
+    };
+    b.run();
+    let mut forged = base.clone();
+    forged.record_id = [0x77; 32];
+    forged.ancestor_record_ids = vec![anchor_id];
+    forged.seal_with(&key);
+    assert!(
+        forged.seal_is_valid(&key),
+        "setup: the forged record seals under the test key"
+    );
+    let restored = b
+        .restore_capability_in_process_only(&forged, &owner)
+        .expect("restore the forged record");
+    let desc = b
+        .attenuate(&restored, durable_attrs())
+        .expect("descendant under the restored copy");
+    let desc_record = b.export_capability(&desc).expect("export the descendant");
+    assert!(
+        desc_record.ancestor_record_ids.contains(&anchor_id),
+        "setup: the descendant seals the anchor id"
+    );
+    drop(desc);
+    drop(restored);
+    b.run();
+    b.revoke(&anchor).expect("revoke the ephemeral anchor");
+    assert!(
+        !b.record_is_tombstoned(&anchor_id),
+        "setup: revoking the ephemeral anchor tombstones nothing"
+    );
+    b.tombstone_record(anchor_id)
+        .expect("tombstone the replayed id");
+    assert!(
+        !b.record_is_tombstoned(&desc_record.record_id),
+        "a replayed id must not tombstone the descendant id"
+    );
+    // The receipt still refuses a stripped descendant record with
+    // rpc/revoked — without it, the pin-less record would come back as
+    // "no longer outstanding" (rpc/persistence) instead.
+    let mut stripped = desc_record.clone();
+    stripped.ancestor_record_ids = Vec::new();
+    stripped.seal_with(&key);
+    let refused = b.restore_capability_in_process_only(&stripped, &owner);
+    assert!(
+        refused.is_err(),
+        "a stripped descendant record must not restore"
+    );
+    assert_eq!(
+        refused
+            .expect_err("a stripped descendant record must not restore")
+            .code(),
+        "rpc/revoked"
+    );
+}
+
+/// Rework 6, #6. A provider that rotates the seal key during
+/// `module_identity` must make export refuse: the export re-reads the
+/// key after the provider callout, so it cannot seal a new record under
+/// the replaced key. The refusal burns nothing — the grant is intact.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_provider_that_rotates_the_seal_key_during_export_fails_the_export() {
+    let secret = [0x99; 32];
+    let key_old = [0xcc; 32];
+    let key_new = [0xcd; 32];
+    let agent = Agent::with_secret(secret);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key(key_old);
+    let provider = agent
+        .register(Box::new(RotatingProvider {
+            agent: agent.clone(),
+            new_key: key_new,
+        }))
+        .expect("register the rotating provider");
+    let owner = admitted(b"durable-owner");
+    let mut root_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(10));
+    root_attrs.persistence = CapPersistence::Durable;
+    let root = agent
+        .mint_bound(&owner, provider, 0, root_attrs)
+        .expect("root");
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "setup: the root holds 10 calls"
+    );
+    let mut child_attrs = CapAttrs::new(&["echo"]).with_budget(Budget::calls(4));
+    child_attrs.persistence = CapPersistence::Durable;
+    let child = agent.attenuate(&root, child_attrs).expect("child");
+    let exported = agent.export_capability(&child);
+    assert!(exported.is_err(), "the export must fail after the rotation");
+    assert_eq!(
+        exported
+            .expect_err("the export must fail after the rotation")
+            .code(),
+        "rpc/persistence"
+    );
+    assert_eq!(
+        agent.remaining_calls(&root).expect("remaining"),
+        10,
+        "the refused export burns nothing"
+    );
+    assert_eq!(
+        agent.export_pin_count(),
+        0,
+        "the refused export leaves no pin"
+    );
+    assert!(
+        call_ok(&agent, &root, b"durable-owner"),
+        "the root still calls after the refused export"
     );
 }
