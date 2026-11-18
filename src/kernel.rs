@@ -1685,6 +1685,29 @@ impl Default for Agent {
     }
 }
 
+/// What an egress charge is billing.
+///
+/// The distinction decides whether a failed charge sticks the lane
+/// (R2-R08B-09 review rework 2, F2). Dropped bytes already moved on the
+/// wire and the meter records nothing for them, so a failed dropped
+/// charge always sticks: the next call would otherwise be admitted and
+/// move another grant for free. A value's bytes are withheld when the
+/// charge fails, so a failed value charge sticks only when the meter is
+/// cumulatively exhausted -- the charge would fit a fresh meter. A reply
+/// larger than the meter's whole ceiling is a per-call refusal, not
+/// exhaustion: sticking the lane for it would brick later small calls
+/// (round 31, F1 -- a mutating patch whose reply exceeds a 256-byte
+/// grant must still let the follow-up `content_hash` through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EgressCharge {
+    /// Bytes the provider moved but did not return (skipped frames, a
+    /// response head, a body read before a refusal).
+    Dropped,
+    /// A delivered value's `wire_size()`, or a refused value kept for
+    /// charging (wall/depth arms).
+    Value,
+}
+
 impl Agent {
     /// Create an agent kernel with an unpredictable capability secret.
     ///
@@ -6669,7 +6692,7 @@ impl Agent {
             // time, which errs on the refusing side. The refusal is counted and
             // taped after the borrow `charge_egress` holds is dropped
             // (R-11 round 12, F2).
-            if let Err(error) = self.charge_egress(job, value.wire_size()) {
+            if let Err(error) = self.charge_egress(job, value.wire_size(), EgressCharge::Value) {
                 let mut kernel = self.cell.borrow_mut();
                 Self::record_refusal_in(
                     &mut kernel,
@@ -8152,8 +8175,8 @@ impl Agent {
     /// "charged before work" rule for the request and still makes the ceiling an
     /// egress bound: a response that does not fit settles as
     /// `rpc/budget-exceeded` instead of leaving the kernel for free.
-    fn charge_egress(&self, job: &Job, bytes: u64) -> Result<()> {
-        self.charge_egress_for(job.lane, job.cap, bytes)
+    fn charge_egress(&self, job: &Job, bytes: u64, kind: EgressCharge) -> Result<()> {
+        self.charge_egress_for(job.lane, job.cap, bytes, kind)
     }
 
     /// Charge `bytes` of egress on behalf of a capability and lane.
@@ -8163,23 +8186,50 @@ impl Agent {
     /// otherwise `max_bytes` ("both directions") only bounds one of them. The
     /// chain is checked in full before anything is charged.
     pub fn charge_egress_bytes(&self, lane: LaneId, cap: &CapHandle, bytes: u64) -> Result<()> {
-        self.charge_egress_for(lane, cap.id(), bytes)
+        // A payload attached to a response envelope is a value's bytes,
+        // so a failure sticks only on cumulative exhaustion (see
+        // `EgressCharge`).
+        self.charge_egress_for(lane, cap.id(), bytes, EgressCharge::Value)
     }
 
-    fn charge_egress_for(&self, lane: LaneId, cap: CapId, bytes: u64) -> Result<()> {
+    fn charge_egress_for(
+        &self,
+        lane: LaneId,
+        cap: CapId,
+        bytes: u64,
+        kind: EgressCharge,
+    ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         let mut kernel = self.cell.borrow_mut();
         // A lane that no longer exists cannot bound the response: fail closed
         // rather than deliver it against the capability alone (round 4, #2).
-        let lane_record = kernel.lanes.get(&lane).ok_or(Error::UnknownLane(lane.0))?;
         // `checked_add`: a saturated counter would pass every later check.
-        let total = lane_record
-            .bytes
-            .checked_add(bytes)
-            .ok_or(Error::BudgetExceeded("lane byte"))?;
-        if total > lane_record.budget.max_bytes {
+        // Whether the failure sticks the lane depends on the kind (see
+        // `EgressCharge`): a dropped charge always sticks, because the
+        // bytes already moved and the meter records nothing for them --
+        // without the flag the meter stays just below its ceiling and the
+        // next call is admitted with tiny args, runs the provider again
+        // and moves up to a full grant per call. A value charge sticks
+        // only when the lane is cumulatively exhausted (the charge would
+        // fit a fresh lane); a charge larger than the lane's whole
+        // ceiling is a per-call refusal, not exhaustion (round 31, F1).
+        // A saturated counter counts as exhausted: no later charge of
+        // any size could pass it. The borrow of the lane record ends
+        // with this block, so the flag can be set below.
+        let (lane_over_ceiling, lane_overflowed, lane_max) = {
+            let lane_record = kernel.lanes.get(&lane).ok_or(Error::UnknownLane(lane.0))?;
+            let max = lane_record.budget.max_bytes;
+            match lane_record.bytes.checked_add(bytes) {
+                None => (true, true, max),
+                Some(total) => (total > max, false, max),
+            }
+        };
+        if lane_over_ceiling {
+            if kind == EgressCharge::Dropped || lane_overflowed || bytes <= lane_max {
+                mark_lane_byte_exhausted(&mut kernel, lane);
+            }
             return Err(Error::BudgetExceeded("lane byte"));
         }
         // A capability whose record is gone cannot bound the response: fail
@@ -8193,7 +8243,19 @@ impl Agent {
         chain.push(cap);
         for id in &chain {
             if let Some(meter) = meter_for(&kernel, *id)? {
-                meter.check_bytes(bytes)?;
+                if let Err(error) = meter.check_bytes(bytes) {
+                    // Same rule as the lane check above, applied to the
+                    // meter that refused: a dropped charge always sticks;
+                    // a value charge sticks only when this meter is
+                    // cumulatively exhausted (the charge would fit a
+                    // fresh meter, or the counter is saturated).
+                    let cumulative = meter.bytes().checked_add(bytes).is_none()
+                        || bytes <= meter.budget().max_bytes;
+                    if kind == EgressCharge::Dropped || cumulative {
+                        mark_lane_byte_exhausted(&mut kernel, lane);
+                    }
+                    return Err(error);
+                }
             }
         }
         for id in &chain {
@@ -8208,6 +8270,40 @@ impl Agent {
                 .ok_or(Error::BudgetExceeded("lane byte"))?;
         }
         Ok(())
+    }
+
+    /// Record a failed egress charge that phase 3 will not count.
+    ///
+    /// Phase 3 counts a budget exhaustion only for a `BudgetExceeded`
+    /// outcome on a promise that settles here. A charge that fails when
+    /// the outcome is already a non-budget error (a provider error, a
+    /// 404) would otherwise be swallowed: the meter stays just below its
+    /// ceiling and nothing on the tape says the grant is gone (R2-R08B-09
+    /// review rework 2, F2). The same holds for a charge that fails on a
+    /// promise already settled out of band: the outcome is discarded, so
+    /// phase 3 never settles it and never counts it. Only the exhaustion
+    /// pair is recorded here — `budget_exhaustions` and `BudgetExhausted`
+    /// — the call's own refusal is counted once by phase 3 under its own
+    /// class, so this never double-counts.
+    fn note_failed_egress_charge(
+        &self,
+        job: &Job,
+        outcome: &std::result::Result<Value, Error>,
+        error: &Error,
+        resolved_out_of_band: bool,
+    ) {
+        if !matches!(error, Error::BudgetExceeded(_)) {
+            return;
+        }
+        if !resolved_out_of_band && matches!(outcome, Err(Error::BudgetExceeded(_))) {
+            return;
+        }
+        let mut kernel = self.cell.borrow_mut();
+        kernel.metrics.budget_exhaustions = kernel.metrics.budget_exhaustions.saturating_add(1);
+        kernel.push_event(Event::BudgetExhausted {
+            cap: Some(job.cap),
+            dimension: budget_dimension(error).to_string(),
+        });
     }
 
     /// Record the dispatch decision for a job, when receipts are enabled.
@@ -8502,22 +8598,37 @@ impl Agent {
                 // longer exists under a ceiling that no longer exists either
                 // (round 3, F3). `destroy_lane` also fails queued jobs, so this
                 // is the belt to that brace.
-                let (effective_budget, lane_live) = match kernel.lanes.get(&job.lane) {
-                    Some(lane_record) => (
-                        record.as_ref().map_or(job.call.budget, |record| {
-                            record.attrs.budget.intersect(&lane_record.budget)
-                        }),
-                        !lane_record.closed,
-                    ),
-                    None => (
-                        record
-                            .as_ref()
-                            .map_or(job.call.budget, |record| record.attrs.budget),
-                        false,
-                    ),
-                };
+                let (effective_budget, lane_live, lane_byte_exhausted) =
+                    match kernel.lanes.get(&job.lane) {
+                        Some(lane_record) => (
+                            record.as_ref().map_or(job.call.budget, |record| {
+                                record.attrs.budget.intersect(&lane_record.budget)
+                            }),
+                            !lane_record.closed,
+                            lane_record.byte_exhausted,
+                        ),
+                        None => (
+                            record
+                                .as_ref()
+                                .map_or(job.call.budget, |record| record.attrs.budget),
+                            false,
+                            false,
+                        ),
+                    };
                 if !lane_live && failure.is_none() {
                     failure = Some(Error::UnknownLane(job.lane.0));
+                }
+                // A lane whose egress charge already failed cannot hold a
+                // response: refuse before the provider runs, or the peer
+                // moves another full grant on a call the meter can never
+                // charge (R2-R08B-09 review rework 2, F2). The flag is
+                // sticky (set in `charge_egress_for`), so this bites on
+                // every later call on the lane. It is set only for a
+                // failed dropped charge or a cumulatively exhausted value
+                // charge -- a reply larger than the grant's whole ceiling
+                // is a per-call refusal and does not stick (round 31, F1).
+                if lane_byte_exhausted && failure.is_none() {
+                    failure = Some(Error::BudgetExceeded("byte"));
                 }
                 // A promise argument was a placeholder when the call was
                 // queued. Its value is authority-bearing too, so the shape
@@ -8643,6 +8754,12 @@ impl Agent {
             // Charged on every exit, before the value gates below; zero
             // unless the adapter reports a count.
             let mut dropped_bytes = 0u64;
+            // A value the invoke arm refused at the wall/depth ceilings
+            // (R2-R08B-09 review rework 2, F1): the provider returned it,
+            // so its bytes moved even though no value is delivered. Kept
+            // here so the charge below can bill it; `None` unless an
+            // invoke arm refused a value.
+            let mut refused_value: Option<Value> = None;
             let mut outcome = match failure {
                 Some(error) => Err(error),
                 None => {
@@ -8734,8 +8851,14 @@ impl Agent {
                                 )
                             }) {
                                 wall_overrun = true;
+                                // The value still moved: keep it so the
+                                // charge below can bill its bytes instead
+                                // of dropping them uncharged (R2-R08B-09
+                                // review rework 2, F1).
+                                refused_value = Some(value);
                                 Err(Error::BudgetExceeded("wall"))
                             } else if value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
+                                refused_value = Some(value);
                                 Err(Error::BudgetExceeded("depth"))
                             } else {
                                 Ok(value)
@@ -8847,20 +8970,74 @@ impl Agent {
             // before anything is charged), so a failed charge records
             // nothing. When the outcome is a value the failure refuses it;
             // when the outcome is already an error the original error
-            // survives -- the meter was already exhausted, and the next
-            // call surfaces it. A promise resolved out of band keeps this
+            // survives -- but the failure is recorded, and sticks the lane
+            // when the charge kind calls for it (review rework 2, F2; see
+            // `EgressCharge`), so the next call is refused in prepare
+            // before the provider runs. A promise resolved out of band keeps this
             // charge: the wire traffic happened even though the caller
             // already has its answer, and only the value itself is exempt
             // from a second charge (round 3, F4).
             if dropped_bytes > 0 {
-                if let Err(error) = self.charge_egress(&job, dropped_bytes) {
+                if let Err(error) = self.charge_egress(&job, dropped_bytes, EgressCharge::Dropped) {
                     if outcome.is_ok() {
-                        outcome = Err(error);
+                        outcome = Err(error.clone());
+                    }
+                    // A failed charge on an already-failed outcome would
+                    // otherwise be swallowed (R2-R08B-09 review rework 2,
+                    // F2): record the exhaustion here when phase 3 will
+                    // not count it.
+                    self.note_failed_egress_charge(&job, &outcome, &error, resolved_out_of_band);
+                }
+            }
+            // A value refused at the wall/depth ceilings still moved: its
+            // bytes are charged here, on every exit, like the dropped
+            // bytes above (R2-R08B-09 review rework 2, F1). The outcome
+            // is already a `BudgetExceeded` (wall/depth), so phase 3
+            // counts the exhaustion; only the sticky flag (set inside
+            // `charge_egress_for`) records the byte failure. A promise
+            // resolved out of band keeps the value exempt (round 3, F4).
+            if !resolved_out_of_band {
+                if let Some(value) = &refused_value {
+                    if let Err(error) =
+                        self.charge_egress(&job, value.wire_size(), EgressCharge::Value)
+                    {
+                        self.note_failed_egress_charge(
+                            &job,
+                            &outcome,
+                            &error,
+                            resolved_out_of_band,
+                        );
                     }
                 }
             }
             // Egress is charged before settlement: a response larger than the
-            // remaining grant never leaves the kernel.
+            // remaining grant never leaves the kernel. The value's bytes
+            // are charged here, before any shape, depth or redaction
+            // refusal (R2-R08B-09 review rework 2, F1): the peer moved
+            // them whether or not the kernel delivers the value, so a
+            // refusal decided after the provider ran must not discard
+            // the count. A promise resolved out of band keeps the value
+            // exempt (round 3, F4): only the dropped bytes above are
+            // charged on that path. A failed charge refuses the value;
+            // phase 3 counts the exhaustion unless the promise already
+            // settled out of band.
+            let value_size = match &outcome {
+                Ok(value) => Some(value.wire_size()),
+                Err(_) => None,
+            };
+            if let Some(size) = value_size {
+                if !resolved_out_of_band {
+                    if let Err(error) = self.charge_egress(&job, size, EgressCharge::Value) {
+                        outcome = Err(error.clone());
+                        self.note_failed_egress_charge(
+                            &job,
+                            &outcome,
+                            &error,
+                            resolved_out_of_band,
+                        );
+                    }
+                }
+            }
             let outcome = match outcome {
                 Ok(value) => match shape_refusal(&value, &effective_budget) {
                     Some(error) => Err(error),
@@ -8897,25 +9074,14 @@ impl Agent {
                             });
                         match checked {
                             Err(error) => Err(error),
-                            Ok(value) => {
-                                // A resolve that won the race already delivered its
-                                // value; charging this one would bill twice for a
-                                // value the caller never sees (round 3, F4).
-                                if resolved_out_of_band {
-                                    Ok(value)
-                                } else {
-                                    // The meter bounds what the peer actually
-                                    // moved (R2-R08B-09): the dropped bytes
-                                    // were charged above, on every exit, so
-                                    // the egress gate charges only the
-                                    // returned value here. Charging them again
-                                    // would bill the same wire bytes twice.
-                                    match self.charge_egress(&job, value.wire_size()) {
-                                        Ok(()) => Ok(value),
-                                        Err(error) => Err(error),
-                                    }
-                                }
-                            }
+                            // The value was already charged before the
+                            // shape, depth and redaction gates above
+                            // (R2-R08B-09 review rework 2, F1): charging
+                            // it again here would bill the same wire bytes
+                            // twice. A resolve that won the race already
+                            // delivered its value, so this one was exempt
+                            // from that charge (round 3, F4).
+                            Ok(value) => Ok(value),
                         }
                     }
                 },
@@ -10972,6 +11138,18 @@ fn reclaim_dead_idempotency_claims(kernel: &mut Kernel) {
 /// rest of the chain still bounds the call, so `None` means "charge the rest".
 /// A capability that still has a record but no meter is a broken invariant, and
 /// skipping its charge would hand it an unbounded grant, so that fails closed.
+/// Mark a lane byte-exhausted: its remaining grant cannot hold a response,
+/// so no further provider run may be admitted on it.
+///
+/// Set on every `BudgetExceeded` failure of an egress charge (R2-R08B-09
+/// review rework 2, F2). Sticky by design: lane budgets only narrow, so
+/// the flag never needs clearing.
+fn mark_lane_byte_exhausted(kernel: &mut Kernel, lane: LaneId) {
+    if let Some(record) = kernel.lanes.get_mut(&lane) {
+        record.byte_exhausted = true;
+    }
+}
+
 fn meter_for(kernel: &Kernel, id: CapId) -> Result<Option<&BudgetMeter>> {
     match kernel.meters.get(&id) {
         Some(meter) => Ok(Some(meter)),

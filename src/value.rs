@@ -668,7 +668,13 @@ pub enum Response {
     /// kernel charges `dropped_bytes` to the meter alongside the value, on
     /// every exit -- including a refusal after the provider ran
     /// (R2-R08B-09 review rework 1, F1/F2). A provider that returns plain
-    /// `Value` reports zero dropped bytes.
+    /// `Value` reports zero dropped bytes. The value's own bytes are
+    /// charged before any shape, depth or redaction refusal, so a refused
+    /// value is charged too (review rework 2, F1); a failed charge counts
+    /// the exhaustion, and sticks the lane when the charge kind calls for
+    /// it -- always for dropped bytes, only on cumulative exhaustion for
+    /// a value -- refusing later calls before the provider runs (review
+    /// rework 2, F2; round 31, F1 for the value exception).
     Counted {
         /// The returned value.
         value: Value,

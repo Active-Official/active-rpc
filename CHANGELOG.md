@@ -22,6 +22,18 @@ capability's whole cumulative budget (`Budget.max_bytes` is both the
 per-call grant and the cumulative ceiling); see `docs/spec/wire.md`
 for the sizing guidance.
 
+Review rework 2 (R2-R08B-09): the value's own bytes are now charged
+before any shape, depth or redaction refusal, so a refused value is
+charged too -- including a value the invoke arm refused at the wall or
+depth ceiling. A failed egress charge is counted (`budget_exhaustions`
+/ `BudgetExhausted`) and sticks the lane, so later calls are refused in
+prepare before the provider runs; a failed dropped charge always
+sticks, while a failed value charge sticks only when the meter is
+cumulatively exhausted -- a reply larger than the grant's whole
+ceiling is a per-call refusal, not exhaustion (round 31, F1). The
+handshake refuses past 2 MiB of skipped frames (it has no meter to
+charge yet).
+
 Observability schema v2 (`active-rpc/observability/2`, RPC-46): the
 call-lifecycle events (`call.queued`, `call.refused`, `job.completed`) carry
 the bounded method label, and `call.queued` carries the charged `args_bytes`,

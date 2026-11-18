@@ -661,6 +661,16 @@ pub const MAX_MCP_QUEUED_LINES: usize = 8;
 /// buffering an unbounded line.
 pub const MAX_MCP_LINE_BYTES: usize = 1 << 20;
 
+/// Skipped-frame bytes one handshake may read before it is refused.
+///
+/// The handshake runs before any lane exists, so its skipped frames have
+/// no meter to charge (R2-R08B-09 review rework 2, F3). The bound is the
+/// refusal instead: two full 1 MiB lines of notifications, and no more.
+/// A spec-compliant server sends at most a couple of small progress
+/// frames during `initialize`/`tools/list`; a hostile one that streams
+/// 1 MiB frames is cut off after the third.
+pub const MAX_HANDSHAKE_DROPPED_BYTES: u64 = 2 * MAX_MCP_LINE_BYTES as u64;
+
 /// How many notification frames one request may skip before the session is
 /// poisoned.
 ///
@@ -1714,8 +1724,14 @@ impl<T: McpTransport> McpSession<T> {
             after_send: false,
         };
         // The handshake runs before any lane exists, so bytes skipped here
-        // have no meter to charge (R2-R08B-09). Capping the handshake's
-        // skipped bytes is review F5, filed as a follow-up.
+        // have no meter to charge. They are bounded instead: past
+        // `MAX_HANDSHAKE_DROPPED_BYTES` of skipped frames the handshake is
+        // refused (R2-R08B-09 review rework 2, F3). The count accumulates
+        // across both calls below (the out-parameter is additive; the
+        // caller initializes it), so the bound covers the whole handshake.
+        // TODO(CHECKLIST R2-R08B-09): charge the handshake's skipped
+        // bytes to a session-level meter once one exists; until then up to
+        // the bound can be read uncharged.
         let mut handshake_dropped = 0u64;
         let (initialize, _) = session.request_within(
             "initialize",
@@ -1727,6 +1743,7 @@ impl<T: McpTransport> McpSession<T> {
             deadline,
             None,
             &mut handshake_dropped,
+            Some(MAX_HANDSHAKE_DROPPED_BYTES),
         )?;
         if let Some(error) = initialize.get("error") {
             // Keep the server's numeric code, as `tools/list` does: a retry or
@@ -1767,6 +1784,7 @@ impl<T: McpTransport> McpSession<T> {
             deadline,
             None,
             &mut handshake_dropped,
+            Some(MAX_HANDSHAKE_DROPPED_BYTES),
         )?;
         if let Some(error) = list.get("error") {
             // A failed list was reported as a missing array and the server's
@@ -1881,13 +1899,17 @@ impl<T: McpTransport> McpSession<T> {
         deadline: Option<std::time::Instant>,
         grant: Option<usize>,
         dropped_out: &mut u64,
+        dropped_cap: Option<u64>,
     ) -> Result<(Json, usize)> {
         // Skipped-frame bytes for the caller to charge on every exit
         // (R2-R08B-09 review rework 1, F1): the count is reported through
         // this out-parameter because an error exit has no tuple to carry
         // it in. Zero until a frame is skipped; the answer line's length
-        // returns in the `Ok` tuple instead (see below).
-        *dropped_out = 0;
+        // returns in the `Ok` tuple instead (see below). The parameter is
+        // additive: the caller initializes it, and this function never
+        // resets it, so one accumulator can cover a whole handshake
+        // (R2-R08B-09 review rework 2, F3). `dropped_cap`, when set,
+        // bounds the skipped frames for this call (the handshake bound).
         if self.poisoned {
             return Err(Error::Provider {
                 code: "mcp/desync".to_string(),
@@ -2205,6 +2227,19 @@ impl<T: McpTransport> McpSession<T> {
                     // and never passes it (round 41, F1).
                     spent = spent.saturating_add(line.len());
                     *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
+                    // The handshake has no grant and no meter, so its
+                    // skipped frames are bounded here instead (R2-R08B-09
+                    // review rework 2, F3): past the cap the session is
+                    // poisoned and the call is refused, before the next
+                    // frame is read. Only the notification arm continues
+                    // the loop, so this is the one place the bound is
+                    // needed; every faulting line returns at once.
+                    if let Some(cap) = dropped_cap {
+                        if *dropped_out > cap {
+                            self.poisoned = true;
+                            return Err(Error::BudgetExceeded("byte"));
+                        }
+                    }
                     skipped += 1;
                     if skipped > MAX_MCP_NOTIFICATIONS {
                         self.poisoned = true;
@@ -2476,6 +2511,7 @@ impl<T: McpTransport> Provider for McpSession<T> {
             Some(deadline),
             Some(max_line),
             &mut dropped,
+            None,
         ) {
             Ok((response, answer_line_len)) => (response, answer_line_len),
             // The request left, so the peer may have run the tool: the class

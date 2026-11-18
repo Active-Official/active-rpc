@@ -380,3 +380,32 @@ the prompt-injection count stays at NINE.
 Verification: five-leg gate 6799 passed / 0 failed (native-all 1894,
 native-nodft 1471, native-invariant 2, docker-all 1905, docker-default 1527);
 clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
+
+## Round 2 audit — R2-R08B-09 review rework 2 (2026-11-18)
+
+Review of `fc067c7` (DeepSeek/max, landed 11:15:58 CST 2026-11-18, exit 0,
+read-only, static-only; 81 lines / 8,645 B, file
+`f1-r2r08b09-rework1-review.txt` in the segment-320 gate folder): NOT
+CLEAN — 2 HIGH / 1 MEDIUM / 4 LOW, all genuine; F1–F3 fixed in-round
+(fix record `records/F1-RPC/R2-R08B-09.md` §10; the commit hash is filled
+in by a later round, per the REVIEWS.md pattern); F4–F7 LOWs filed in
+FIX-REGISTRY-F1-RPC.md, not fixed in-round. No injection block in this
+review — the prompt-injection count stays at NINE.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| The value's bytes are uncharged on any kernel refusal after the provider ran (adapters report only `line_extra` / head; the egress gate runs inside `Ok(value)` after shape/depth/redaction) | high | fixed: the delivered value's `wire_size()` is charged before any shape, depth or redaction refusal (kernel.rs dispatch); a wall/depth-refused value is stashed and charged; the separate charge at the old gate is removed; 3 new tests (MCP no-flood shape, HTTP 200 shape, depth stash) |
+| A failed dropped charge is swallowed and non-sticky (meter freezes just below the ceiling; later calls keep moving max_bytes) | high | fixed: `EgressCharge` kind (Dropped vs Value); a failed dropped charge always sticks the lane (`byte_exhausted`, checked in prepare before invoke) and is counted (`note_failed_egress_charge` / `BudgetExhausted`); a failed value charge sticks only on cumulative exhaustion; 2 new tests pin the kinded rule; the flood tests' sticky assertions corrected |
+| Handshake skipped frames are uncharged and the accumulator is dead (`*dropped_out = 0` reset; `handshake_dropped` never read) | medium | fixed: handshake bound `MAX_HANDSHAKE_DROPPED_BYTES = 2 * MAX_MCP_LINE_BYTES`; `dropped_out` is additive (the reset removed); TODO(CHECKLIST R2-R08B-09) marker; 1 new test (16 x 1 MiB notifications refused) |
+
+First gate attempt failed the standing round-31 test
+`a_mutating_patch_refused_on_egress_reports_the_write` (a failed value
+charge stuck the lane unconditionally, so the follow-up `content_hash`
+was refused before invoke): the F2 flag rule was refined to the kinded
+form above and the gate re-run green. See the fix record §10 for the
+probe that isolated it (a dropped charge of the full 8,935-byte answer
+line, not the value charge) and the grant-window test design.
+
+Verification: five-leg gate 6845 passed / 0 failed (native-all 1906,
+native-nodft 1482, native-invariant 2, docker-all 1917, docker-default 1538);
+clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).

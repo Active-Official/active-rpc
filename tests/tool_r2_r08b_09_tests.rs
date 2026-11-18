@@ -43,9 +43,38 @@
 //! Cross-platform: the MCP half uses an in-process fake transport and the
 //! HTTP half uses a loopback TCP server; both run on Windows native and
 //! Linux Docker.
+//!
+//! Rework 2 (review of `fc067c7`, NOT CLEAN — 2 HIGH / 1 MEDIUM): F1 —
+//! the value's own bytes were uncharged on every kernel refusal after
+//! the provider ran, so a shape-refused 2,000-item answer moved ~18 KiB
+//! for a meter charge of 0; dispatch now charges `value.wire_size()`
+//! before any shape, depth or redaction refusal, including a value the
+//! invoke arm refused at the wall/depth ceilings. F2 — a failed dropped
+//! charge was swallowed and non-sticky, so later calls kept moving
+//! `max_bytes` each; the failure is now counted (`budget_exhaustions` /
+//! `BudgetExhausted`) and sticks the lane (`Lane::byte_exhausted`),
+//! refused in prepare before the provider runs. The stick is kinded:
+//! a failed dropped charge always sticks, while a failed value charge
+//! sticks only on cumulative exhaustion — a reply larger than the
+//! grant's whole ceiling is a per-call refusal, not exhaustion (round
+//! 31, F1: the first gate run failed that standing test, which this
+//! refinement fixes). F3 — the handshake's
+//! skipped frames were uncharged and unbounded (the accumulator was
+//! reset by the second call and never read); `request_within` no longer
+//! resets it, and the handshake refuses past 2 MiB of skipped frames.
+//! The old second-call comments that said the peer "moved bytes for
+//! free" were wrong — the transport moves the bytes on every call the
+//! provider runs; only the meter stopped — and are corrected here, with
+//! a third call in each flood test proving the sticky refusal. 18 tests
+//! total (12 + 6 new: the two F1 shape tests, the F1 depth-stash test,
+//! the F3 handshake test, and the two refined-F2 stick-rule tests).
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use active_rpc::budget::Budget;
 use active_rpc::cap::CapAttrs;
@@ -61,13 +90,35 @@ use serde_json::{json, Value as Json};
 /// result, `result_items` answers with a wide `result.items` array, and
 /// `answer_pad` adds an ignored top-level member of that many bytes to the
 /// answer line.
+/// Rework 2 (refined F2): `first_result_items` answers wide only on the
+/// first tools/call, so a test can follow an oversize refusal with a
+/// small call on the same lane.
 struct FakeTransport {
     queue: VecDeque<String>,
     notify_count: usize,
     notify_bytes: usize,
     error_code: Option<i64>,
     result_items: Option<usize>,
+    /// Wide `result.items` count for the FIRST tools/call answer only;
+    /// later calls use `result_items` (or the small default). For the
+    /// oversize-value test: the first answer is wide, the follow-up is
+    /// small, on the same lane and capability.
+    first_result_items: Option<usize>,
+    /// tools/call frames served so far, counted from 1: the first call
+    /// is the one `first_result_items` applies to.
+    tools_calls: usize,
     answer_pad: usize,
+    /// Notifications emitted before the `initialize` answer, for the
+    /// handshake-flood test (rework 2, F3): a hostile server can push
+    /// skipped frames before any capability exists.
+    hs_notify_count: usize,
+    hs_notify_bytes: usize,
+    /// Counts `tools/call` frames the transport sent, so a test can prove
+    /// a sticky refusal never reached the provider (rework 2, F2).
+    call_counter: Option<Arc<AtomicUsize>>,
+    /// Counts frames the transport handed out, so a test can prove a
+    /// handshake flood was refused early rather than read whole (rework 2, F3).
+    recv_counter: Option<Arc<AtomicUsize>>,
 }
 
 impl FakeTransport {
@@ -78,7 +129,13 @@ impl FakeTransport {
             notify_bytes,
             error_code: None,
             result_items: None,
+            first_result_items: None,
+            tools_calls: 0,
             answer_pad: 0,
+            hs_notify_count: 0,
+            hs_notify_bytes: 0,
+            call_counter: None,
+            recv_counter: None,
         }
     }
 
@@ -92,8 +149,29 @@ impl FakeTransport {
         self
     }
 
+    fn with_first_call_items(mut self, count: usize) -> Self {
+        self.first_result_items = Some(count);
+        self
+    }
+
     fn with_answer_pad(mut self, pad: usize) -> Self {
         self.answer_pad = pad;
+        self
+    }
+
+    fn with_handshake_notifications(mut self, count: usize, bytes: usize) -> Self {
+        self.hs_notify_count = count;
+        self.hs_notify_bytes = bytes;
+        self
+    }
+
+    fn with_call_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.call_counter = Some(counter);
+        self
+    }
+
+    fn with_recv_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.recv_counter = Some(counter);
         self
     }
 }
@@ -109,15 +187,28 @@ impl McpTransport for FakeTransport {
         };
         let method = request.get("method").and_then(Json::as_str).unwrap_or("");
         match method {
-            "initialize" => self.queue.push_back(
-                json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"fake"}}})
-                    .to_string(),
-            ),
+            "initialize" => {
+                let pad = "x".repeat(self.hs_notify_bytes.saturating_sub(96));
+                for _ in 0..self.hs_notify_count {
+                    self.queue.push_back(
+                        json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1,"pad":pad}})
+                            .to_string(),
+                    );
+                }
+                self.queue.push_back(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"fake"}}})
+                        .to_string(),
+                );
+            }
             "tools/list" => self.queue.push_back(
                 json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"echo","description":"fake echo"}]}})
                     .to_string(),
             ),
             "tools/call" => {
+                self.tools_calls += 1;
+                if let Some(counter) = &self.call_counter {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
                 let pad = "x".repeat(self.notify_bytes.saturating_sub(96));
                 for _ in 0..self.notify_count {
                     self.queue.push_back(
@@ -130,7 +221,11 @@ impl McpTransport for FakeTransport {
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":"fake error"}})
                             .to_string(),
                     );
-                } else if let Some(count) = self.result_items {
+                } else if let Some(count) = if self.tools_calls == 1 {
+                    self.first_result_items.or(self.result_items)
+                } else {
+                    self.result_items
+                } {
                     let items: Vec<Json> = (0..count).map(|n| json!(n)).collect();
                     self.queue.push_back(
                         json!({"jsonrpc":"2.0","id":id,"result":{"items":items}}).to_string(),
@@ -153,6 +248,9 @@ impl McpTransport for FakeTransport {
 
     fn recv_line(&mut self) -> active_rpc::Result<String> {
         use active_rpc::error::Error;
+        if let Some(counter) = &self.recv_counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
         self.queue.pop_front().ok_or(Error::Provider {
             code: "mcp/no-response".to_string(),
         })
@@ -218,12 +316,17 @@ fn header_flood_head_len() -> usize {
 /// Loopback HTTP server whose 404 answers carry ~60 KiB of headers and a
 /// 2-byte body, on every request. The head is the same shape as the 200
 /// flood's, with the 404 status line. Rework 1 (F1): the refusal path.
-fn spawn_404_flood_server() -> std::net::SocketAddr {
+/// The second element counts accepted connections, so a test can prove a
+/// sticky refusal never reached the server (rework 2, F2).
+fn spawn_404_flood_server_counted() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_in = Arc::clone(&accepted);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            accepted_in.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf);
@@ -238,7 +341,7 @@ fn spawn_404_flood_server() -> std::net::SocketAddr {
             });
         }
     });
-    addr
+    (addr, accepted)
 }
 
 /// The head the 404 flood server sends, byte for byte.
@@ -285,6 +388,39 @@ fn spawn_http_server() -> std::net::SocketAddr {
     addr
 }
 
+/// Loopback HTTP server whose `/ok` 200 answers carry a 2,000-element JSON
+/// array body (~9 KiB), on every request. Rework 2 (F1): the body trips
+/// `max_array_len` at the kernel's shape gate, so the meter must hold the
+/// body's wire size even though the value is refused.
+fn spawn_http_shape_server() -> std::net::SocketAddr {
+    let body = format!(
+        "[{}]",
+        (0..2000)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(response.as_bytes());
+            });
+        }
+    });
+    addr
+}
+
 fn lane_budget() -> Budget {
     Budget {
         max_bytes: 1 << 20,
@@ -297,7 +433,8 @@ fn lane_budget() -> Budget {
 fn mcp_skipped_notifications_are_charged_to_the_cumulative_meter() {
     // 15 notifications x ~60 KiB = ~900 KiB of wire per call, under the
     // 1 MiB per-call grant, with a tiny answer — the audit's shape.
-    let transport = FakeTransport::new(15, 60_000);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(15, 60_000).with_call_counter(Arc::clone(&calls));
     let session = McpSession::handshake(transport).expect("handshake");
     let policy = session.policy();
     let agent = Agent::with_secret([0x42; 32]);
@@ -327,13 +464,16 @@ fn mcp_skipped_notifications_are_charged_to_the_cumulative_meter() {
         after_first >= 850_000,
         "the first call must charge its skipped notifications, not just args+answer: {after_first}"
     );
-    // The second call would take the lane past its 1 MiB ceiling, so the
-    // lane refuses it instead of moving another ~900 KiB for free. The
+    // The second call would take the lane past its 1 MiB ceiling. The
     // refusal happens after `invoke` succeeded, so the kernel reports it
     // as a withheld reply — the tool ran, and a retryable budget class
     // would invite a second, non-idempotent write (round 31, F1). The
-    // proof it is a budget refusal is the call failing at all plus the
-    // meter holding the first call's charge below.
+    // provider still ran on this call and the peer still moved ~900 KiB
+    // on the wire; only the meter stops moving, because the failed egress
+    // charge records the exhaustion and sticks the lane (rework 2, F2).
+    // The proof it is a budget refusal is the call failing at all plus
+    // the meter holding the first call's charge below — and the third
+    // call below, which never reaches the provider at all.
     let p = agent
         .call(
             lane,
@@ -359,6 +499,28 @@ fn mcp_skipped_notifications_are_charged_to_the_cumulative_meter() {
         lane_state.bytes
     );
     assert!(lane_state.bytes <= lane_state.budget.max_bytes);
+    // Rework 2 (F2): the failed egress charge stuck the lane, so the
+    // third call is refused in prepare, before the provider runs: the
+    // transport sees no third `tools/call`, and the error is the budget
+    // refusal itself, not a withheld reply.
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p
+        .value()
+        .expect_err("third call must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the sticky refusal must never reach the provider"
+    );
 }
 
 #[test]
@@ -577,10 +739,12 @@ fn http_404_flood_head_is_charged_on_the_refusal_path() {
     // Rework 1 (F1): a 404 with a ~60 KiB head must charge the head -- the
     // head moved on every call, so the meter must hold it even though the
     // status refuses the call. Pre-fix all 20 calls returned `http/404`
-    // with the meter near zero; post-fix the lane fills after ~17 calls
-    // and the rest still return `http/404` (the original error survives a
-    // failed charge) without moving the meter further.
-    let addr = spawn_404_flood_server();
+    // with the meter near zero; post-fix the lane fills after ~17 calls.
+    // The call whose head no longer fits still returns `http/404` (the
+    // original error survives its failed charge), and every later call is
+    // refused in prepare with `rpc/budget-exceeded`, before the server is
+    // touched (rework 2, F2).
+    let (addr, accepted) = spawn_404_flood_server_counted();
     let tool = HttpTool::new(format!("http://{addr}"), &[("GET", "/ok")]);
     let policy = tool.policy();
     let agent = Agent::with_secret([0x42; 32]);
@@ -593,6 +757,14 @@ fn http_404_flood_head_is_charged_on_the_refusal_path() {
             CapAttrs::new(&["get"]).with_tool_policy(policy),
         )
         .expect("mint");
+    // Rework 2 (F2): the first ~17 calls return `http/404` with their head
+    // charged; the call whose head no longer fits still returns `http/404`
+    // (the original error survives its failed charge); every later call is
+    // refused in prepare with `rpc/budget-exceeded`, before the server is
+    // touched. A call that returns the budget error must never be followed
+    // by an `http/404` again: the lane stays stuck.
+    let mut http_404s = 0usize;
+    let mut sticky = false;
     for n in 0..20 {
         let p = agent
             .call(
@@ -604,12 +776,28 @@ fn http_404_flood_head_is_charged_on_the_refusal_path() {
             .expect("queue");
         agent.run();
         let err = p.value().expect_err("every 404 flood call must be refused");
-        assert_eq!(
-            err.provider_code(),
-            Some("http/404"),
-            "call {n} must keep its status: {err:?}"
-        );
+        if err.code() == "rpc/budget-exceeded" {
+            sticky = true;
+        } else {
+            assert_eq!(
+                err.provider_code(),
+                Some("http/404"),
+                "call {n} must keep its status: {err:?}"
+            );
+            assert!(
+                !sticky,
+                "call {n} returned http/404 after the lane stuck: {err:?}"
+            );
+            http_404s += 1;
+        }
     }
+    assert!(
+        http_404s >= 17,
+        "the first calls must run and charge their heads: {http_404s}"
+    );
+    assert!(sticky, "the lane must stick before the 20 calls run out");
+    let accepted_after_twenty = accepted.load(Ordering::SeqCst);
+    println!("R2-R08B-09 HTTP 404 flood: {http_404s} http/404s, accepted={accepted_after_twenty}");
     let after_twenty = agent.lane(lane).expect("lane").bytes;
     println!("R2-R08B-09 HTTP 404 flood: lane.bytes after 20 calls = {after_twenty}");
     assert!(
@@ -622,9 +810,10 @@ fn http_404_flood_head_is_charged_on_the_refusal_path() {
         head_404_len()
     );
     assert!(after_twenty <= lane_budget().max_bytes);
-    // The 21st call returns the same status and charges nothing at egress:
-    // the meter already holds the heads, and only the small queue charge
-    // lands.
+    // Rework 2 (F2): the 21st call is refused in prepare, before the
+    // server is touched: the meter already holds the heads, only the
+    // small queue charge lands, and the error is the budget refusal, not
+    // the status the server would have answered.
     let p = agent
         .call(
             lane,
@@ -635,7 +824,12 @@ fn http_404_flood_head_is_charged_on_the_refusal_path() {
         .expect("queue");
     agent.run();
     let err = p.value().expect_err("21st call must be refused");
-    assert_eq!(err.provider_code(), Some("http/404"));
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        accepted_after_twenty,
+        "the sticky refusal must never reach the server"
+    );
     let lane_state = agent.lane(lane).expect("lane");
     assert!(
         lane_state.bytes - after_twenty < 100,
@@ -649,9 +843,14 @@ fn mcp_notification_flood_with_json_rpc_error_is_charged() {
     // Rework 1 (F1): a notification flood followed by a JSON-RPC error
     // must charge the flood -- the frames moved even though the answer
     // faults. Pre-fix 20 such calls moved ~18 MiB with `lane.bytes =
-    // 160`; post-fix the first call charges its ~900 KiB and the second
-    // returns the same error without moving the meter.
-    let transport = FakeTransport::new(15, 60_000).with_error_code(-32000);
+    // 160`; post-fix the first call charges its ~900 KiB. The second
+    // still runs the provider and moves ~900 KiB on the wire, but its
+    // failed charge records the exhaustion and sticks the lane (rework 2,
+    // F2), so the meter does not move.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(15, 60_000)
+        .with_error_code(-32000)
+        .with_call_counter(Arc::clone(&calls));
     let session = McpSession::handshake(transport).expect("handshake");
     let policy = session.policy();
     let agent = Agent::with_secret([0x42; 32]);
@@ -699,6 +898,35 @@ fn mcp_notification_flood_with_json_rpc_error_is_charged() {
         lane_state.bytes
     );
     assert!(lane_state.bytes <= lane_state.budget.max_bytes);
+    // Rework 2 (F2a): the failed dropped charge is counted, not swallowed:
+    // exactly one exhaustion for the second call's failed charge (the
+    // first call's charge succeeded, and the provider error itself counts
+    // nothing).
+    assert_eq!(
+        agent.metrics().budget_exhaustions,
+        1,
+        "the failed dropped charge must be counted"
+    );
+    // Rework 2 (F2b): the lane is stuck, so the third call is refused in
+    // prepare with the budget error, and the provider never runs.
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p
+        .value()
+        .expect_err("third call must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the sticky refusal must never reach the provider"
+    );
 }
 
 #[test]
@@ -707,12 +935,18 @@ fn mcp_notification_flood_with_shape_refused_result_is_charged() {
     // `result` must charge the flood -- the frames moved even though the
     // value is refused at the kernel's shape gate. Pre-fix 5 such calls
     // moved ~4.5 MiB with `lane.bytes = 40`; post-fix the first call
-    // charges its ~900 KiB and the second returns the same withheld
-    // reply without moving the meter. The 2,000-wide `result.items`
+    // charges its ~900 KiB plus the refused value's bytes (rework 2, F1)
+    // and the second returns the same withheld reply without moving the
+    // meter -- but the provider still ran and moved ~900 KiB on the wire
+    // for it; the failed charge is what sticks the lane (rework 2, F2).
+    // The 2,000-wide `result.items`
     // needs a 1,024 array ceiling; it is set on the lane and the cap with
     // the generous wall of `lane_budget()` rather than `Budget::strict()`
     // (100 ms), so a loaded machine cannot time the call out instead.
-    let transport = FakeTransport::new(15, 60_000).with_result_items(2_000);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(15, 60_000)
+        .with_result_items(2_000)
+        .with_call_counter(Arc::clone(&calls));
     let session = McpSession::handshake(transport).expect("handshake");
     let policy = session.policy();
     let agent = Agent::with_secret([0x42; 32]);
@@ -766,6 +1000,26 @@ fn mcp_notification_flood_with_shape_refused_result_is_charged() {
         lane_state.bytes
     );
     assert!(lane_state.bytes <= lane_state.budget.max_bytes);
+    // Rework 2 (F2): the failed egress charge stuck the lane, so the
+    // third call is refused in prepare, before the provider runs.
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p
+        .value()
+        .expect_err("third call must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the sticky refusal must never reach the provider"
+    );
 }
 
 #[test]
@@ -844,7 +1098,8 @@ fn one_flood_call_burns_the_shared_capability_budget() {
     // identical call is refused. (A minimal next call would still fit in
     // the leftover headroom -- the refusal bites on the next call that
     // moves real bytes.)
-    let transport = FakeTransport::new(15, 60_000);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(15, 60_000).with_call_counter(Arc::clone(&calls));
     let session = McpSession::handshake(transport).expect("handshake");
     let policy = session.policy();
     let agent = Agent::with_secret([0x42; 32]);
@@ -892,5 +1147,397 @@ fn one_flood_call_burns_the_shared_capability_budget() {
         lane_state.bytes - after_first < 100,
         "the refused call must charge no egress: {} vs {after_first}",
         lane_state.bytes
+    );
+    // Rework 2 (F2): the failed egress charge stuck the lane, so the
+    // third call is refused in prepare, before the provider runs.
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p
+        .value()
+        .expect_err("third call must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the sticky refusal must never reach the provider"
+    );
+}
+
+#[test]
+fn mcp_shape_refused_value_is_charged_without_notification_flood() {
+    // Rework 2 (F1): the review's exploit shape, without the notification
+    // flood — a 2,000-item answer under a 1,024 array ceiling. Pre-fix the
+    // meter charged 0 for the refused value (the adapter reports
+    // `line_extra = 0`: a JSON int is 2–5 bytes but `Value::Int` is 9, so
+    // the canonical size exceeds the line and `saturating_sub` yields 0,
+    // and the egress gate only charged values it delivered). Post-fix the
+    // value's bytes are charged before the shape refusal, so the meter
+    // holds the answer's wire size.
+    let transport = FakeTransport::new(0, 0).with_result_items(2_000);
+    let session = McpSession::handshake(transport).expect("handshake");
+    let policy = session.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(session)).expect("register");
+    let tight = Budget {
+        max_array_len: 1_024,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", tight).expect("lane");
+    let cap = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy)
+                .with_budget(tight),
+        )
+        .expect("mint");
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p.value().expect_err("the wide answer must be refused");
+    assert_eq!(err.provider_code(), Some("provider/reply-withheld"));
+    // The refused value is `{"items": [0..2000]}`: its wire size is what
+    // the meter must hold (plus only the small queue charge for the args).
+    let expected = Value::Map({
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "items".to_string(),
+            Value::List((0..2000).map(Value::Int).collect()),
+        );
+        map
+    })
+    .wire_size();
+    let lane_state = agent.lane(lane).expect("lane");
+    println!(
+        "R2-R08B-09 MCP shape-refused no-flood: lane.bytes={} expected>={expected}",
+        lane_state.bytes
+    );
+    assert!(
+        lane_state.bytes >= expected,
+        "the refused value must be charged: {} vs {expected}",
+        lane_state.bytes
+    );
+    assert!(
+        lane_state.bytes < expected + 1_000,
+        "nothing but the value and the small queue charge may land: {} vs {expected}",
+        lane_state.bytes
+    );
+}
+
+#[test]
+fn http_200_body_refused_at_shape_is_charged() {
+    // Rework 2 (F1): the HTTP half of the same hole — a 200 body that
+    // trips `max_array_len` charged only the head pre-fix, so the body's
+    // bytes moved for free. Post-fix the value's bytes are charged before
+    // the shape refusal, so the meter holds the body's wire size.
+    let addr = spawn_http_shape_server();
+    let tool = HttpTool::new(format!("http://{addr}"), &[("GET", "/ok")]);
+    let policy = tool.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(tool)).expect("register");
+    let tight = Budget {
+        max_array_len: 1_024,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", tight).expect("lane");
+    let cap = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["get"])
+                .with_tool_policy(policy)
+                .with_budget(tight),
+        )
+        .expect("mint");
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "get",
+            vec![Arg::Value(Value::Path("/ok".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p.value().expect_err("the wide body must be refused");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    // The refused value is the 2,000-element array itself: its wire size
+    // is what the meter must hold (plus the small head and queue charge).
+    let expected = Value::List((0..2000).map(Value::Int).collect()).wire_size();
+    let lane_state = agent.lane(lane).expect("lane");
+    println!(
+        "R2-R08B-09 HTTP shape-refused body: lane.bytes={} expected>={expected}",
+        lane_state.bytes
+    );
+    assert!(
+        lane_state.bytes >= expected,
+        "the refused body must be charged: {} vs {expected}",
+        lane_state.bytes
+    );
+    assert!(
+        lane_state.bytes < expected + 1_000,
+        "nothing but the body and the small head/queue charges may land: {} vs {expected}",
+        lane_state.bytes
+    );
+}
+
+#[test]
+fn mcp_handshake_notification_flood_is_refused() {
+    // Rework 2 (F3): a hostile server pushes 16 × ~1 MiB notifications
+    // during `initialize`, before any capability exists. Pre-fix the
+    // handshake read them all (the accumulator was reset by the
+    // `tools/list` call and never read, and there was no bound). Post-fix
+    // the handshake refuses past 2 MiB of skipped frames, after reading
+    // only the frames that crossed the bound — never the whole flood, and
+    // never the `initialize` answer behind it.
+    let read = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(0, 0)
+        .with_handshake_notifications(16, 1_000_000)
+        .with_recv_counter(Arc::clone(&read));
+    // One notification line must fit the static line ceiling, or the
+    // refusal would be the line cap instead of the handshake bound.
+    assert!(
+        notification_line_len(1_000_000) <= 1 << 20,
+        "the flood frames must be legal lines: {}",
+        notification_line_len(1_000_000)
+    );
+    // `McpSession` is not `Debug`, so `expect_err` cannot be used here.
+    let err = match McpSession::handshake(transport) {
+        Ok(_) => panic!("the handshake flood must be refused"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    let read = read.load(Ordering::SeqCst);
+    println!("R2-R08B-09 MCP handshake flood: frames read={read}");
+    assert!(
+        read <= 4,
+        "the handshake must refuse early, not read the flood: {read} frames"
+    );
+}
+
+/// A provider that returns a value nested 65 deep (past `MAX_VALUE_DEPTH`
+/// = 64), immediately and with no sleep. Rework 2 (F1): the invoke arm
+/// refuses it at the depth ceiling, so the value never reaches the outer
+/// gates — the stash is what charges it.
+struct DeepValue;
+
+impl Provider for DeepValue {
+    fn name(&self) -> &'static str {
+        "deep-value"
+    }
+    fn methods(&self) -> Vec<String> {
+        vec!["deep".into()]
+    }
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        let mut value = Value::Int(1);
+        for _ in 0..65 {
+            value = Value::List(vec![value]);
+        }
+        Ok(Response::Value(value))
+    }
+}
+
+#[test]
+fn depth_refused_value_is_charged() {
+    // Rework 2 (F1): a value the invoke arm refuses at the depth ceiling
+    // still moved — the provider returned it, so its bytes must be
+    // charged even though no value is delivered and the outer gates never
+    // see it. Pre-fix the meter charged only the small queue charge.
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(DeepValue)).expect("register");
+    let lane = agent.create_lane("p", lane_budget()).expect("lane");
+    let cap = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["deep"]).with_budget(lane_budget()),
+        )
+        .expect("mint");
+    let p = agent
+        .call(
+            lane,
+            &cap,
+            "deep",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = p.value().expect_err("the deep value must be refused");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    let mut expected = Value::Int(1);
+    for _ in 0..65 {
+        expected = Value::List(vec![expected]);
+    }
+    let expected = expected.wire_size();
+    let lane_state = agent.lane(lane).expect("lane");
+    println!(
+        "R2-R08B-09 depth-refused value: lane.bytes={} expected>={expected}",
+        lane_state.bytes
+    );
+    assert!(
+        lane_state.bytes >= expected,
+        "the depth-refused value must be charged: {} vs {expected}",
+        lane_state.bytes
+    );
+    assert!(
+        lane_state.bytes < expected + 1_000,
+        "nothing but the value and the small queue charge may land: {} vs {expected}",
+        lane_state.bytes
+    );
+}
+
+#[test]
+fn mcp_oversize_value_refusal_does_not_stick_the_lane() {
+    // Refined F2 (round 31, F1): the first gate run failed the standing
+    // `a_mutating_patch_refused_on_egress_reports_the_write` test — a
+    // failed value charge stuck the lane unconditionally, so the follow-up
+    // `content_hash` was refused before invoke. A reply larger than the
+    // grant's whole ceiling is a per-call refusal, not exhaustion: the
+    // meter is not drained, so the lane must stay usable for small calls.
+    // This is the MCP shape of that invariant: a 2,000-item answer whose
+    // JSON line is 8,935 bytes but whose canonical wire size is 18,020,
+    // under a 12,000-byte grant. The grant sits between the two on
+    // purpose: below the line length the adapter itself refuses the
+    // answer line (its `max_line` is the grant) and the kernel never
+    // sees a value to charge; above the wire size the value charge
+    // would succeed. At 12,000 the line passes the adapter and the
+    // kernel's value charge fails -- and must not stick the lane, so
+    // the small follow-up call on the same lane must succeed.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(0, 0)
+        .with_first_call_items(2_000)
+        .with_call_counter(Arc::clone(&calls));
+    let session = McpSession::handshake(transport).expect("handshake");
+    let policy = session.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(session)).expect("register");
+    let tiny = Budget {
+        max_bytes: 12_000,
+        max_array_len: 1_024,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", lane_budget()).expect("lane");
+    let cap = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy)
+                .with_budget(tiny),
+        )
+        .expect("mint");
+    let first = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = first.value().expect_err("the wide answer must be refused");
+    assert_eq!(err.provider_code(), Some("provider/reply-withheld"));
+    // The failed charge records nothing: only the small queue charge for
+    // the args may have landed.
+    let after_first = agent.lane(lane).expect("lane").bytes;
+    assert!(
+        after_first < 1_000,
+        "the refused value must not move the meter: {after_first}"
+    );
+    // The follow-up small call must reach the provider and succeed: the
+    // lane is not stuck.
+    let second = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let value = second.value().expect("the small follow-up must succeed");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "both calls must reach the provider"
+    );
+    println!("R2-R08B-09 MCP oversize-value no-stick: follow-up value={value:?}");
+}
+
+#[test]
+fn mcp_oversize_dropped_refusal_sticks_the_lane() {
+    // Refined F2, the dropped half: a failed dropped charge always sticks,
+    // even when the dropped bytes exceed the grant's whole ceiling. Wire
+    // bytes already moved and the meter records nothing for them; without
+    // the stick the next call would be admitted and move another flood for
+    // free. Here one call's 15 x ~4 KiB of skipped notifications (~60 KiB)
+    // dwarfs the 256-byte grant, so the second call must be refused before
+    // the provider runs.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(15, 4_000).with_call_counter(Arc::clone(&calls));
+    let session = McpSession::handshake(transport).expect("handshake");
+    let policy = session.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(session)).expect("register");
+    let tiny = Budget {
+        max_bytes: 256,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", lane_budget()).expect("lane");
+    let cap = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy)
+                .with_budget(tiny),
+        )
+        .expect("mint");
+    let first = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = first.value().expect_err("the flooded call must be refused");
+    assert_eq!(err.provider_code(), Some("provider/reply-withheld"));
+    // The second call must be refused in prepare, before invoke: the
+    // transport is never touched again.
+    let second = agent
+        .call(
+            lane,
+            &cap,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = second
+        .value()
+        .expect_err("second call must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the provider must run exactly once"
     );
 }

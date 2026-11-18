@@ -40,6 +40,17 @@ pub struct Lane {
     pub completed: u64,
     /// Bytes moved through this lane (calls and publishes).
     pub bytes: u64,
+    /// True once an egress charge failed for bytes: the lane's remaining
+    /// grant cannot hold a response, so any further provider run would
+    /// move a full grant for free. Set by `charge_egress_for` on a
+    /// `BudgetExceeded` failure -- always for a dropped charge, only on
+    /// cumulative exhaustion for a value charge (a reply larger than the
+    /// grant's whole ceiling is a per-call refusal, not exhaustion, and
+    /// does not stick: round 31, F1) -- and checked in dispatch prepare,
+    /// before `invoke` (R2-R08B-09 review rework 2, F2). Sticky: lane
+    /// budgets only narrow (`attenuate` refuses widening), so a stuck
+    /// lane never unsticks on its own.
+    pub byte_exhausted: bool,
     /// Channels this lane is subscribed to.
     ///
     /// The kernel gates every receive on this set: `Agent::recv` and
@@ -60,6 +71,7 @@ impl Lane {
             pending: 0,
             completed: 0,
             bytes: 0,
+            byte_exhausted: false,
             channels: BTreeSet::new(),
             closed: false,
         }
