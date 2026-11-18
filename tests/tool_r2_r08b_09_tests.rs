@@ -68,6 +68,19 @@
 //! a third call in each flood test proving the sticky refusal. 18 tests
 //! total (12 + 6 new: the two F1 shape tests, the F1 depth-stash test,
 //! the F3 handshake test, and the two refined-F2 stick-rule tests).
+//!
+//! Rework 3 (review of `7b70868`, NOT CLEAN — 1 MEDIUM): F1 — a failed
+//! egress charge against one capability's meter stuck the whole lane
+//! (`Lane::byte_exhausted`), so one narrow capability's cumulative
+//! exhaustion refused every later call on the lane, including unrelated
+//! capabilities and local providers. The exhaustion now marks the meter
+//! that refused (`BudgetMeter::byte_exhausted`), and prepare refuses
+//! only calls whose capability chain contains a stuck meter; the lane
+//! flag is reserved for a failure of the lane itself. Deliberate trade,
+//! documented on the lane flag: a lane-level cumulative failure still
+//! refuses affordable later replies — "a refused charge may refuse
+//! later calls on the same lane". 20 tests total (18 + 2 new: the two
+//! narrow-cap-still-runs tests below).
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -1540,4 +1553,228 @@ fn mcp_oversize_dropped_refusal_sticks_the_lane() {
         1,
         "the provider must run exactly once"
     );
+}
+
+#[test]
+fn mcp_narrow_cap_value_exhaustion_does_not_block_fresh_cap_on_same_lane() {
+    // Rework 3, F1, the value half: a failed value charge against one
+    // capability's meter used to stick the whole lane, so a hostile
+    // endpoint returning one reply over a narrow cap's budget refused
+    // every later call on the lane, permanently. The exhaustion now
+    // marks the meter that refused, and prepare refuses only calls whose
+    // chain contains a stuck meter. Numbers (probed): 66 items is a
+    // 614-byte reply; the queue charge for the `hi` argument is 8 bytes.
+    // Cap A (1,000 bytes) takes the 614-byte reply once (8 + 614 = 622),
+    // and the second identical reply fails cumulatively (622 + 8 + 614 =
+    // 1,244 > 1,000; 614 <= 1,000, so it sticks). A third call on A must
+    // then be refused in prepare, before invoke -- the provider never
+    // runs again, so no reply size could fit -- while a fresh cap B on
+    // the same lane, with the default 64 MiB grant, still runs.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(0, 0)
+        .with_result_items(66)
+        .with_call_counter(Arc::clone(&calls));
+    let session = McpSession::handshake(transport).expect("handshake");
+    let policy = session.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(session)).expect("register");
+    let narrow = Budget {
+        max_bytes: 1_000,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", lane_budget()).expect("lane");
+    let cap_a = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy.clone())
+                .with_budget(narrow),
+        )
+        .expect("mint A");
+    let cap_b = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"]).with_tool_policy(policy),
+        )
+        .expect("mint B");
+    let first = agent
+        .call(
+            lane,
+            &cap_a,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let value = first.value().expect("the first reply must fit");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the first call must reach the provider"
+    );
+    println!("R2-R08B-09 narrow-cap value: first reply={value:?}");
+    let second = agent
+        .call(
+            lane,
+            &cap_a,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = second
+        .value()
+        .expect_err("the second reply must be refused cumulatively");
+    assert_eq!(err.provider_code(), Some("provider/reply-withheld"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the second call must reach the provider"
+    );
+    // A is stuck now: refused in prepare, before invoke.
+    let third = agent
+        .call(
+            lane,
+            &cap_a,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = third
+        .value()
+        .expect_err("the stuck cap must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the stuck cap must not reach the provider again"
+    );
+    // B is unrelated: the same reply on the same lane must succeed.
+    let fourth = agent
+        .call(
+            lane,
+            &cap_b,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let value = fourth.value().expect("the fresh cap must still run");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the fresh cap must reach the provider"
+    );
+    println!("R2-R08B-09 narrow-cap value: fresh-cap reply={value:?}");
+}
+
+#[test]
+fn mcp_narrow_cap_dropped_exhaustion_does_not_block_fresh_cap_on_same_lane() {
+    // Rework 3, F1, the dropped half: the same lane-bricking, through a
+    // failed dropped charge. Cap A's 500-byte grant meets a flooded
+    // endpoint (15 x ~4 KiB notifications): the first ~4 KiB frame
+    // already exceeds the grant, the adapter refuses it as a budget
+    // failure, and the kernel's dropped charge of that frame fails --
+    // which used to stick the lane. A must stay stuck (refused in
+    // prepare, before invoke) while a fresh provider on the same lane
+    // still runs. B deliberately uses a FRESH provider, not the flooded
+    // session: a frame past the grant poisons the session by design
+    // (`request_within`, round 42 H-1), so the flooded session itself
+    // can serve nobody afterwards -- the kernel-level claim under test
+    // is that the LANE is not stuck, proven by the fresh provider
+    // running on it.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(15, 4_000).with_call_counter(Arc::clone(&calls));
+    let session = McpSession::handshake(transport).expect("handshake");
+    let policy = session.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(session)).expect("register");
+    let fresh_calls = Arc::new(AtomicUsize::new(0));
+    let fresh_transport = FakeTransport::new(0, 0).with_call_counter(Arc::clone(&fresh_calls));
+    let fresh_session = McpSession::handshake(fresh_transport).expect("handshake");
+    let fresh_policy = fresh_session.policy();
+    let fresh_provider = agent
+        .register(Box::new(fresh_session))
+        .expect("register fresh");
+    let narrow = Budget {
+        max_bytes: 500,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", lane_budget()).expect("lane");
+    let cap_a = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy.clone())
+                .with_budget(narrow),
+        )
+        .expect("mint A");
+    let cap_b = agent
+        .mint(
+            fresh_provider,
+            0,
+            CapAttrs::new(&["echo"]).with_tool_policy(fresh_policy),
+        )
+        .expect("mint B");
+    let first = agent
+        .call(
+            lane,
+            &cap_a,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = first.value().expect_err("the flooded call must be refused");
+    assert_eq!(err.provider_code(), Some("provider/reply-withheld"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the flooded call must reach the provider once"
+    );
+    // A is stuck now: refused in prepare, before invoke.
+    let second = agent
+        .call(
+            lane,
+            &cap_a,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = second
+        .value()
+        .expect_err("the stuck cap must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the stuck cap must not reach the provider again"
+    );
+    // B is a fresh provider on the same lane: it must still run.
+    let third = agent
+        .call(
+            lane,
+            &cap_b,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let value = third.value().expect("the fresh cap must still run");
+    assert_eq!(
+        fresh_calls.load(Ordering::SeqCst),
+        1,
+        "the fresh provider must run exactly once"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the flooded provider must not run again"
+    );
+    println!("R2-R08B-09 narrow-cap dropped: fresh-cap reply={value:?}");
 }

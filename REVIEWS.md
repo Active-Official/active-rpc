@@ -387,8 +387,7 @@ Review of `fc067c7` (DeepSeek/max, landed 11:15:58 CST 2026-11-18, exit 0,
 read-only, static-only; 81 lines / 8,645 B, file
 `f1-r2r08b09-rework1-review.txt` in the segment-320 gate folder): NOT
 CLEAN — 2 HIGH / 1 MEDIUM / 4 LOW, all genuine; F1–F3 fixed in-round
-(fix record `records/F1-RPC/R2-R08B-09.md` §10; the commit hash is filled
-in by a later round, per the REVIEWS.md pattern); F4–F7 LOWs filed in
+in commit `7b70868` (fix record `records/F1-RPC/R2-R08B-09.md` §10); F4–F7 LOWs filed in
 FIX-REGISTRY-F1-RPC.md, not fixed in-round. No injection block in this
 review — the prompt-injection count stays at NINE.
 
@@ -409,3 +408,33 @@ line, not the value charge) and the grant-window test design.
 Verification: five-leg gate 6845 passed / 0 failed (native-all 1906,
 native-nodft 1482, native-invariant 2, docker-all 1917, docker-default 1538);
 clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
+
+## Round 2 audit — R2-R08B-09 review rework 3 (2026-11-18)
+
+Review of `7b70868` (DeepSeek/max, landed 14:43:11 CST 2026-11-18, exit 0,
+read-only, static-only; 46 lines / 6,282 B, file
+`f1-r2r08b09-rework2-review.txt` in the segment-320 gate folder): NOT
+CLEAN — 1 MEDIUM / 6 LOW, F1 genuine and fixed in-round (fix record
+`records/F1-RPC/R2-R08B-09.md` §11; the commit hash is filled in by a
+later round, per the REVIEWS.md pattern); F2–F7 LOWs filed in
+FIX-REGISTRY-F1-RPC.md, not fixed in-round. No injection block in this
+review — the prompt-injection count stays at NINE.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| One capability's failed egress charge permanently bricks every capability on the lane (`mark_lane_byte_exhausted` sets a lane-wide bit when a capability meter refuses; prepare then refuses every job on the lane forever) | medium | fixed: the exhaustion now marks the meter that refused (`BudgetMeter::byte_exhausted`, set in `charge_egress_for` on the refusing meter, kinded rule unchanged) and prepare refuses only calls whose capability chain contains a stuck meter; `Lane::byte_exhausted` is reserved for a failure of the lane itself, and its doc records the deliberate trade — a refused charge may refuse later calls on the same lane; 2 new tests (narrow cap value-exhausted, narrow cap dropped-exhausted; the fresh cap / fresh provider on the same lane still runs) |
+
+The dropped test uses a fresh provider for the fresh cap, not the flooded
+session: a frame past the grant poisons the session by design
+(`request_within`, round 42 H-1), so the flooded session itself can serve
+nobody afterwards — the kernel-level claim is that the lane is not stuck,
+proven by the fresh provider running on it. The per-call value exception
+is intact: the standing round-31 test
+`a_mutating_patch_refused_on_egress_reports_the_write` passes in the
+targeted run and in all five legs.
+
+Verification: five-leg gate 6853 passed / 0 failed (native-all 1908,
+native-nodft 1484, native-invariant 2, docker-all 1919, docker-default 1540);
+clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only;
+per-file vs rework 2: kernel.rs 11 → 11, budget.rs 0 → 0, lane.rs 0 → 0,
+test file 18 → 20, the +2 one per new test in the pre-existing class).

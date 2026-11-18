@@ -156,6 +156,17 @@ pub struct BudgetMeter {
     budget: Budget,
     calls: u64,
     bytes: u64,
+    /// True once a failed egress charge stuck this meter: a dropped
+    /// charge always sticks, a value charge only on cumulative
+    /// exhaustion (a reply larger than the grant's whole ceiling is a
+    /// per-call refusal, not exhaustion). Sticky by design: budgets
+    /// only narrow, so a stuck meter never unsticks on its own. Set
+    /// by `charge_egress_for` on the meter that refused, and checked
+    /// in dispatch prepare, before `invoke` (R2-R08B-09 review
+    /// rework 3, F1): the exhaustion belongs to the capability whose
+    /// grant failed, not to the lane it happened to share -- an
+    /// unrelated capability on the same lane must still run.
+    byte_exhausted: bool,
 }
 
 impl BudgetMeter {
@@ -165,7 +176,19 @@ impl BudgetMeter {
             budget,
             calls: 0,
             bytes: 0,
+            byte_exhausted: false,
         }
+    }
+
+    /// True once a failed egress charge stuck this meter.
+    pub fn is_byte_exhausted(&self) -> bool {
+        self.byte_exhausted
+    }
+
+    /// Mark this meter byte-exhausted: no further provider run may be
+    /// admitted on the capability this meter bounds.
+    pub fn mark_byte_exhausted(&mut self) {
+        self.byte_exhausted = true;
     }
 
     /// The ceiling this meter enforces.

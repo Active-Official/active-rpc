@@ -40,16 +40,23 @@ pub struct Lane {
     pub completed: u64,
     /// Bytes moved through this lane (calls and publishes).
     pub bytes: u64,
-    /// True once an egress charge failed for bytes: the lane's remaining
-    /// grant cannot hold a response, so any further provider run would
-    /// move a full grant for free. Set by `charge_egress_for` on a
-    /// `BudgetExceeded` failure -- always for a dropped charge, only on
+    /// True once an egress charge failed against the lane itself: the
+    /// lane's remaining grant cannot hold a response, so any further
+    /// provider run would move a full grant for free. Set by
+    /// `charge_egress_for` only on the lane arm -- a `BudgetExceeded`
+    /// failure of the lane check, always for a dropped charge, only on
     /// cumulative exhaustion for a value charge (a reply larger than the
     /// grant's whole ceiling is a per-call refusal, not exhaustion, and
     /// does not stick: round 31, F1) -- and checked in dispatch prepare,
-    /// before `invoke` (R2-R08B-09 review rework 2, F2). Sticky: lane
-    /// budgets only narrow (`attenuate` refuses widening), so a stuck
-    /// lane never unsticks on its own.
+    /// before `invoke` (R2-R08B-09 review rework 2, F2). A failure
+    /// against one capability's own meter instead marks that meter
+    /// (`BudgetMeter::byte_exhausted`), not the lane, so an unrelated
+    /// capability on the same lane still runs (R2-R08B-09 review
+    /// rework 3, F1). Deliberate trade: a lane-level failure refuses
+    /// every later call on the lane, even one whose reply would fit --
+    /// a refused charge may refuse later calls on the same lane.
+    /// Sticky: lane budgets only narrow (`attenuate` refuses widening),
+    /// so a stuck lane never unsticks on its own.
     pub byte_exhausted: bool,
     /// Channels this lane is subscribed to.
     ///

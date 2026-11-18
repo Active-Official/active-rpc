@@ -8242,20 +8242,42 @@ impl Agent {
         let mut chain: Vec<CapId> = lineage;
         chain.push(cap);
         for id in &chain {
-            if let Some(meter) = meter_for(&kernel, *id)? {
-                if let Err(error) = meter.check_bytes(bytes) {
-                    // Same rule as the lane check above, applied to the
-                    // meter that refused: a dropped charge always sticks;
-                    // a value charge sticks only when this meter is
-                    // cumulatively exhausted (the charge would fit a
-                    // fresh meter, or the counter is saturated).
-                    let cumulative = meter.bytes().checked_add(bytes).is_none()
-                        || bytes <= meter.budget().max_bytes;
-                    if kind == EgressCharge::Dropped || cumulative {
-                        mark_lane_byte_exhausted(&mut kernel, lane);
-                    }
-                    return Err(error);
+            // The decision is computed in this block so the immutable
+            // borrow of the meter ends before the mark below takes the
+            // mutable one (R2-R08B-09 review rework 3, F1).
+            let refusal = {
+                let meter = meter_for(&kernel, *id)?;
+                match meter {
+                    Some(meter) => match meter.check_bytes(bytes) {
+                        Ok(()) => None,
+                        Err(error) => {
+                            // Same rule as the lane check above, applied
+                            // to the meter that refused: a dropped charge
+                            // always sticks; a value charge sticks only
+                            // when this meter is cumulatively exhausted
+                            // (the charge would fit a fresh meter, or the
+                            // counter is saturated).
+                            let cumulative = meter.bytes().checked_add(bytes).is_none()
+                                || bytes <= meter.budget().max_bytes;
+                            Some((error, kind == EgressCharge::Dropped || cumulative))
+                        }
+                    },
+                    None => None,
                 }
+            };
+            if let Some((error, sticks)) = refusal {
+                if sticks {
+                    // The exhaustion belongs to the capability whose
+                    // grant failed, not to the lane it happened to
+                    // share: marking the lane would refuse every later
+                    // call on it, including unrelated capabilities and
+                    // local providers (R2-R08B-09 review rework 3, F1).
+                    // The lane flag is reserved for the lane arm above.
+                    if let Some(meter) = meter_mut_for(&mut kernel, *id)? {
+                        meter.mark_byte_exhausted();
+                    }
+                }
+                return Err(error);
             }
         }
         for id in &chain {
@@ -8618,16 +8640,44 @@ impl Agent {
                 if !lane_live && failure.is_none() {
                     failure = Some(Error::UnknownLane(job.lane.0));
                 }
-                // A lane whose egress charge already failed cannot hold a
-                // response: refuse before the provider runs, or the peer
-                // moves another full grant on a call the meter can never
-                // charge (R2-R08B-09 review rework 2, F2). The flag is
-                // sticky (set in `charge_egress_for`), so this bites on
-                // every later call on the lane. It is set only for a
-                // failed dropped charge or a cumulatively exhausted value
-                // charge -- a reply larger than the grant's whole ceiling
-                // is a per-call refusal and does not stick (round 31, F1).
-                if lane_byte_exhausted && failure.is_none() {
+                // A capability whose own meter stuck refuses too, even on
+                // a live lane: the meter that failed is the one
+                // `charge_egress_for` marked, and a call through it -- or
+                // through a descendant, whose chain includes it -- can
+                // never charge its reply. An unrelated capability on the
+                // same lane has no stuck meter in its chain and still runs
+                // (R2-R08B-09 review rework 3, F1). The chain is the same
+                // one the egress charge walks: the lineage, then the cap.
+                let cap_byte_exhausted = record.as_ref().is_some_and(|record| {
+                    record
+                        .lineage
+                        .iter()
+                        .chain(std::iter::once(&job.cap))
+                        .any(|id| {
+                            kernel
+                                .meters
+                                .get(id)
+                                .is_some_and(|meter| meter.is_byte_exhausted())
+                        })
+                });
+                // A lane or capability whose egress charge already failed
+                // cannot hold a response: refuse before the provider runs,
+                // or the peer moves another full grant on a call the meter
+                // can never charge (R2-R08B-09 review rework 2, F2). Both
+                // flags are sticky (set in `charge_egress_for`), so this
+                // bites on every later call they cover. The lane flag is
+                // set only when the lane itself failed -- a failed dropped
+                // charge or a cumulatively exhausted value charge -- and
+                // refuses every later call on the lane, even one whose
+                // reply would fit: a refused charge may refuse later calls
+                // on the same lane (R2-R08B-09 review rework 3, F1). The
+                // meter flag is set only on the capability whose grant
+                // failed, and refuses only calls through that capability
+                // or its descendants, so an unrelated capability on the
+                // same lane still runs. Either way a reply larger than the
+                // grant's whole ceiling is a per-call refusal and does not
+                // stick (round 31, F1).
+                if (lane_byte_exhausted || cap_byte_exhausted) && failure.is_none() {
                     failure = Some(Error::BudgetExceeded("byte"));
                 }
                 // A promise argument was a placeholder when the call was
