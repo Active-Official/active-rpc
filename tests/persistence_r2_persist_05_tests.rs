@@ -2494,6 +2494,11 @@ fn a_live_pin_drops_orphaned_when_durable_is_disabled_or_the_domain_differs() {
 /// (`SECURITY.md` no longer calls `restore_capability_with` the only
 /// path), and `wire.md` + ADR-0010 name the lineage-depth case of
 /// `rpc/attenuation-escalation`.
+///
+/// Rework 13, #5/#6. `wire.md` + ADR-0010 name the mint-side size ceiling
+/// as `rpc/invalid-argument` (not `rpc/persistence`); the exportability
+/// claim is qualified, not universal; and the Durable-capabilities row in
+/// `security.md` cites the `r2_persist_05` tests.
 #[cfg(feature = "test-utils")]
 #[test]
 fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
@@ -2614,6 +2619,34 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
     assert!(
         adr.contains("would push the sealed ancestor chain past"),
         "ADR-0010 must name the lineage-depth case of rpc/attenuation-escalation"
+    );
+    // Rework 13, #5: the mint-side size ceiling is `rpc/invalid-argument`,
+    // not `rpc/persistence` — and both the wire table and ADR-0010 say so.
+    assert!(
+        wire.contains("whose sealed record would exceed"),
+        "wire.md must name the mint-side size ceiling in the rpc/invalid-argument row"
+    );
+    assert!(
+        adr.contains("The mint-side size ceiling is the one record-shape refusal that stays `rpc/invalid-argument`"),
+        "ADR-0010 must state the mint-side size ceiling stays rpc/invalid-argument"
+    );
+    // Rework 13, #6: the exportability claim is qualified, not universal,
+    // and the Durable-capabilities row cites the r2_persist_05 tests.
+    assert!(
+        adr.contains("a bound durable grant that is still live is exportable"),
+        "ADR-0010 must state the qualified exportability claim"
+    );
+    assert!(
+        !adr.contains("so every durable grant is exportable"),
+        "ADR-0010 must not claim every durable grant is exportable without qualification"
+    );
+    assert!(
+        kernel.contains("a bound durable grant that is still live is exportable"),
+        "kernel.rs must state the qualified exportability claim"
+    );
+    assert!(
+        security.contains("tests/persistence_r2_persist_05_tests.rs"),
+        "security.md must cite the r2_persist_05 tests in the Durable-capabilities row"
     );
 }
 
@@ -5246,8 +5279,7 @@ fn a_record_restored_by_the_claim_hook_is_refused_already_restored_after_the_cla
 /// it (`CapabilityRecord::from_json`), and the restore path must too — before
 /// rework 10 the record restored with `ttl_ms = None`, silently dropping the
 /// sealed lease and minting a grant with no deadline. The restore runs on a
-/// second kernel with the same secret and key, which never exported the
-/// record and holds no pin for it: the exporting kernel's pin witness would catch
+/// second kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test: the exporting kernel's pin witness would catch
 /// the tampering, so the cross-kernel restore is the case only the parser
 /// re-validation closes. The refusal runs after the seal verifies, so an
 /// unsealed record cannot steer it, and it mints nothing.
@@ -5257,12 +5289,20 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
     let secret = [0xc3; 32];
     let key_old = [0xe3; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x43; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut leased = record.clone();
     leased.lease_ms = Some(60_000);
@@ -5306,20 +5346,27 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
 /// re-validation only moves the refusal before the claim — the record still
 /// cannot restore. (This shape already refused pre-fix, at the deadline arm;
 /// the test pins the message as observed through the re-validation.) The
-/// restore runs on a second kernel with the same secret and key, which never
-/// exported the record and holds no pin for it.
+/// restore runs on a second kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test.
 #[cfg(feature = "test-utils")]
 #[test]
 fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
     let secret = [0xc4; 32];
     let key_old = [0xe4; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x44; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut bounded = record.clone();
     bounded.expires_at = Some(a.now_ms() + 60_000);
@@ -5361,8 +5408,7 @@ fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
 /// sealed record with a zero ancestor id: the parser refuses it, and the
 /// restore path must too — before rework 10 the record minted and wrote an
 /// unreachable `ancestor_index[0]` entry, because `tombstone_record`
-/// refuses 0. The restore runs on a second kernel with the same secret and
-/// key, which never exported the record and holds no pin for it: the exporting
+/// refuses 0. The restore runs on a second kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test: the exporting
 /// kernel's pin witness would catch the tampering, so the cross-kernel
 /// restore is the case only the parser re-validation closes. The refusal
 /// runs after the seal verifies, and it mints nothing.
@@ -5372,12 +5418,20 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
     let secret = [0xc5; 32];
     let key_old = [0xe5; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x45; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut forged = record.clone();
     forged.ancestor_record_ids = vec![[0u8; 32]];
@@ -5417,8 +5471,7 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
 /// Rework 10, L1. `restore_capability_with` refuses a hand-built, correctly
 /// sealed record whose ancestor list repeats an id: the parser refuses it,
 /// and the restore path must too — a duplicate names one ancestor twice.
-/// The restore runs on a second kernel with the same secret and key, which
-/// never exported the record and holds no pin for it: the exporting kernel's pin
+/// The restore runs on a second kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test: the exporting kernel's pin
 /// witness would catch the tampering, so the cross-kernel restore is the
 /// case only the parser re-validation closes. The refusal runs after the
 /// seal verifies, and it mints nothing.
@@ -5428,12 +5481,20 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
     let secret = [0xc6; 32];
     let key_old = [0xe6; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x46; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut forged = record.clone();
     forged.ancestor_record_ids = vec![[0x77; 32], [0x77; 32]];
@@ -5475,8 +5536,7 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
 /// (64): the parser refuses it, and the restore path must too — before
 /// rework 10 the list was accepted into `ancestor_index`, and every later
 /// export of that grant failed `Escalation`. The restore runs on a second
-/// kernel with the same secret and key, which never exported the record and
-/// holds no pin for it: the exporting kernel's pin witness would catch the
+/// kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test: the exporting kernel's pin witness would catch the
 /// tampering, so the cross-kernel restore is the case only the parser
 /// re-validation closes. The refusal runs after the seal verifies, and it
 /// mints nothing.
@@ -5486,12 +5546,20 @@ fn restore_capability_with_refuses_a_sealed_ancestor_list_past_the_lineage_ceili
     let secret = [0xc7; 32];
     let key_old = [0xe7; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x47; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut forged = record.clone();
     forged.ancestor_record_ids = (1..=65u8)
@@ -5762,20 +5830,27 @@ fn a_virtual_clock_lease_that_expires_during_module_identity_fails_the_export() 
 /// ("capability grants no methods") at the attrs check; the code moved
 /// silently when the re-parse landed, and ADR-0010 + `wire.md` now record
 /// that any parser refusal on a record is `rpc/persistence`. The restore
-/// runs on a second kernel with the same secret and key, which never
-/// exported the record and holds no pin for it.
+/// runs on a second kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test.
 #[cfg(feature = "test-utils")]
 #[test]
 fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistence() {
     let secret = [0xcb; 32];
     let key_old = [0xeb; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x4b; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut empty = record.clone();
     empty.methods = std::collections::BTreeSet::new();
@@ -5821,20 +5896,27 @@ fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistenc
 /// silently when the re-parse landed, and ADR-0010 + `wire.md` now record
 /// that any parser refusal on a record is `rpc/persistence`. A record bound
 /// to a different *bindable* peer still refuses as `rpc/identity` — only
-/// the unbindable binding moved. The restore runs on a second kernel with
-/// the same secret and key, which never exported the record and holds no pin for it.
+/// the unbindable binding moved. The restore runs on a second kernel with the same seal key but a different secret, which exports only its own control record and holds no pin for the record under test.
 #[cfg(feature = "test-utils")]
 #[test]
 fn restore_capability_with_refuses_a_sealed_anonymous_binding_as_persistence() {
     let secret = [0xcc; 32];
     let key_old = [0xec; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, pb) = keyed_agent(secret, key_old);
+    // Rework 13, #4: a different secret from `a`, so the control
+    // record's id is genuinely unrelated to the record under test.
+    let (b, pb) = keyed_agent([0x4c; 32], key_old);
     let record = export_one(&a, pa);
     // Rework 12, #3: the restorer exports its own record first, so its
     // pin count is a live control (1), not a vacuous zero: the refused
     // restore must leave that pin untouched.
+    // Rework 13, #4: `b` uses a different secret, so the control record's
+    // id is genuinely unrelated to `a`'s record under test.
     let _control_record = export_one(&b, pb);
+    assert_ne!(
+        _control_record.record_id, record.record_id,
+        "setup: the control record id is genuinely unrelated to the record under test"
+    );
     let owner = admitted(b"durable-owner");
     let mut anonymous = record.clone();
     anonymous.bound_to = Some([0u8; 32]);
@@ -6276,6 +6358,13 @@ fn restore_capability_with_refuses_a_sealed_self_ancestor_record_without_spendin
 /// export re-parse refused it — the grant was intact but could never be
 /// exported. The refusal is before any state is consumed (no serial, no
 /// meter, no cap), so a follow-up mint still works and exports.
+///
+/// Rework 13, #3. The no-burn assertion is the event tape, not
+/// `consumed_record_count()`: that counts `consumed_records`, which only
+/// `export_capability` inserts into, so it is 0 for any refused mint. The
+/// mint pushes `CapMinted` only after the serial, the meter and the cap
+/// are in place, so no `CapMinted` on the tape means none of them was
+/// consumed.
 #[cfg(feature = "test-utils")]
 #[test]
 fn a_durable_mint_whose_record_would_exceed_the_size_ceiling_is_refused() {
@@ -6300,10 +6389,13 @@ fn a_durable_mint_whose_record_would_exceed_the_size_ceiling_is_refused() {
         format!("{error}").contains("would exceed its size ceiling"),
         "the refusal names the record size ceiling: {error}"
     );
-    assert_eq!(
-        a.consumed_record_count(),
-        0,
-        "the refused mint consumed no record id"
+    // Rework 13, #3: the live no-burn assertion is the event tape (see the
+    // doc comment above) — `consumed_record_count()` cannot fail here.
+    assert!(
+        !a.events()
+            .iter()
+            .any(|event| matches!(event, Event::CapMinted { .. })),
+        "the refused mint minted nothing: the event tape carries no CapMinted"
     );
     // No burn: the kernel still mints and exports a durable grant.
     let cap = a
@@ -6332,4 +6424,208 @@ fn a_durable_mint_with_sixty_four_short_methods_mints_and_exports() {
         .expect("a durable mint of 64 short methods mints");
     a.export_capability(&cap)
         .expect("the 64-short-method grant exports");
+}
+
+/// Rework 13, #1 (MEDIUM). A durable grant near the size ceiling refuses
+/// the attenuation that would push its sealed record past `MAX_RECORD_BYTES`
+/// (64 KiB): the mint bound (rework 12, #7) is re-checked at every
+/// attenuation with the child's ancestor list, so a grant that minted can
+/// never be attenuated into one that can never be exported again. Setup
+/// mirrors the reviewer's exploit sketch: 63 methods of 1024 bytes; each
+/// attenuation appends one 64-hex ancestor id (~67 B, ~89 B for the first,
+/// which also adds the list field itself). Two agents share the setup: a
+/// twin agent `c` mints the identical grant and exports it, measuring the
+/// mint-time record length (same secret, key, and serial 0, so the record
+/// text is identical); agent `a`'s parent is deliberately never exported,
+/// because exporting spends the grant — `export_capability` reserves the
+/// chain's whole remaining budget, and a spent chain refuses any later
+/// export as "the capability's grant is spent" (`src/kernel.rs:2325`)
+/// before the size re-parse is even reached, so the export-first step of
+/// the sketch would mask the size failure it means to demonstrate. On the
+/// unexported chain the attenuated child is exportable, so the loop pins
+/// the boundary rather than a hard-coded generation count: at least one
+/// attenuation succeeds (the bound does not over-refuse), the crossing one
+/// refuses as `rpc/invalid-argument` with the mint's message, the refused
+/// attenuation mints nothing (the `CapMinted` count is unchanged), and the
+/// last successful child still exports — its record within 200 B of the
+/// ceiling, the probe's assumed-present content hash accounting for the
+/// slack. A child attenuated past the ceiling would otherwise export-fail
+/// at the re-parse with the grant intact and permanently unpersistable.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_durable_grant_near_the_size_ceiling_refuses_the_attenuation_that_would_cross_it() {
+    let secret = [0xde; 32];
+    let key_old = [0xfe; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let names: Vec<String> = (0..63)
+        .map(|i| format!("m{i:03}{}", "x".repeat(1020)))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut attrs = CapAttrs::new(&refs);
+    attrs.persistence = CapPersistence::Durable;
+    let cap = a
+        .mint_bound(&owner, pa, 0, attrs.clone())
+        .expect("a durable mint of 63 near-1024-byte methods mints");
+    // The twin measures the mint-time record length: same secret, key,
+    // and serial 0, so its record text is identical to `a`'s parent.
+    let (c, pc) = keyed_agent(secret, key_old);
+    let twin = c
+        .mint_bound(&owner, pc, 0, attrs)
+        .expect("the twin mint of 63 near-1024-byte methods mints");
+    let record = c
+        .export_capability(&twin)
+        .expect("the near-ceiling grant exports");
+    let first_len = record.to_json().len();
+    assert!(
+        first_len <= active_rpc::persistence::MAX_RECORD_BYTES,
+        "setup: the near-ceiling record is within the ceiling (record is {first_len} bytes)"
+    );
+    assert!(
+        first_len > active_rpc::persistence::MAX_RECORD_BYTES - 1000,
+        "setup: the grant is near the ceiling (record is {first_len} bytes)"
+    );
+    let minted_before = a
+        .events()
+        .iter()
+        .filter(|event| matches!(event, Event::CapMinted { .. }))
+        .count();
+    let mut current = cap;
+    let mut successes = 0usize;
+    let mut refused = false;
+    for _ in 0..6 {
+        let mut child_attrs = CapAttrs::new(&refs);
+        child_attrs.persistence = CapPersistence::Durable;
+        match a.attenuate(&current, child_attrs) {
+            Ok(child) => {
+                successes += 1;
+                current = child;
+            }
+            Err(error) => {
+                assert_eq!(error.code(), "rpc/invalid-argument");
+                assert!(
+                    format!("{error}").contains("would exceed its size ceiling"),
+                    "the refusal names the record size ceiling: {error}"
+                );
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        refused,
+        "an attenuation must eventually refuse past the ceiling (successes: {successes})"
+    );
+    assert!(
+        successes >= 1,
+        "at least one attenuation must succeed: the bound must not over-refuse"
+    );
+    assert_eq!(
+        a.events()
+            .iter()
+            .filter(|event| matches!(event, Event::CapMinted { .. }))
+            .count(),
+        minted_before + successes,
+        "the refused attenuation minted nothing"
+    );
+    let last = a
+        .export_capability(&current)
+        .expect("the last successful child still exports");
+    let last_len = last.to_json().len();
+    assert!(
+        last_len <= active_rpc::persistence::MAX_RECORD_BYTES,
+        "the last successful child exports within the ceiling (record is {last_len} bytes)"
+    );
+    assert!(
+        last_len > active_rpc::persistence::MAX_RECORD_BYTES - 200,
+        "the last successful child sits within one ancestor step of the ceiling (record is {last_len} bytes)"
+    );
+    println!(
+        "near-ceiling attenuation: first_len={first_len} successes={successes} last_len={last_len}"
+    );
+}
+
+/// Rework 13, #1 (MEDIUM, cross-kernel). The same ceiling reached from a
+/// restored grant: a near-ceiling record exported by `a` restores on `b`,
+/// and the attenuation that would push its sealed record past
+/// `MAX_RECORD_BYTES` refuses the same way — `mint_restored` carries the
+/// sealed ancestor list, and `attenuate` re-checks the bound on the child.
+/// The loop shape mirrors the mint-path test above; the refusal code,
+/// message, no-burn tape assertion and last-child export are the same.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_restored_grant_near_the_size_ceiling_refuses_the_attenuation_that_would_cross_it() {
+    let secret = [0xdf; 32];
+    let key_old = [0xff; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let names: Vec<String> = (0..63)
+        .map(|i| format!("m{i:03}{}", "x".repeat(1020)))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut attrs = CapAttrs::new(&refs);
+    attrs.persistence = CapPersistence::Durable;
+    let cap = a
+        .mint_bound(&owner, pa, 0, attrs)
+        .expect("a durable mint of 63 near-1024-byte methods mints");
+    let record = a
+        .export_capability(&cap)
+        .expect("the near-ceiling grant exports");
+    drop(cap);
+    let restored = b
+        .restore_capability_in_process_only(&record, &owner)
+        .expect("the near-ceiling record restores");
+    let minted_before = b
+        .events()
+        .iter()
+        .filter(|event| matches!(event, Event::CapMinted { .. }))
+        .count();
+    let mut current = restored;
+    let mut successes = 0usize;
+    let mut refused = false;
+    for _ in 0..6 {
+        let mut child_attrs = CapAttrs::new(&refs);
+        child_attrs.persistence = CapPersistence::Durable;
+        match b.attenuate(&current, child_attrs) {
+            Ok(child) => {
+                successes += 1;
+                current = child;
+            }
+            Err(error) => {
+                assert_eq!(error.code(), "rpc/invalid-argument");
+                assert!(
+                    format!("{error}").contains("would exceed its size ceiling"),
+                    "the refusal names the record size ceiling: {error}"
+                );
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        refused,
+        "an attenuation must eventually refuse past the ceiling (successes: {successes})"
+    );
+    assert!(
+        successes >= 1,
+        "at least one attenuation must succeed: the bound must not over-refuse"
+    );
+    assert_eq!(
+        b.events()
+            .iter()
+            .filter(|event| matches!(event, Event::CapMinted { .. }))
+            .count(),
+        minted_before + successes,
+        "the refused attenuation minted nothing"
+    );
+    let last = b
+        .export_capability(&current)
+        .expect("the last successful child still exports");
+    let last_len = last.to_json().len();
+    assert!(
+        last_len <= active_rpc::persistence::MAX_RECORD_BYTES,
+        "the last successful child exports within the ceiling (record is {last_len} bytes)"
+    );
+    println!("near-ceiling restored attenuation: successes={successes} last_len={last_len}");
 }

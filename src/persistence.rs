@@ -896,30 +896,38 @@ impl CapabilityRecord {
         attrs
     }
 
-    /// Length of the sealed record a fresh durable mint of `attrs` would
-    /// produce, at worst, in bytes.
+    /// Length of the sealed record a durable mint or attenuation of `attrs`
+    /// would produce, at worst, in bytes.
     ///
     /// The mint refuses a durable grant whose record would pass
     /// `MAX_RECORD_BYTES` (rework 12, #7): the count ceiling
     /// (`MAX_METHODS_PER_GRANT`) bounds how many names a grant carries, not
     /// how long they are, so 64 near-1024-byte methods mint fine and then
     /// fail every export at the re-parse — a grant that can never be
-    /// exported. This measures the record the export would build, with the
-    /// fields the mint cannot know taken at their largest: a module
-    /// provider's content hash is assumed present, the binding is assumed
-    /// present, and the seal is a full 64 hex characters. A fresh mint has
-    /// no ancestors, and its deadline and lease are the mint-time values,
-    /// which are an upper bound on the export-time ones (the lease only
-    /// shrinks). The probe is therefore an upper bound on the export's
-    /// record, exact except for at most ~180 bytes of assumed-present
-    /// fields — a grant refused in that band would have exported with
-    /// almost nothing to spare.
+    /// exported. `attenuate` re-checks the same bound with the child's
+    /// ancestor list (rework 13, #1): each attenuation appends one ancestor
+    /// id, so a grant that minted and exported near the ceiling tips past
+    /// the ceiling on a later attenuation. This measures the record the
+    /// export would build, with the fields the caller cannot know taken at
+    /// their largest: a module provider's content hash is assumed present,
+    /// the binding is assumed present, and the seal is a full 64 hex
+    /// characters. `ancestor_count` is the sealed list the export would
+    /// carry — 0 for a fresh mint, the parent's count plus one for an
+    /// attenuated child — and `lease_ms` is the remaining lease at its
+    /// largest (the mint-time TTL, or the child's remaining lease at
+    /// attenuate time); the deadline and lease only shrink after that, and
+    /// the budget the export carries is the remaining one, so the probe is
+    /// an upper bound on the export's record, exact except for at most
+    /// ~180 bytes of assumed-present fields — a grant refused in that band
+    /// would have exported with almost nothing to spare.
     pub(crate) fn fresh_durable_record_len(
         provider: &str,
         object: u64,
         attrs: &CapAttrs,
         expires_at: Option<u64>,
+        lease_ms: Option<u64>,
         wall_clock: bool,
+        ancestor_count: usize,
     ) -> usize {
         let probe = Self {
             provider: provider.to_string(),
@@ -936,9 +944,9 @@ impl CapabilityRecord {
             bound_to: attrs.bound_to.or(Some([0u8; 32])),
             expires_at,
             wall_clock,
-            lease_ms: attrs.ttl_ms,
+            lease_ms,
             record_id: [0u8; 32],
-            ancestor_record_ids: Vec::new(),
+            ancestor_record_ids: vec![[0u8; 32]; ancestor_count],
             seal: Some("0".repeat(64)),
         };
         probe.to_json().len()

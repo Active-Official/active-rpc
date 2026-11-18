@@ -223,7 +223,7 @@ a message.
 | `rpc/transport-unavailable` | the transport is not built or not supported here |
 | `rpc/timeout` | a deadline elapsed |
 | `rpc/pipelined-cycle` | pipelined calls form a dependency cycle |
-| `rpc/invalid-argument` | a caller-supplied argument is out of range |
+| `rpc/invalid-argument` | a caller-supplied argument is out of range — including a durable mint (or attenuation) whose sealed record would exceed `MAX_RECORD_BYTES` (64 KiB) |
 
 ### Kernel and domain provider codes
 

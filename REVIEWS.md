@@ -333,3 +333,50 @@ Verification: five-leg gate 6781 passed / 0 failed (native-all 1885,
 native-nodft 1471, native-invariant 2, docker-all 1896, docker-default 1527);
 clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
 
+## Round 2 audit — R2-PERSIST-05 review rework 12 (2026-11-17)
+
+Review of `cadb915` (DeepSeek/max, landed 15:30:13 CST 2026-11-17, exit 0,
+read-only, static-only; 58 lines / 8,610 B, file
+`f1-r2persist05-rework11-review.txt` in the segment-320 gate folder): NOT
+CLEAN — 1 MEDIUM / 7 LOW, all genuine, all fixed in-round in
+commit `507f1e9` (fix record `records/F1-RPC/R2-PERSIST-05.md` §23). No injection
+block in this review — the prompt-injection count stays at NINE.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| A zero-lease record spent the durable claim and reported a deadline that never passed | medium | fixed: `from_json` refuses `lease_ms == Some(0)`; belt-and-braces pre-claim `ttl_ms == Some(0)` refusal in the restore inner body |
+| F2's fault-domain contract not enforced for the count ceilings | low | fixed: method/topic/tool count checks moved into `from_json`; sealed over-ceiling records now report `rpc/persistence` |
+| The rework's "vacuous assertion" fix was itself vacuous (7 sites) | low | fixed: the restorer exports its own record first; the refused restore must leave its control pin count at 1 |
+| The new F2 tests did not exercise the entry point they name | low | fixed: F2, rework-9 F2 and five rework-10 L1 tests converted to `restore_capability_with` with a `MemoryRecordStore`; E0308 re-proof |
+| SECURITY.md stated a false invariant about the restore entry points | low | fixed: `SECURITY.md` + `docs/spec/security.md` name both entry points, with the single-process caveat; doc-pin test extended |
+| `rpc/attenuation-escalation` did not describe the new F5 depth refusal | low | fixed: `wire.md:199` + one ADR-0010 Evidence sentence document the depth case; boundary untouched |
+| A legal Durable grant can never be exported (64 × 1024-byte methods) | low | fixed: durable mint refused when its sealed record would pass `MAX_RECORD_BYTES` (`fresh_durable_record_len` probe) |
+| The parser accepted a record naming its own record_id as an ancestor | low | fixed: `from_json` refuses a self-ancestor record id |
+
+Also fixed in-round: the #2 fix surfaced a stale expectation in `tests/marathon_cap_tests.rs:751` (a sealed 65-method restore asserted `rpc/invalid-argument`); updated to `rpc/persistence` with a doc comment.
+
+Verification: five-leg gate 6795 passed / 0 failed (native-all 1892,
+native-nodft 1471, native-invariant 2, docker-all 1903, docker-default 1527);
+clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
+
+## Round 2 audit — R2-PERSIST-05 review rework 13 (2026-11-17)
+
+Review of `507f1e9` (DeepSeek/max, landed 19:09:56 CST 2026-11-17, exit 0,
+read-only, static-only; 42 lines / 7,760 B, file
+`f1-r2persist05-rework12-review.txt` in the segment-320 gate folder): NOT
+CLEAN — 1 MEDIUM / 5 LOW, all genuine, all fixed in-round (fix record
+`records/F1-RPC/R2-PERSIST-05.md` §24). No injection block in this review —
+the prompt-injection count stays at NINE.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| The record-size bound was enforced only at mint, so attenuate still minted durable grants that could never be exported | medium | fixed: `fresh_durable_record_len` takes an ancestor count and an explicit lease; `attenuate` re-checks the bound on the child attrs (parent count + 1) before any state is consumed, with the mint's code and message; the universal-exportability claim is corrected to the qualified form |
+| The new zero-lease guard was unreachable and untested | low | fixed: arm deleted; the parser owns the boundary (`from_json` refuses `lease_ms: Some(0)`); the rework-12 NF-1 interpretation is verified by experiment and recorded honestly in §24 |
+| The #7 "no state burned" assertion could not fail (`consumed_record_count()` only counts exports) | low | fixed: the assertion is now the mint event tape (no `CapMinted`) |
+| The seven #3 controls shared the record id under test (same secret, serial 0) | low | fixed: `b` gets a different secret in each of the seven tests, comments corrected, and a permanent `assert_ne!` pin on the record ids |
+| The new durable-size refusal was outside the durable fault domain and undocumented | low | fixed (docs + test): `wire.md` names the mint-side size ceiling in the `rpc/invalid-argument` row and ADR-0010's fault-domain paragraph states it; the doc-gate test pins it |
+| Documentation drift (unqualified exportability claim, stale security.md citations, REVIEWS.md one commit late) | low | fixed: ADR-0010 and `kernel.rs` state the qualified claim; `docs/spec/security.md` cites `persistence_r2_persist_05_tests.rs`; the missing rework-12 entry is added |
+
+Verification: five-leg gate 6799 passed / 0 failed (native-all 1894,
+native-nodft 1471, native-invariant 2, docker-all 1905, docker-default 1527);
+clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).

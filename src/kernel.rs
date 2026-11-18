@@ -3135,16 +3135,16 @@ impl Agent {
         // original — a restored capability that outlived its record. The
         // mint takes this absolute value directly.
         let restored_expires_at = ttl_ms.map(|ttl| now.saturating_add(ttl));
-        // (rework 12, #1) Belt and braces beside the parser's zero-lease
-        // refusal: `ttl_ms` is `Some(0)` only when the sealed lease is 0 —
-        // this arm already returned for `expires_at <= now`, so
-        // `expires_at - now` is at least 1 — and a zero lease must refuse
-        // before the claim, not at the final block after it is spent. The
-        // re-parse above already refuses it; this stays as defence in depth
-        // for a future parser change.
-        if ttl_ms == Some(0) {
-            return Err(Error::persistence("a record carries a zero lease"));
-        }
+        // (rework 13, #2) The rework-12 belt-and-braces `ttl_ms == Some(0)`
+        // arm that stood here is deleted: it could never execute. `ttl_ms`
+        // is `Some(0)` only when the sealed lease is 0, and the re-parse
+        // above already refuses `lease_ms: Some(0)` — the parser owns the
+        // boundary (`from_json`, "a record carries a zero lease"), and the
+        // zero-lease test exercises the parser, not this arm. The arm was
+        // a live second layer only with the parser check removed (verified
+        // in rework 13: parser-only break, test still passed 1/0); with the
+        // parser intact it was dead code of the same shape rework 10
+        // already deleted once.
         // A record whose budget disables a ceiling is not restorable; it is a
         // durable refusal, not a bad argument from the caller.
         record
@@ -3648,8 +3648,13 @@ impl Agent {
     /// tool always carries the gate its adapter declares, unless the minter
     /// supplied an explicit policy, which wins. A durable mint is refused
     /// when the sealed record it would produce would pass
-    /// `MAX_RECORD_BYTES` (rework 12, #7): every durable grant is
-    /// exportable.
+    /// `MAX_RECORD_BYTES` (rework 12, #7), and every attenuation re-checks
+    /// the same bound with the child's ancestor list (rework 13, #1): so
+    /// a bound durable grant that is still live is exportable. The claim is
+    /// that far only: an unbound durable grant can never export (export
+    /// refuses a record that names no peer), and neither can a grant whose
+    /// deadline already passed — including a `ttl_ms: Some(0)` mint, which
+    /// is born expired.
     pub fn mint(
         &self,
         provider: ProviderId,
@@ -3706,7 +3711,10 @@ impl Agent {
         // provider-policy attach above, so the measured policy is the final
         // one, and before any state is consumed (no serial, no meter, no
         // cap), so the refusal burns nothing. Non-durable grants never
-        // touch a record and are unaffected.
+        // touch a record and are unaffected. `attenuate` re-checks the same
+        // bound with the child's ancestor list (rework 13, #1): each
+        // attenuation appends one ancestor id, so the mint bound alone
+        // cannot keep a near-ceiling grant exportable.
         if attrs.persistence == crate::cap::CapPersistence::Durable {
             let provider_name = kernel
                 .facts
@@ -3719,7 +3727,9 @@ impl Agent {
                 object,
                 &attrs,
                 expires_at,
+                attrs.ttl_ms,
                 kernel.wall_clock,
+                0,
             );
             if record_len > crate::persistence::MAX_RECORD_BYTES {
                 return Err(Error::InvalidArgument(
@@ -4308,7 +4318,15 @@ impl Agent {
             kernel.push_event(Event::CapExpired(parent_id));
             return Err(Error::Revoked(cap_token(parent_id)));
         }
-        let (provider, object, lineage, ancestor_record_ids, parent_record_id, expires_at, attrs) = {
+        let (
+            provider,
+            object,
+            lineage,
+            ancestor_record_ids,
+            parent_record_id,
+            child_expires_at,
+            attrs,
+        ) = {
             let record = kernel
                 .caps
                 .get(&parent_id)
@@ -4353,13 +4371,58 @@ impl Agent {
             let attrs = record.attrs.attenuate(attrs)?;
             check_binding(&attrs)?;
             check_method_names(&attrs)?;
+            // (rework 13, #1) The mint bound, re-checked for the child: a
+            // derived capability never outlives its parent, so the child's
+            // absolute expiry is the parent's clamped by the child's TTL —
+            // computed here, once, and reused below for the record, so the
+            // probe and the sealed child agree on the deadline.
+            let child_expires_at = match (record.expires_at, attrs.ttl_ms) {
+                (Some(parent_expiry), Some(ttl)) => {
+                    Some(parent_expiry.min(kernel.now_ms.saturating_add(ttl)))
+                }
+                (Some(parent_expiry), None) => Some(parent_expiry),
+                (None, Some(ttl)) => Some(kernel.now_ms.saturating_add(ttl)),
+                (None, None) => None,
+            };
+            // Each attenuation appends one 64-hex ancestor id to the sealed
+            // list, so a grant that minted and exported near the ceiling
+            // tips past `MAX_RECORD_BYTES` on a later attenuation and can
+            // then never be exported again — the grant intact, permanently
+            // unpersistable. The probe measures the record the child's
+            // export would build, with the child's ancestor count (the
+            // parent's list plus the parent itself) and the child's
+            // remaining lease at its largest; it runs before any state is
+            // consumed (no serial, no meter, no cap), like the mint bound,
+            // and with the same code and message. A child that is not
+            // durable never touches a record and is unaffected.
+            if attrs.persistence == CapPersistence::Durable {
+                let provider_name = kernel
+                    .facts
+                    .get(&record.provider)
+                    .map(|facts| facts.name.clone())
+                    .ok_or(Error::InvalidArgument("unknown provider"))?;
+                let record_len = crate::persistence::CapabilityRecord::fresh_durable_record_len(
+                    &provider_name,
+                    record.object,
+                    &attrs,
+                    child_expires_at,
+                    child_expires_at.map(|expires_at| expires_at.saturating_sub(kernel.now_ms)),
+                    kernel.wall_clock,
+                    record.ancestor_record_ids.len() + 1,
+                );
+                if record_len > crate::persistence::MAX_RECORD_BYTES {
+                    return Err(Error::InvalidArgument(
+                        "a durable capability's record would exceed its size ceiling",
+                    ));
+                }
+            }
             (
                 record.provider,
                 record.object,
                 record.lineage.clone(),
                 record.ancestor_record_ids.clone(),
                 record.record_id,
-                record.expires_at,
+                child_expires_at,
                 attrs,
             )
         };
@@ -4382,14 +4445,10 @@ impl Agent {
         child.ancestor_record_ids.push(parent_record_id);
         // A derived capability never outlives its parent: keep the parent's
         // absolute expiry when the child asked for a longer (or no) lifetime.
-        child.expires_at = match (expires_at, attrs.ttl_ms) {
-            (Some(parent_expiry), Some(ttl)) => {
-                Some(parent_expiry.min(kernel.now_ms.saturating_add(ttl)))
-            }
-            (Some(parent_expiry), None) => Some(parent_expiry),
-            (None, Some(ttl)) => Some(kernel.now_ms.saturating_add(ttl)),
-            (None, None) => None,
-        };
+        // The value was computed in the block above (rework 13, #1), where
+        // the size probe already used it, so the sealed child and the probe
+        // agree on the deadline.
+        child.expires_at = child_expires_at;
         child.wall_clock = kernel.wall_clock;
         // Every ancestor now has a live descendant: its record and meter must
         // survive the parent handle, or the subtree's budget is freed and each
