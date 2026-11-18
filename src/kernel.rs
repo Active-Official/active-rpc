@@ -217,6 +217,39 @@ pub trait Provider {
     /// already happened, and the retry would execute it twice
     /// (R2-BUDGET-01 review finding 1).
     fn invoke(&mut self, object: u64, call: &Call) -> Result<Response>;
+    /// Invoke a method and report the bytes the provider moved on the wire
+    /// but did not return (R2-R08B-09 review rework 1, F1/F2).
+    ///
+    /// `invoke` returns `Result<Response>`, so an error has no channel for
+    /// the count the adapter already measured: a refused call discarded its
+    /// dropped bytes, and the meter was bypassable at will by making the
+    /// call fail. This method returns the count alongside the outcome, on
+    /// every exit -- a provider error, a shape or redaction refusal, a wall
+    /// or depth refusal, or a success. Dispatch charges it before the value
+    /// gates, so a refusal never discards it.
+    ///
+    /// The count is the bytes the provider moved but did not return:
+    /// skipped MCP notification frames, the MCP answer line's bytes beyond
+    /// the returned value, HTTP response headers (and a body already read
+    /// when the answer is then refused). The request itself is not dropped:
+    /// it was charged at queue time. A provider that returns plain `Value`
+    /// reports zero.
+    ///
+    /// The default calls `invoke` and reads the count the `Response`
+    /// carries (`Response::Counted`, zero otherwise): a provider that does
+    /// not override this method can only report dropped bytes on a success,
+    /// because a refusal has no `Response`. An adapter that moves bytes it
+    /// may have to refuse must override this method and report the count
+    /// from its own locals on every exit, including the `Counted` payload
+    /// it returns on success, so the two channels never disagree.
+    fn invoke_measured(&mut self, object: u64, call: &Call) -> (Result<Response>, u64) {
+        let result = self.invoke(object, call);
+        let dropped = match &result {
+            Ok(response) => response.dropped_bytes(),
+            Err(_) => 0,
+        };
+        (result, dropped)
+    }
     /// Called when the last capability referencing `object` is dropped.
     ///
     /// Once per object, not once per capability: this is the signal a provider
@@ -8604,11 +8637,13 @@ impl Agent {
             // reported as a withheld reply (review findings 3/4).
             let mut wall_overrun = false;
             // Bytes the provider moved on the wire but did not return on
-            // this call (R2-R08B-09): skipped MCP notifications, HTTP
-            // response headers. Charged with the value at the egress gate
-            // below; zero unless the response carries a count.
+            // this call (R2-R08B-09): skipped MCP notifications, the MCP
+            // answer line's bytes beyond the value, HTTP response headers
+            // (and a body already read when the answer is then refused).
+            // Charged on every exit, before the value gates below; zero
+            // unless the adapter reports a count.
             let mut dropped_bytes = 0u64;
-            let outcome = match failure {
+            let mut outcome = match failure {
                 Some(error) => Err(error),
                 None => {
                     let mut call = Call {
@@ -8640,11 +8675,17 @@ impl Agent {
                     // promise pending forever, and the host still sees the
                     // panic.
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        guard.provider_mut().invoke(object, &call)
+                        guard.provider_mut().invoke_measured(object, &call)
                     })) {
-                        Ok(Ok(response)) => {
+                        Ok((Ok(response), measured)) => {
                             provider_succeeded = true;
-                            dropped_bytes = response.dropped_bytes();
+                            // The measured count is the adapter's own report
+                            // for this call, including any count the response
+                            // carries; take the larger so a provider that
+                            // reports in only one channel never loses bytes
+                            // (review rework 1, F1). The two agree for the
+                            // adapters that override `invoke_measured`.
+                            dropped_bytes = measured.max(response.dropped_bytes());
                             let value = response.into_value();
                             // Settlement hashes and walks the value; an
                             // unbounded one would abort the process where no
@@ -8700,7 +8741,11 @@ impl Agent {
                                 Ok(value)
                             }
                         }
-                        Ok(Err(error)) => {
+                        Ok((Err(error), measured)) => {
+                            // The provider refused, but it may already have
+                            // moved bytes the meter must charge: the count
+                            // travels with the error (review rework 1, F1).
+                            dropped_bytes = measured;
                             // A provider that overruns and then returns an
                             // error is judged the same way as one that
                             // returns a value (review finding 3): the wall
@@ -8792,6 +8837,28 @@ impl Agent {
                 .promises
                 .get(&job.promise)
                 .is_some_and(|record| record.state.is_settled());
+            // Bytes the provider moved but did not return are charged on
+            // every exit, not only when a value is delivered (R2-R08B-09
+            // review rework 1, F1): a refusal decided after the provider ran
+            // -- a shape ceiling, the redaction policy, a wall or depth
+            // refusal, a provider error -- must not discard the count, or
+            // the meter is bypassable at will by making the call fail. The
+            // charge is atomic (the lane and the whole lineage are checked
+            // before anything is charged), so a failed charge records
+            // nothing. When the outcome is a value the failure refuses it;
+            // when the outcome is already an error the original error
+            // survives -- the meter was already exhausted, and the next
+            // call surfaces it. A promise resolved out of band keeps this
+            // charge: the wire traffic happened even though the caller
+            // already has its answer, and only the value itself is exempt
+            // from a second charge (round 3, F4).
+            if dropped_bytes > 0 {
+                if let Err(error) = self.charge_egress(&job, dropped_bytes) {
+                    if outcome.is_ok() {
+                        outcome = Err(error);
+                    }
+                }
+            }
             // Egress is charged before settlement: a response larger than the
             // remaining grant never leaves the kernel.
             let outcome = match outcome {
@@ -8838,18 +8905,14 @@ impl Agent {
                                     Ok(value)
                                 } else {
                                     // The meter bounds what the peer actually
-                                    // moved (R2-R08B-09): the returned value
-                                    // plus the bytes the adapter read and
-                                    // dropped. One charge keeps the
-                                    // lane-and-capability check atomic, and an
-                                    // impossible sum refuses rather than wraps.
-                                    let egress = value.wire_size().checked_add(dropped_bytes);
-                                    match egress {
-                                        Some(total) => match self.charge_egress(&job, total) {
-                                            Ok(()) => Ok(value),
-                                            Err(error) => Err(error),
-                                        },
-                                        None => Err(Error::BudgetExceeded("byte")),
+                                    // moved (R2-R08B-09): the dropped bytes
+                                    // were charged above, on every exit, so
+                                    // the egress gate charges only the
+                                    // returned value here. Charging them again
+                                    // would bill the same wire bytes twice.
+                                    match self.charge_egress(&job, value.wire_size()) {
+                                        Ok(()) => Ok(value),
+                                        Err(error) => Err(error),
                                     }
                                 }
                             }

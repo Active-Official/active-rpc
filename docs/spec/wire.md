@@ -306,6 +306,21 @@ A line past the capability's byte grant is `rpc/budget-exceeded` with dimension
 1 MiB is `rpc/invalid-argument`, and one past the grant is
 `rpc/budget-exceeded`.
 
+A byte grant is both the per-call ceiling and the capability's cumulative
+ceiling (`Budget.max_bytes` plays both roles): one call from a hostile
+endpoint can burn the whole cumulative budget in a single call, because
+the kernel charges the call's dropped bytes and its value against the
+capability and the whole lineage. Size `max_bytes` for the endpoint's
+framing, not only for the values it returns, and give an endpoint that
+is not trusted its own narrow capability rather than sharing a
+capability with other tools.
+
+The adapter returns its answer as `Response::Counted { value,
+dropped_bytes }` -- the value plus the bytes it read and discarded
+(skipped notification frames, and the answer line's bytes beyond the
+value). `Response` is `#[non_exhaustive]`: a new variant may be added
+without a major version, so match it with a wildcard arm.
+
 A tool name is validated because it becomes an allow-list entry and a method
 name. Control characters, bidi overrides and duplicates are refused at
 handshake rather than filtered silently, so an operator never sees one name and
@@ -354,6 +369,20 @@ grant is `rpc/budget-exceeded` before the connection, and one past the adapter's
 extra bytes make simple servers and intermediaries reset the connection instead
 of answering. The `max_wall_ms` grant (clamped to 300 s, RPC-47) is **one deadline** for
 the exchange from connect onward: connect, write, every header line and the body.
+
+The byte grant is both the per-call ceiling and the capability's cumulative
+ceiling (`Budget.max_bytes` plays both roles): one call from a hostile
+endpoint can burn a shared capability's whole budget in a single call.
+Size `max_bytes` for the endpoint's framing -- a ~60 KiB head per call
+fills a 1 MiB capability in ~17 calls -- and give an endpoint that is
+not trusted its own narrow capability rather than sharing a capability
+with other tools.
+
+The adapter returns its answer as `Response::Counted { value,
+dropped_bytes }` -- the value plus the response head the adapter read.
+`Response` is `#[non_exhaustive]` (see the MCP section above): a new
+variant may be added without a major version, so match it with a
+wildcard arm.
 Resolution of the base URL happens under the same deadline, on a
 short-lived resolver thread the deadline waits on: a slow resolver used to
 burn unbounded time outside the grant, so the wall grant did not bound the

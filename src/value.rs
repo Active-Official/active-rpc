@@ -633,6 +633,15 @@ impl Call {
 }
 
 /// What a provider returns.
+///
+/// `#[non_exhaustive]` (R2-R08B-09 review rework 1, F4): a new variant is a
+/// breaking change for a downstream exhaustive `match` -- ADR-0006 section 2
+/// makes that a major change -- and the `Counted` variant added in this
+/// release already broke one. The attribute seals the enum so a future
+/// variant never breaks a downstream match again; match with a wildcard arm,
+/// or read the value with `Response::into_value`. The release is unreleased
+/// (2.3.0), so no published peer is affected.
+#[non_exhaustive]
 #[derive(Clone, PartialEq)]
 pub enum Response {
     /// A plain value.
@@ -650,14 +659,16 @@ pub enum Response {
     /// A plain value plus bytes the provider moved on the wire but did
     /// not return (R2-R08B-09).
     ///
-    /// MCP notification frames skipped while waiting for the answer and
-    /// HTTP response headers are read and discarded by the adapters: they
-    /// are charged to the per-call grant inside the adapter, but the
-    /// kernel's cumulative meter only ever saw the returned value's
-    /// `wire_size()`, so a lane ceiling did not bound what the peer
-    /// actually moved. The kernel charges `dropped_bytes` to the meter
-    /// alongside the value. A provider that returns plain `Value` reports
-    /// zero dropped bytes.
+    /// MCP notification frames skipped while waiting for the answer, the
+    /// MCP answer line's bytes beyond the returned value, and HTTP
+    /// response headers are read and discarded by the adapters: they are
+    /// charged to the per-call grant inside the adapter, but the kernel's
+    /// cumulative meter only ever saw the returned value's `wire_size()`,
+    /// so a lane ceiling did not bound what the peer actually moved. The
+    /// kernel charges `dropped_bytes` to the meter alongside the value, on
+    /// every exit -- including a refusal after the provider ran
+    /// (R2-R08B-09 review rework 1, F1/F2). A provider that returns plain
+    /// `Value` reports zero dropped bytes.
     Counted {
         /// The returned value.
         value: Value,
@@ -699,9 +710,12 @@ impl Response {
     }
 
     /// Bytes the provider moved on the wire but did not return (R2-R08B-09):
-    /// skipped MCP notifications, HTTP response headers. Zero for every
-    /// other variant: a provider that returns plain `Value` reports nothing
-    /// dropped, and the kernel charges the returned value alone.
+    /// skipped MCP notifications, the MCP answer line's bytes beyond the
+    /// returned value, HTTP response headers. Zero for every other variant:
+    /// a provider that returns plain `Value` reports nothing dropped, and
+    /// the kernel charges the returned value alone. On a refused call there
+    /// is no `Response` to carry the count; the adapter reports it through
+    /// `Provider::invoke_measured` instead (review rework 1, F1).
     pub fn dropped_bytes(&self) -> u64 {
         match self {
             Response::Counted { dropped_bytes, .. } => *dropped_bytes,

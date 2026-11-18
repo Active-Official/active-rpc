@@ -10,9 +10,9 @@
 //! | [`HttpTool`] | an HTTP endpoint restricted to an allowlist of `METHOD path` pairs |
 //! | [`LocalProcess`] | a sandboxed child process: allowlisted program, no shell, scrubbed environment |
 //!
-//! Every adapter returns a [`Response::Value`] built from JSON, never a raw
-//! string dump, and every adapter refuses a call outside its policy with
-//! `rpc/tool-policy`.
+//! Every adapter returns a [`Response::Value`] or a [`Response::Counted`]
+//! built from JSON, never a raw string dump, and every adapter refuses a
+//! call outside its policy with `rpc/tool-policy`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -967,6 +967,15 @@ impl HttpSocket for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 struct DeadlineReader {
     reader: BufReader<Box<dyn HttpSocket>>,
     deadline: std::time::Instant,
+    /// Bytes the caller consumed from this reader: line bytes taken from
+    /// the buffer and body bytes read out of it (R2-R08B-09 review rework
+    /// 1, F1). The meter charges what the adapter read and discarded, so
+    /// `perform` reports this count when the answer is refused after the
+    /// head or part of the body was already read. Read-ahead still sitting
+    /// in the `BufReader` buffer is NOT counted -- it never reached the
+    /// adapter, and attributing it is the documented residual risk, not
+    /// this fix.
+    consumed: u64,
 }
 
 impl DeadlineReader {
@@ -974,7 +983,13 @@ impl DeadlineReader {
         Self {
             reader: BufReader::new(stream),
             deadline,
+            consumed: 0,
         }
+    }
+
+    /// Bytes the caller consumed from this reader (see the `consumed` field).
+    fn consumed_bytes(&self) -> u64 {
+        self.consumed
     }
 
     /// Arm the socket with the time that is left.
@@ -1017,6 +1032,7 @@ impl DeadlineReader {
             }
             line.extend_from_slice(&available[..take]);
             self.reader.consume(take);
+            self.consumed = self.consumed.saturating_add(take as u64);
             remaining_until(self.deadline)?;
             if done {
                 break;
@@ -1046,6 +1062,7 @@ impl DeadlineReader {
                     code: "http/read:truncated-body".to_string(),
                 });
             }
+            self.consumed = self.consumed.saturating_add(read as u64);
             body.extend_from_slice(&chunk[..read]);
             remaining_until(self.deadline)?;
         }
@@ -1062,6 +1079,10 @@ impl DeadlineReader {
             if read == 0 {
                 break;
             }
+            // Counted even when the chunk then trips the cap: the bytes were
+            // read out of the reader and are discarded with the refusal
+            // (review rework 1, F1).
+            self.consumed = self.consumed.saturating_add(read as u64);
             if rest.len().saturating_add(read) > cap {
                 return Err(Error::Provider {
                     code: "http/body-too-large".to_string(),
@@ -1693,7 +1714,9 @@ impl<T: McpTransport> McpSession<T> {
             after_send: false,
         };
         // The handshake runs before any lane exists, so bytes skipped here
-        // have no meter to charge (R2-R08B-09).
+        // have no meter to charge (R2-R08B-09). Capping the handshake's
+        // skipped bytes is review F5, filed as a follow-up.
+        let mut handshake_dropped = 0u64;
         let (initialize, _) = session.request_within(
             "initialize",
             json!({
@@ -1703,6 +1726,7 @@ impl<T: McpTransport> McpSession<T> {
             }),
             deadline,
             None,
+            &mut handshake_dropped,
         )?;
         if let Some(error) = initialize.get("error") {
             // Keep the server's numeric code, as `tools/list` does: a retry or
@@ -1737,7 +1761,13 @@ impl<T: McpTransport> McpSession<T> {
             });
         }
         session.notify_within("notifications/initialized", json!({}), deadline)?;
-        let (list, _) = session.request_within("tools/list", json!({}), deadline, None)?;
+        let (list, _) = session.request_within(
+            "tools/list",
+            json!({}),
+            deadline,
+            None,
+            &mut handshake_dropped,
+        )?;
         if let Some(error) = list.get("error") {
             // A failed list was reported as a missing array and the server's
             // code was lost. `initialize` keeps its own class
@@ -1850,7 +1880,14 @@ impl<T: McpTransport> McpSession<T> {
         params: Json,
         deadline: Option<std::time::Instant>,
         grant: Option<usize>,
-    ) -> Result<(Json, u64)> {
+        dropped_out: &mut u64,
+    ) -> Result<(Json, usize)> {
+        // Skipped-frame bytes for the caller to charge on every exit
+        // (R2-R08B-09 review rework 1, F1): the count is reported through
+        // this out-parameter because an error exit has no tuple to carry
+        // it in. Zero until a frame is skipped; the answer line's length
+        // returns in the `Ok` tuple instead (see below).
+        *dropped_out = 0;
         if self.poisoned {
             return Err(Error::Provider {
                 code: "mcp/desync".to_string(),
@@ -1984,12 +2021,15 @@ impl<T: McpTransport> McpSession<T> {
         // 16 MiB (round 35, N1).
         let mut spent = sent_bytes;
         // Bytes of skipped notification frames: read from the wire and
-        // discarded, so they never become the returned value — but they
+        // discarded, so they never become the returned value -- but they
         // moved through the capability, and the kernel's cumulative meter
         // must charge them (R2-R08B-09). The request line itself is not
         // dropped: it was charged at queue time. The answer line is not
-        // dropped either: it becomes the value.
-        let mut dropped: u64 = 0;
+        // dropped either: it becomes the value, except for its bytes beyond
+        // the value (review rework 1, F2), which `invoke` adds from the
+        // line length this returns. `dropped_out` carries the skipped
+        // frames on every exit, including the faulting line on an error
+        // exit (review rework 1, F1).
         loop {
             let line = match self.transport.recv_line_within(deadline) {
                 Ok(line) => line,
@@ -2008,6 +2048,9 @@ impl<T: McpTransport> McpSession<T> {
                 // the peer wrote it, so the session is desynced and poisoned
                 // (round 32, #3). A line that is only past the grant stays a
                 // non-poisoning budget refusal below.
+                // The line was read and is discarded: it counts toward
+                // the meter even though it faults (review rework 1, F1).
+                *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                 self.poisoned = true;
                 return Err(Error::Provider {
                     code: "mcp/line-too-long".to_string(),
@@ -2032,6 +2075,9 @@ impl<T: McpTransport> McpSession<T> {
                     // same fail-closed side as `mcp/line-too-long`. The class
                     // is the budget on a read-only call and a withheld reply on
                     // a writable one, decided in `invoke` (round 42, M-1).
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::BudgetExceeded("byte"));
                 }
@@ -2046,6 +2092,9 @@ impl<T: McpTransport> McpSession<T> {
             {
                 // A chain of arrays has no tokens, so the token gate alone let
                 // serde's own limit decide the class (round 51, finding 1).
+                // The line was read and is discarded: it counts toward
+                // the meter even though it faults (review rework 1, F1).
+                *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                 self.poisoned = true;
                 return Err(Error::Provider {
                     code: "mcp/too-complex".to_string(),
@@ -2055,6 +2104,9 @@ impl<T: McpTransport> McpSession<T> {
                 // A shape whose token count understates its node count (a chain
                 // of single-element arrays) is caught on the tree.
                 Ok(response) if json_too_many_nodes(&response) => {
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::Provider {
                         code: "mcp/too-complex".to_string(),
@@ -2066,6 +2118,9 @@ impl<T: McpTransport> McpSession<T> {
                     if json_text_bad_number(&line)
                         || json_has_unrepresentable_number(&response) =>
                 {
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::Provider {
                         code: "mcp/bad-number".to_string(),
@@ -2073,12 +2128,18 @@ impl<T: McpTransport> McpSession<T> {
                 }
                 Ok(response) => response,
                 Err(_) if text_fails_only_on_a_number(&line) => {
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::Provider {
                         code: "mcp/bad-number".to_string(),
                     });
                 }
                 Err(_) => {
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::Provider {
                         code: "mcp/bad-response".to_string(),
@@ -2089,6 +2150,9 @@ impl<T: McpTransport> McpSession<T> {
             // mismatched id means the peer is confused or hostile; do not accept
             // its payload as the answer to a different call.
             let Some(object) = response.as_object() else {
+                // The line was read and is discarded: it counts toward
+                // the meter even though it faults (review rework 1, F1).
+                *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                 self.poisoned = true;
                 return Err(Error::Provider {
                     code: "mcp/bad-response".to_string(),
@@ -2104,6 +2168,9 @@ impl<T: McpTransport> McpSession<T> {
                     let has_result = object.get("result").is_some();
                     let has_error = object.get("error").is_some();
                     if !has_result && !has_error {
+                        // The line was read and is discarded: it counts toward
+                        // the meter even though it faults (review rework 1, F1).
+                        *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                         self.poisoned = true;
                         return Err(Error::Provider {
                             code: "mcp/bad-response".to_string(),
@@ -2113,14 +2180,20 @@ impl<T: McpTransport> McpSession<T> {
                         // JSON-RPC forbids both members; preferring `error`
                         // let a peer choose which outcome the caller sees
                         // (round 24, #6).
+                        // The line was read and is discarded: it counts toward
+                        // the meter even though it faults (review rework 1, F1).
+                        *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                         self.poisoned = true;
                         return Err(Error::Provider {
                             code: "mcp/bad-response".to_string(),
                         });
                     }
                     // The answer is the value; the skipped frames are the
-                    // bytes the meter must still charge (R2-R08B-09).
-                    return Ok((response, dropped));
+                    // bytes the meter must still charge (R2-R08B-09). The
+                    // answer line's length returns with it, so the caller
+                    // can charge the line's bytes beyond the value too
+                    // (review rework 1, F2).
+                    return Ok((response, line.len()));
                 }
                 // A notification has no `id` and is not an answer to this
                 // request. Skip a bounded number so progress and log
@@ -2131,7 +2204,7 @@ impl<T: McpTransport> McpSession<T> {
                     // before the parse, so this only reaches the grant itself
                     // and never passes it (round 41, F1).
                     spent = spent.saturating_add(line.len());
-                    dropped = dropped.saturating_add(line.len() as u64);
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     skipped += 1;
                     if skipped > MAX_MCP_NOTIFICATIONS {
                         self.poisoned = true;
@@ -2144,12 +2217,18 @@ impl<T: McpTransport> McpSession<T> {
                     // A server-initiated request (its own id) or a stale
                     // answer. Either way the stream no longer lines up with
                     // the requests this session sent.
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::Provider {
                         code: "mcp/id-mismatch".to_string(),
                     });
                 }
                 None => {
+                    // The line was read and is discarded: it counts toward
+                    // the meter even though it faults (review rework 1, F1).
+                    *dropped_out = (*dropped_out).saturating_add(line.len() as u64);
                     self.poisoned = true;
                     return Err(Error::Provider {
                         code: "mcp/bad-response".to_string(),
@@ -2220,34 +2299,49 @@ impl<T: McpTransport> Provider for McpSession<T> {
     }
 
     fn invoke(&mut self, object: u64, call: &Call) -> Result<Response> {
+        // The trait default does this; kept explicit so a reader sees the
+        // measured path is the only implementation (review rework 1, F1).
+        self.invoke_measured(object, call).0
+    }
+
+    fn invoke_measured(&mut self, object: u64, call: &Call) -> (Result<Response>, u64) {
         if call.budget.max_wall_ms == 0 {
-            return Err(Error::BudgetExceeded("wall"));
+            return (Err(Error::BudgetExceeded("wall")), 0);
         }
         if call.budget.max_bytes == 0 {
             // A zero-byte grant cannot carry the answer. Checking it first
             // reports the budget for every argument size; the static line
             // ceiling used to mask it on a large request (round 24, #9).
-            return Err(Error::BudgetExceeded("byte"));
+            return (Err(Error::BudgetExceeded("byte")), 0);
         }
         if !call.payload.is_empty() {
             // The adapter builds `arguments` from the arguments; an envelope
             // payload would be dropped without the caller knowing
             // (round 3, #6).
-            return Err(Error::InvalidArgument(
-                "the MCP adapter does not accept an envelope payload",
-            ));
+            return (
+                Err(Error::InvalidArgument(
+                    "the MCP adapter does not accept an envelope payload",
+                )),
+                0,
+            );
         }
         if args_contain_secret(&call.args) {
-            return Err(Error::ToolPolicy(
-                "a secret argument cannot be sent to an external peer",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "a secret argument cannot be sent to an external peer",
+                )),
+                0,
+            );
         }
         if call.path_scope.is_some() {
             // JSON arguments are not `Value::Path`: the kernel cannot check
             // them, so a scope here would be inert (round 9, F-1).
-            return Err(Error::ToolPolicy(
-                "this adapter cannot enforce a path scope",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "this adapter cannot enforce a path scope",
+                )),
+                0,
+            );
         }
         // The grant bounds the arguments before they are serialized: a JSON
         // line built from a ten-megabyte map under a one-byte grant was work
@@ -2260,31 +2354,41 @@ impl<T: McpTransport> Provider for McpSession<T> {
         let mut arg_bytes = 0u64;
         for arg in &call.args {
             let Some(next) = arg_bytes.checked_add(Arg::wire_size(arg)) else {
-                return Err(Error::BudgetExceeded("byte"));
+                return (Err(Error::BudgetExceeded("byte")), 0);
             };
             arg_bytes = next;
         }
         if arg_bytes > call.budget.max_bytes {
-            return Err(Error::BudgetExceeded("byte"));
+            return (Err(Error::BudgetExceeded("byte")), 0);
         }
         // The method before the tool lookup: an out-of-range object and a bad
         // method reported the object refusal here while the other three
         // reported the method, which fingerprints the adapter (round 41, F3).
         if !self.tools.iter().any(|tool| tool.name == call.method) {
-            return Err(Error::MethodNotGranted {
-                method: call.method.clone(),
-            });
+            return (
+                Err(Error::MethodNotGranted {
+                    method: call.method.clone(),
+                }),
+                0,
+            );
         }
-        let index =
-            usize::try_from(object).map_err(|_| Error::InvalidArgument("unknown MCP tool"))?;
-        let tool = self
-            .tools
-            .get(index)
-            .ok_or(Error::InvalidArgument("unknown MCP tool"))?;
+        // No bytes have moved yet on either refusal, so the dropped count
+        // is 0 (review rework 1, F1).
+        let index = match usize::try_from(object) {
+            Ok(index) => index,
+            Err(_) => return (Err(Error::InvalidArgument("unknown MCP tool")), 0),
+        };
+        let tool = match self.tools.get(index) {
+            Some(tool) => tool,
+            None => return (Err(Error::InvalidArgument("unknown MCP tool")), 0),
+        };
         if tool.name != call.method {
-            return Err(Error::MethodNotGranted {
-                method: call.method.clone(),
-            });
+            return (
+                Err(Error::MethodNotGranted {
+                    method: call.method.clone(),
+                }),
+                0,
+            );
         }
         let mut arguments = serde_json::Map::new();
         for (index, arg) in call.args.iter().enumerate() {
@@ -2293,24 +2397,33 @@ impl<T: McpTransport> Provider for McpSession<T> {
                     if contains_module(value) {
                         // The JSON form is the byte length, so the peer would
                         // act on a request the caller never made (round 5, #2).
-                        return Err(Error::InvalidArgument(
-                            "an MCP argument cannot carry a module",
-                        ));
+                        return (
+                            Err(Error::InvalidArgument(
+                                "an MCP argument cannot carry a module",
+                            )),
+                            0,
+                        );
                     }
                     if contains_nonfinite(value) {
                         // JSON has no NaN or infinities: serialising one hands
                         // the peer a null nobody wrote (round 6).
-                        return Err(Error::InvalidArgument(
-                            "an MCP argument cannot carry a non-finite number",
-                        ));
+                        return (
+                            Err(Error::InvalidArgument(
+                                "an MCP argument cannot carry a non-finite number",
+                            )),
+                            0,
+                        );
                     }
                     if crate::kernel::value_too_deep(value, crate::wire::MAX_VALUE_DEPTH) {
                         // `value_to_json` recurses; a caller-built value past
                         // the wire depth would abort the stack where no
                         // `catch_unwind` can help (round 25, #1).
-                        return Err(Error::InvalidArgument(
-                            "an MCP argument is nested too deeply",
-                        ));
+                        return (
+                            Err(Error::InvalidArgument(
+                                "an MCP argument is nested too deeply",
+                            )),
+                            0,
+                        );
                     }
                     arguments.insert(format!("arg{index}"), value_to_json(value));
                 }
@@ -2318,7 +2431,10 @@ impl<T: McpTransport> Provider for McpSession<T> {
                 // adapter used to drop it and call the tool with the rest
                 // (round 4, #3).
                 Arg::Cap(_) | Arg::Promise(_) => {
-                    return Err(Error::InvalidArgument("an MCP argument must be a value"))
+                    return (
+                        Err(Error::InvalidArgument("an MCP argument must be a value")),
+                        0,
+                    )
                 }
             }
         }
@@ -2340,34 +2456,48 @@ impl<T: McpTransport> Provider for McpSession<T> {
             // Nothing leaves a poisoned session, so this refusal is not a
             // withheld reply (the post-send mapping below assumes the request
             // left), and it is not a served call either (round 48, F-8).
-            return Err(Error::Provider {
-                code: "mcp/desync".to_string(),
-            });
+            return (
+                Err(Error::Provider {
+                    code: "mcp/desync".to_string(),
+                }),
+                0,
+            );
         }
         // Count admitted calls only: a zero-grant or policy refusal is not a
         // served call (round 31, F7).
         self.calls += 1;
-        let (response, dropped_bytes) = match self.request_within(
+        // Skipped-frame bytes for the kernel to charge on every exit
+        // (review rework 1, F1): the request line went out and the peer's
+        // answer line came back, so both count even when the answer faults.
+        let mut dropped = 0u64;
+        let (response, answer_line_len) = match self.request_within(
             "tools/call",
             json!({ "name": tool.name, "arguments": Json::Object(arguments) }),
             Some(deadline),
             Some(max_line),
+            &mut dropped,
         ) {
-            Ok((response, dropped_bytes)) => (response, dropped_bytes),
+            Ok((response, answer_line_len)) => (response, answer_line_len),
             // The request left, so the peer may have run the tool: the class
             // says the reply was withheld; a send failure keeps its own code
             // (round 42, M-1).
             Err(error) => {
                 let after_send = self.after_send;
-                return Err(if after_send {
-                    // An MCP tool has no read-only declaration of its own; the
-                    // capability's flag is the only signal (round 42, M-1).
-                    withhold_after_send(error, !call.read_only)
-                } else {
-                    error
-                });
+                return (
+                    Err(if after_send {
+                        // An MCP tool has no read-only declaration of its own; the
+                        // capability's flag is the only signal (round 42, M-1).
+                        withhold_after_send(error, !call.read_only)
+                    } else {
+                        error
+                    }),
+                    dropped,
+                );
             }
         };
+        // The whole answer line moved, not only the value inside it: its
+        // bytes beyond the value count too (review rework 1, F2).
+        let answer_dropped = dropped.saturating_add(answer_line_len as u64);
         if let Some(error) = response.get("error") {
             let Some(code) = error.get("code").and_then(Json::as_i64) else {
                 // A missing or non-integer code is a malformed answer, not
@@ -2376,16 +2506,22 @@ impl<T: McpTransport> Provider for McpSession<T> {
                 // session is poisoned like every other answer-side fault
                 // (round 57, L-3).
                 self.poisoned = true;
-                return Err(withhold_after_send(
-                    Error::Provider {
-                        code: "mcp/bad-response".to_string(),
-                    },
-                    !call.read_only,
-                ));
+                return (
+                    Err(withhold_after_send(
+                        Error::Provider {
+                            code: "mcp/bad-response".to_string(),
+                        },
+                        !call.read_only,
+                    )),
+                    answer_dropped,
+                );
             };
-            return Err(Error::Provider {
-                code: format!("mcp/{code}"),
-            });
+            return (
+                Err(Error::Provider {
+                    code: format!("mcp/{code}"),
+                }),
+                answer_dropped,
+            );
         }
         // The peer chooses the shape the kernel sees: a missing or non-object
         // `result` is a malformed answer, not a value (round 58, L-6).
@@ -2394,33 +2530,49 @@ impl<T: McpTransport> Provider for McpSession<T> {
             .filter(|value| Json::is_object(value))
         else {
             self.poisoned = true;
-            return Err(withhold_after_send(
-                Error::Provider {
-                    code: "mcp/bad-response".to_string(),
-                },
-                !call.read_only,
-            ));
+            return (
+                Err(withhold_after_send(
+                    Error::Provider {
+                        code: "mcp/bad-response".to_string(),
+                    },
+                    !call.read_only,
+                )),
+                answer_dropped,
+            );
         };
         // `request_within` already refused a response whose tree or text holds
         // a number with no `Value` form, so the result is representable here.
         let value = json_to_value(result);
+        // The answer line's bytes beyond the value count as dropped too
+        // (review rework 1, F2): the line carried framing the value does
+        // not keep. From the skipped frames only, not from
+        // `answer_dropped`: that already holds the whole line, and adding
+        // the extra on top of it would bill the line twice.
+        let line_extra = (answer_line_len as u64).saturating_sub(value.wire_size());
+        let dropped_total = dropped.saturating_add(line_extra);
         if crate::kernel::value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
             // A tree past the wire shape is an illegal answer, not a caller
             // budget: the session is poisoned like any other malformed frame
             // (round 49, L-4), and a writable call reports it as withheld
             // because the tool already ran (round 50, F-2).
             self.poisoned = true;
-            return Err(withhold_after_send(
-                Error::Provider {
-                    code: "mcp/too-complex".to_string(),
-                },
-                !call.read_only,
-            ));
+            return (
+                Err(withhold_after_send(
+                    Error::Provider {
+                        code: "mcp/too-complex".to_string(),
+                    },
+                    !call.read_only,
+                )),
+                dropped_total,
+            );
         }
-        Ok(Response::Counted {
-            value,
-            dropped_bytes,
-        })
+        (
+            Ok(Response::Counted {
+                value,
+                dropped_bytes: dropped_total,
+            }),
+            dropped_total,
+        )
     }
 }
 
@@ -3239,19 +3391,15 @@ impl HttpTool {
         ceiling_ms: u64,
         static_ceiling: usize,
         grant: usize,
+        dropped_out: &mut u64,
     ) -> Result<(u16, Vec<u8>, u64)> {
-        // A cap-derived refusal is a budget exhaustion when the capability's
-        // grant set the cap, and a provider framing fault otherwise
-        // (round 25, #7).
-        let capped = |code: &'static str, grant_bound: bool| {
-            if grant_bound {
-                Error::BudgetExceeded("byte")
-            } else {
-                Error::Provider {
-                    code: code.to_string(),
-                }
-            }
-        };
+        // Bytes the adapter read and discarded, for the caller to charge on
+        // every exit (R2-R08B-09 review rework 1, F1): the head on success,
+        // the reader's consumed count on failure -- see `read_response`.
+        // Zero until the response is read: a refusal before the socket
+        // answers moved no response bytes (the request was charged at queue
+        // time, and its head is the documented residual).
+        *dropped_out = 0;
         // `new` normalises the scheme to lower case, so the split sees
         // exactly `http`, or `https` when the `http-tls` feature compiled
         // the TLS stack in. Anything else is a base `new` never admitted
@@ -3450,6 +3598,54 @@ impl HttpTool {
         }
         stream.flush().map_err(map_http_write)?;
         let mut reader = DeadlineReader::new(stream, deadline);
+        // The read phase reports the bytes it consumed even when it refuses:
+        // `read_response` returns the head on success and the reader holds
+        // the consumed count on failure (R2-R08B-09 review rework 1, F1).
+        // The wrapper below is the only place the two channels meet, so no
+        // refusal path can drop the count by forgetting to set it.
+        match Self::read_response(&mut reader, method, header_cap, grant_bound, max_body) {
+            Ok(triple) => {
+                *dropped_out = triple.2;
+                Ok(triple)
+            }
+            Err(error) => {
+                *dropped_out = reader.consumed_bytes();
+                Err(error)
+            }
+        }
+    }
+
+    /// Read one HTTP response: status line, header block, body.
+    ///
+    /// The head the peer sent is reported as the third tuple element on
+    /// success; on failure the caller reads the consumed count off the
+    /// reader instead (`perform` reports it -- see there). The head is the
+    /// bytes the meter charges even when the answer is then refused
+    /// (R2-R08B-09 review rework 1, F1): a non-2xx status, a header fault,
+    /// a body past its ceiling, a truncated body and a timeout after the
+    /// head all return through here, and the reader's `consumed` count
+    /// holds the head plus any body already read on every one of those
+    /// exits. An associated function, not a method: the read phase uses no
+    /// `HttpTool` state, only the reader and the ceilings.
+    fn read_response(
+        reader: &mut DeadlineReader,
+        method: &str,
+        header_cap: usize,
+        grant_bound: bool,
+        max_body: usize,
+    ) -> Result<(u16, Vec<u8>, u64)> {
+        // A cap-derived refusal is a budget exhaustion when the capability's
+        // grant set the cap, and a provider framing fault otherwise
+        // (round 25, #7).
+        let capped = |code: &'static str, grant_bound: bool| {
+            if grant_bound {
+                Error::BudgetExceeded("byte")
+            } else {
+                Error::Provider {
+                    code: code.to_string(),
+                }
+            }
+        };
         // Every line is read under a cap, and the block has its own budget: a
         // hostile endpoint that streams headers would otherwise grow a `String`
         // until the allocator aborts the process (outside `catch_unwind`).
@@ -3657,7 +3853,6 @@ impl HttpTool {
         Ok((status, body, header_bytes as u64))
     }
 }
-
 impl Provider for HttpTool {
     fn name(&self) -> &'static str {
         "http"
@@ -3681,39 +3876,54 @@ impl Provider for HttpTool {
     }
 
     fn invoke(&mut self, _object: u64, call: &Call) -> Result<Response> {
+        // The trait default does this; kept explicit so a reader sees the
+        // measured path is the only implementation (review rework 1, F1).
+        self.invoke_measured(_object, call).0
+    }
+
+    fn invoke_measured(&mut self, _object: u64, call: &Call) -> (Result<Response>, u64) {
         if call.budget.max_wall_ms == 0 {
             // A zero grant is a refusal, not a one-millisecond grant: the
             // adapters used `.max(1)` and did the work anyway (round 4, #5).
-            return Err(Error::BudgetExceeded("wall"));
+            return (Err(Error::BudgetExceeded("wall")), 0);
         }
         if call.budget.max_bytes == 0 {
             // A zero-byte grant cannot carry an answer; do not open a socket
             // (round 21, F7).
-            return Err(Error::BudgetExceeded("byte"));
+            return (Err(Error::BudgetExceeded("byte")), 0);
         }
         if !call.payload.is_empty() {
             // This adapter sends the body it builds from the arguments; an
             // envelope payload would be silently dropped (round 3, #6).
-            return Err(Error::InvalidArgument(
-                "the HTTP adapter does not accept an envelope payload",
-            ));
+            return (
+                Err(Error::InvalidArgument(
+                    "the HTTP adapter does not accept an envelope payload",
+                )),
+                0,
+            );
         }
         if args_contain_secret(&call.args) {
             // The placeholder is not the value: an external peer that acts on
             // `***SECRET***` acts on data the caller never approved
             // (round 3, #7).
-            return Err(Error::ToolPolicy(
-                "a secret argument cannot be sent to an external peer",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "a secret argument cannot be sent to an external peer",
+                )),
+                0,
+            );
         }
         if call.path_scope.is_some() {
             // The kernel's scope check compares dotted paths, which means
             // nothing for a `/`-separated URL path: a scoped HTTP capability
             // would look confined while only the allow-list confined it
             // (round 26, #1). The other adapters refuse the same way.
-            return Err(Error::ToolPolicy(
-                "this adapter cannot enforce a path scope",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "this adapter cannot enforce a path scope",
+                )),
+                0,
+            );
         }
         // The grant bounds the argument bytes before the adapter serializes
         // them: a one-byte grant with a ten-megabyte map built the JSON first
@@ -3724,20 +3934,23 @@ impl Provider for HttpTool {
         let mut arg_bytes = 0u64;
         for arg in &call.args {
             let Some(next) = arg_bytes.checked_add(Arg::wire_size(arg)) else {
-                return Err(Error::BudgetExceeded("byte"));
+                return (Err(Error::BudgetExceeded("byte")), 0);
             };
             arg_bytes = next;
         }
         if arg_bytes > call.budget.max_bytes {
-            return Err(Error::BudgetExceeded("byte"));
+            return (Err(Error::BudgetExceeded("byte")), 0);
         }
         // Method before shape: the other three adapters report the method
         // refusal first, and the difference fingerprints the adapter for the
         // same malformed call (round 39, F3).
         if !matches!(call.method.as_str(), "get" | "post" | "request") {
-            return Err(Error::MethodNotGranted {
-                method: call.method.clone(),
-            });
+            return (
+                Err(Error::MethodNotGranted {
+                    method: call.method.clone(),
+                }),
+                0,
+            );
         }
         let takes_method_text = call.method == "request";
         for arg in &call.args {
@@ -3751,15 +3964,21 @@ impl Provider for HttpTool {
                     // a text argument reached them and was dropped, so the
                     // peer acted without data the caller approved
                     // (round 5, #1).
-                    return Err(Error::InvalidArgument(
-                        "get and post take no method text; use request",
-                    ));
+                    return (
+                        Err(Error::InvalidArgument(
+                            "get and post take no method text; use request",
+                        )),
+                        0,
+                    );
                 }
                 Arg::Value(Value::Path(_)) | Arg::Value(Value::Map(_)) => {}
                 Arg::Value(_) | Arg::Cap(_) | Arg::Promise(_) => {
-                    return Err(Error::InvalidArgument(
-                        "an HTTP argument is a method text, a path or a body object",
-                    ))
+                    return (
+                        Err(Error::InvalidArgument(
+                            "an HTTP argument is a method text, a path or a body object",
+                        )),
+                        0,
+                    )
                 }
             }
         }
@@ -3779,19 +3998,32 @@ impl Provider for HttpTool {
                 // which aliases an allowlisted method into another one
                 // (round 3, #5).
                 if requested.len() > 1 {
-                    return Err(Error::InvalidArgument("an HTTP request names one method"));
+                    return (
+                        Err(Error::InvalidArgument("an HTTP request names one method")),
+                        0,
+                    );
                 }
-                requested
-                    .first()
-                    .map(|text| text.to_ascii_uppercase())
+                // No bytes have moved yet on this refusal, so the dropped
+                // count is 0 (review rework 1, F1).
+                match requested.first().map(|text| text.to_ascii_uppercase()) {
+                    Some(method) => method,
                     // Guessing `GET` would act on a method the caller never
                     // named (round 11, #5).
-                    .ok_or(Error::InvalidArgument("an HTTP request names one method"))?
+                    None => {
+                        return (
+                            Err(Error::InvalidArgument("an HTTP request names one method")),
+                            0,
+                        );
+                    }
+                }
             }
             other => {
-                return Err(Error::MethodNotGranted {
-                    method: other.to_string(),
-                })
+                return (
+                    Err(Error::MethodNotGranted {
+                        method: other.to_string(),
+                    }),
+                    0,
+                )
             }
         };
         // The method text is interpolated into the request line, where only
@@ -3800,7 +4032,7 @@ impl Provider for HttpTool {
         // in a vendor method are legal, and anything outside the token set
         // splits the request line.
         if method.is_empty() || !method.bytes().all(is_http_token) {
-            return Err(Error::ToolPolicy("the HTTP method is not a token"));
+            return (Err(Error::ToolPolicy("the HTTP method is not a token")), 0);
         }
         // The path is a `Value::Path` and nothing else. Accepting a text
         // argument that starts with `/` would give a caller a second, invisible
@@ -3818,12 +4050,22 @@ impl Provider for HttpTool {
             // The adapter used to take the first and drop the rest, so a caller
             // could hand it two paths and believe both were used
             // (round 3, #6).
-            return Err(Error::InvalidArgument("an HTTP request names one path"));
+            return (
+                Err(Error::InvalidArgument("an HTTP request names one path")),
+                0,
+            );
         }
-        let path = paths
-            .first()
-            .map(|path| (*path).clone())
-            .ok_or(Error::InvalidArgument("an HTTP path argument is required"))?;
+        // No bytes have moved yet on this refusal, so the dropped count
+        // is 0 (review rework 1, F1).
+        let path = match paths.first().map(|path| (*path).clone()) {
+            Some(path) => path,
+            None => {
+                return (
+                    Err(Error::InvalidArgument("an HTTP path argument is required")),
+                    0,
+                );
+            }
+        };
         // The path reaches the request line verbatim. The allowlist gates it,
         // but a configuration entry that contains a control character would be
         // request splitting, so refuse the bytes outright.
@@ -3831,27 +4073,36 @@ impl Provider for HttpTool {
             // Control characters split the request; bytes above ASCII are not
             // percent-encoded by this adapter and would reach the wire as
             // non-ASCII in a request line (round 3, #8).
-            return Err(Error::ToolPolicy(
-                "a path argument must be printable ASCII without spaces",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "a path argument must be printable ASCII without spaces",
+                )),
+                0,
+            );
         }
         // The allow-list is an exact string match while the peer normalizes:
         // an ambiguous path is refused before the allowlist is consulted, and
         // `new` drops such an entry (round 27, #4; round 29, F4).
         if Self::ambiguous_path(&path) {
-            return Err(Error::ToolPolicy(
-                "a path with a dot segment, escape, query or fragment is refused",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "a path with a dot segment, escape, query or fragment is refused",
+                )),
+                0,
+            );
         }
         // The base is the operator's endpoint, but a control character in it is a
         // request split waiting for a configuration mistake (round 3, #8).
         if self.base.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
-            return Err(Error::ToolPolicy(
-                "the HTTP base contains whitespace or a control character",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "the HTTP base contains whitespace or a control character",
+                )),
+                0,
+            );
         }
         if !self.allow.contains(&(method.to_string(), path.clone())) {
-            return Err(Error::ToolPolicy("path is not on the allowlist"));
+            return (Err(Error::ToolPolicy("path is not on the allowlist")), 0);
         }
         let bodies: Vec<&std::collections::BTreeMap<String, Value>> = call
             .args
@@ -3862,17 +4113,23 @@ impl Provider for HttpTool {
             })
             .collect();
         if bodies.len() > 1 {
-            return Err(Error::InvalidArgument(
-                "an HTTP request names one body object",
-            ));
+            return (
+                Err(Error::InvalidArgument(
+                    "an HTTP request names one body object",
+                )),
+                0,
+            );
         }
         if !takes_request_body(&method) && !bodies.is_empty() {
             // A body on a method defined without content is dropped by the old
             // adapter: the caller believes it sent data that never left
             // (round 3, #6).
-            return Err(Error::InvalidArgument(
-                "this HTTP method does not carry a body",
-            ));
+            return (
+                Err(Error::InvalidArgument(
+                    "this HTTP method does not carry a body",
+                )),
+                0,
+            );
         }
         let body = if takes_request_body(&method) {
             // A bodyless POST used to send the four bytes `null` under
@@ -3887,25 +4144,37 @@ impl Provider for HttpTool {
                     if entries.values().any(|value| {
                         crate::kernel::value_too_deep(value, crate::wire::MAX_VALUE_DEPTH - 1)
                     }) {
-                        return Err(Error::InvalidArgument("an HTTP body is nested too deeply"));
+                        return (
+                            Err(Error::InvalidArgument("an HTTP body is nested too deeply")),
+                            0,
+                        );
                     }
                     let value = Value::Map((*entries).clone());
                     if contains_module(&value) {
                         // The JSON form of a module is its length: the peer
                         // would act on a body the caller never wrote
                         // (round 5, #2).
-                        return Err(Error::InvalidArgument("an HTTP body cannot carry a module"));
+                        return (
+                            Err(Error::InvalidArgument("an HTTP body cannot carry a module")),
+                            0,
+                        );
                     }
                     if contains_nonfinite(&value) {
                         // JSON has no NaN or infinities: serialising one hands
                         // the peer a null nobody wrote (round 6).
-                        return Err(Error::InvalidArgument(
-                            "an HTTP body cannot carry a non-finite number",
-                        ));
+                        return (
+                            Err(Error::InvalidArgument(
+                                "an HTTP body cannot carry a non-finite number",
+                            )),
+                            0,
+                        );
                     }
                     if crate::kernel::value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
                         // `value_to_json` recurses (round 25, #1).
-                        return Err(Error::InvalidArgument("an HTTP body is nested too deeply"));
+                        return (
+                            Err(Error::InvalidArgument("an HTTP body is nested too deeply")),
+                            0,
+                        );
                     }
                     {
                         // Same cap as the request line: JSON escaping can
@@ -3920,13 +4189,16 @@ impl Provider for HttpTool {
                         let static_bound = static_cap < grant_cap;
                         let mut writer = CappedWriter::new(grant_cap.min(static_cap));
                         if serde_json::to_writer(&mut writer, &value_to_json(&value)).is_err() {
-                            return Err(if !writer.exceeded {
-                                Error::InvalidArgument("the HTTP body cannot be serialised")
-                            } else if static_bound {
-                                Error::ToolPolicy("request too large")
-                            } else {
-                                Error::BudgetExceeded("byte")
-                            });
+                            return (
+                                Err(if !writer.exceeded {
+                                    Error::InvalidArgument("the HTTP body cannot be serialised")
+                                } else if static_bound {
+                                    Error::ToolPolicy("request too large")
+                                } else {
+                                    Error::BudgetExceeded("byte")
+                                }),
+                                0,
+                            );
                         }
                         writer.out
                     }
@@ -3940,10 +4212,10 @@ impl Provider for HttpTool {
                 // The capability's grant is the tighter authority, so the
                 // refusal names the budget rather than a tool policy
                 // (round 25, #2).
-                return Err(Error::BudgetExceeded("byte"));
+                return (Err(Error::BudgetExceeded("byte")), 0);
             }
             if body.len() > self.max_request.min(MAX_REQUEST_BYTES) {
-                return Err(Error::ToolPolicy("request too large"));
+                return (Err(Error::ToolPolicy("request too large")), 0);
             }
             Some(body)
         } else {
@@ -3960,14 +4232,22 @@ impl Provider for HttpTool {
             // A base with a path or a control character is a configuration
             // fault, not a request the adapter may reinterpret (round 52,
             // F-1/F-5).
-            return Err(Error::ToolPolicy(
-                "an HTTP base URL must be a scheme and an authority",
-            ));
+            return (
+                Err(Error::ToolPolicy(
+                    "an HTTP base URL must be a scheme and an authority",
+                )),
+                0,
+            );
         }
         let mutating = self.mutating(&call.method);
         // Count admitted calls only (round 31, F7).
         self.calls += 1;
         self.after_send = false;
+        // Header bytes for the kernel to charge on every exit (review
+        // rework 1, F1): the head moved even when the status refuses the
+        // call, and the body was abandoned unread on a non-2xx (its bytes
+        // are a documented residual, not counted here).
+        let mut dropped = 0u64;
         let (status, response, header_bytes) = match self.perform(
             &method,
             &path,
@@ -3975,6 +4255,7 @@ impl Provider for HttpTool {
             call.budget.max_wall_ms,
             static_ceiling,
             grant,
+            &mut dropped,
         ) {
             Ok(pair) => pair,
             // Withhold only when the request actually left: a resolve, connect or
@@ -3983,11 +4264,14 @@ impl Provider for HttpTool {
             // (round 43, F-2).
             Err(error) => {
                 let sent = self.after_send;
-                return Err(if sent {
-                    withhold_after_send(error, mutating)
-                } else {
-                    error
-                });
+                return (
+                    Err(if sent {
+                        withhold_after_send(error, mutating)
+                    } else {
+                        error
+                    }),
+                    dropped,
+                );
             }
         };
         if !(200..300).contains(&status) {
@@ -3995,12 +4279,15 @@ impl Provider for HttpTool {
             // redirects, so a caller that saw `Ok` would believe a mutating
             // request ran (round 12, F-7). A writable call may have run anyway,
             // so it reports the withheld reply (round 42, M-1).
-            return Err(withhold_after_send(
-                Error::Provider {
-                    code: format!("http/{status}"),
-                },
-                mutating,
-            ));
+            return (
+                Err(withhold_after_send(
+                    Error::Provider {
+                        code: format!("http/{status}"),
+                    },
+                    mutating,
+                )),
+                header_bytes,
+            );
         }
         // A binary answer is not text: transcoding it inserts replacement
         // characters the peer never wrote (round 12, F-6).
@@ -4008,12 +4295,18 @@ impl Provider for HttpTool {
         let text = match String::from_utf8(response) {
             Ok(text) => text,
             Err(error) => {
-                return Ok(Response::Counted {
-                    value: Value::Module(error.into_bytes()),
-                    dropped_bytes: header_bytes,
-                });
+                return (
+                    Ok(Response::Counted {
+                        value: Value::Module(error.into_bytes()),
+                        dropped_bytes: header_bytes,
+                    }),
+                    header_bytes,
+                );
             }
         };
+        // The whole body was read and is discarded on every refusal below,
+        // so it counts alongside the head (review rework 1, F1).
+        let body_dropped = header_bytes.saturating_add(text.len() as u64);
         // RFC 8259 lets a parser ignore a leading byte-order mark; serde_json
         // does not, and an unstripped one would hide a huge array from the size
         // gate and the number scan (round 17, F-5). Whitespace and repeated
@@ -4036,12 +4329,15 @@ impl Provider for HttpTool {
             // A chain of arrays has no tokens, so the token gate let it reach
             // serde's own limit and the answer was served as text (round 51,
             // finding 1).
-            return Err(withhold_after_send(
-                Error::Provider {
-                    code: "http/too-complex".to_string(),
-                },
-                mutating,
-            ));
+            return (
+                Err(withhold_after_send(
+                    Error::Provider {
+                        code: "http/too-complex".to_string(),
+                    },
+                    mutating,
+                )),
+                body_dropped,
+            );
         }
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
             && json_text_too_complex(json_text, MAX_JSON_NODES)
@@ -4049,60 +4345,78 @@ impl Provider for HttpTool {
             // The answer arrived: for a mutating method the effect may stand,
             // and a pre-effect class would let the caller retry a write
             // (round 43, F-3).
-            return Err(withhold_after_send(
-                Error::Provider {
-                    code: "http/too-complex".to_string(),
-                },
-                mutating,
-            ));
-        }
-        let value = match serde_json::from_str::<Json>(json_text) {
-            Ok(json) if json_too_many_nodes(&json) => {
-                return Err(withhold_after_send(
+            return (
+                Err(withhold_after_send(
                     Error::Provider {
                         code: "http/too-complex".to_string(),
                     },
                     mutating,
-                ));
+                )),
+                body_dropped,
+            );
+        }
+        let value = match serde_json::from_str::<Json>(json_text) {
+            Ok(json) if json_too_many_nodes(&json) => {
+                return (
+                    Err(withhold_after_send(
+                        Error::Provider {
+                            code: "http/too-complex".to_string(),
+                        },
+                        mutating,
+                    )),
+                    body_dropped,
+                );
             }
             Ok(json)
                 if json_has_unrepresentable_number(&json) || json_text_bad_number(json_text) =>
             {
-                return Err(withhold_after_send(
-                    Error::Provider {
-                        code: "http/bad-number".to_string(),
-                    },
-                    mutating,
-                ));
+                return (
+                    Err(withhold_after_send(
+                        Error::Provider {
+                            code: "http/bad-number".to_string(),
+                        },
+                        mutating,
+                    )),
+                    body_dropped,
+                );
             }
             Ok(json) => {
                 let value = json_to_value(&json);
                 if crate::kernel::value_too_deep(&value, crate::wire::MAX_VALUE_DEPTH) {
                     // The answer's shape is the peer's fault, not the caller's
                     // budget (round 49, L-4).
-                    return Err(withhold_after_send(
-                        Error::Provider {
-                            code: "http/too-complex".to_string(),
-                        },
-                        mutating,
-                    ));
+                    return (
+                        Err(withhold_after_send(
+                            Error::Provider {
+                                code: "http/too-complex".to_string(),
+                            },
+                            mutating,
+                        )),
+                        body_dropped,
+                    );
                 }
                 value
             }
             Err(_) if text_fails_only_on_a_number(json_text) => {
-                return Err(withhold_after_send(
-                    Error::Provider {
-                        code: "http/bad-number".to_string(),
-                    },
-                    mutating,
-                ));
+                return (
+                    Err(withhold_after_send(
+                        Error::Provider {
+                            code: "http/bad-number".to_string(),
+                        },
+                        mutating,
+                    )),
+                    body_dropped,
+                );
             }
             Err(_) => Value::Text(text),
         };
-        Ok(Response::Counted {
-            value,
-            dropped_bytes: header_bytes,
-        })
+        (
+            Ok(Response::Counted {
+                value,
+                dropped_bytes: header_bytes,
+            }),
+            header_bytes,
+        )
     }
 }
 

@@ -11,6 +11,17 @@ and `#[non_exhaustive]` on `Event`, the `ARRL` v2 log, a purpose-separate receip
 key, `ReceiptLog::snapshot`/`repair_tail`, `Snapshot`, `derive_receipt_key`,
 `Agent::receipt_key`/`set_receipt_sequence`, and `Receipt::fields_are_representable`.
 
+Dropped bytes are charged on every exit (R2-R08B-09 review rework 1):
+adapters report the bytes they read and discarded through
+`Response::Counted { value, dropped_bytes }` -- a new `Response`
+variant, now `#[non_exhaustive]` like `Event`, so future variants do
+not break exhaustive matches -- and dispatch charges the count on
+success, refusal and shape refusal alike, including the MCP answer
+line's bytes beyond the value. One call can still burn a shared
+capability's whole cumulative budget (`Budget.max_bytes` is both the
+per-call grant and the cumulative ceiling); see `docs/spec/wire.md`
+for the sizing guidance.
+
 Observability schema v2 (`active-rpc/observability/2`, RPC-46): the
 call-lifecycle events (`call.queued`, `call.refused`, `job.completed`) carry
 the bounded method label, and `call.queued` carries the charged `args_bytes`,

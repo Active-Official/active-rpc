@@ -364,7 +364,7 @@ clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
 Review of `507f1e9` (DeepSeek/max, landed 19:09:56 CST 2026-11-17, exit 0,
 read-only, static-only; 42 lines / 7,760 B, file
 `f1-r2persist05-rework12-review.txt` in the segment-320 gate folder): NOT
-CLEAN — 1 MEDIUM / 5 LOW, all genuine, all fixed in-round (fix record
+CLEAN — 1 MEDIUM / 5 LOW, all genuine, all fixed in-round in commit `eda4495` (fix record
 `records/F1-RPC/R2-PERSIST-05.md` §24). No injection block in this review —
 the prompt-injection count stays at NINE.
 
