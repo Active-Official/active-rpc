@@ -2828,8 +2828,9 @@ impl Agent {
     /// record whose id is `[0; 32]` is refused after the seal verifies — the id
     /// is not a record id (rework 9, F2). The record is also re-parsed through
     /// `CapabilityRecord::from_json` after the seal verifies, so every parser
-    /// invariant (lease/deadline pairing, ancestor ids, lineage ceiling)
-    /// holds on the in-process path too (rework 10, L1). The already-restored /
+    /// invariant (lease/deadline pairing, zero lease, name counts, ancestor
+    /// ids, self-ancestor, lineage ceiling) holds on the in-process path too
+    /// (rework 10, L1; rework 12, #1/#2/#8). The already-restored /
     /// already-live /
     /// no-longer-outstanding refusals share one order (restored -> live ->
     /// stranded) at the pre-claim, post-claim and final checks, so the same
@@ -3134,6 +3135,16 @@ impl Agent {
         // original — a restored capability that outlived its record. The
         // mint takes this absolute value directly.
         let restored_expires_at = ttl_ms.map(|ttl| now.saturating_add(ttl));
+        // (rework 12, #1) Belt and braces beside the parser's zero-lease
+        // refusal: `ttl_ms` is `Some(0)` only when the sealed lease is 0 —
+        // this arm already returned for `expires_at <= now`, so
+        // `expires_at - now` is at least 1 — and a zero lease must refuse
+        // before the claim, not at the final block after it is spent. The
+        // re-parse above already refuses it; this stays as defence in depth
+        // for a future parser change.
+        if ttl_ms == Some(0) {
+            return Err(Error::persistence("a record carries a zero lease"));
+        }
         // A record whose budget disables a ceiling is not restorable; it is a
         // durable refusal, not a bad argument from the caller.
         record
@@ -3635,7 +3646,10 @@ impl Agent {
     /// When the attributes carry no tool policy, the provider's policy is
     /// attached instead (RPC-41): a capability over an MCP, HTTP or process
     /// tool always carries the gate its adapter declares, unless the minter
-    /// supplied an explicit policy, which wins.
+    /// supplied an explicit policy, which wins. A durable mint is refused
+    /// when the sealed record it would produce would pass
+    /// `MAX_RECORD_BYTES` (rework 12, #7): every durable grant is
+    /// exportable.
     pub fn mint(
         &self,
         provider: ProviderId,
@@ -3682,6 +3696,37 @@ impl Agent {
             }
         }
         check_method_names(&attrs)?;
+        // (rework 12, #7) A durable grant whose sealed record would pass
+        // `MAX_RECORD_BYTES` is refused here, at mint, not at export: the
+        // count ceiling bounds how many names a grant carries, not how long
+        // they are, so 64 near-1024-byte methods mint fine and then fail
+        // every export at the re-parse — a grant that can never be exported.
+        // The probe measures the record the export would build (fields the
+        // mint cannot know taken at their largest); it runs after the
+        // provider-policy attach above, so the measured policy is the final
+        // one, and before any state is consumed (no serial, no meter, no
+        // cap), so the refusal burns nothing. Non-durable grants never
+        // touch a record and are unaffected.
+        if attrs.persistence == crate::cap::CapPersistence::Durable {
+            let provider_name = kernel
+                .facts
+                .get(&provider)
+                .map(|facts| facts.name.clone())
+                .ok_or(Error::InvalidArgument("unknown provider"))?;
+            let expires_at = attrs.ttl_ms.map(|ttl| kernel.now_ms.saturating_add(ttl));
+            let record_len = crate::persistence::CapabilityRecord::fresh_durable_record_len(
+                &provider_name,
+                object,
+                &attrs,
+                expires_at,
+                kernel.wall_clock,
+            );
+            if record_len > crate::persistence::MAX_RECORD_BYTES {
+                return Err(Error::InvalidArgument(
+                    "a durable capability's record would exceed its size ceiling",
+                ));
+            }
+        }
         if kernel.caps.len() >= MAX_CAPS {
             return Err(Error::BudgetExceeded("caps"));
         }

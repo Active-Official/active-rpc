@@ -728,7 +728,9 @@ fn an_attenuation_past_the_method_ceiling_is_refused() {
 /// A sealed record with one method over the ceiling does not restore. The seal
 /// covers the method set, so the tampered record has to be re-sealed with the
 /// deployment key first: the restore must judge the count, not the seal
-/// (RPC-07).
+/// (RPC-07). The refusal is `rpc/persistence`, not `rpc/invalid-argument`:
+/// the count is a record-shape invariant the parser settles (rework 12, #2),
+/// so any parser refusal on a record is the durable surface's code.
 #[cfg(feature = "test-utils")]
 #[test]
 fn a_restore_of_a_grant_over_the_ceiling_is_refused() {
@@ -748,7 +750,7 @@ fn a_restore_of_a_grant_over_the_ceiling_is_refused() {
     let error = agent
         .restore_capability_in_process_only(&over, &owner)
         .expect_err("a 65-method record is refused");
-    assert_eq!(error.code(), "rpc/invalid-argument", "{error}");
+    assert_eq!(error.code(), "rpc/persistence", "{error}");
 }
 
 /// The four ceilings are one number: if any layer drifts, a grant the kernel

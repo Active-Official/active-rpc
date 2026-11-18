@@ -584,6 +584,15 @@ impl CapabilityRecord {
                 return Err(Error::persistence("a record grants a malformed method"));
             }
         }
+        // The count is a record-shape invariant too: a sealed record with
+        // 65 methods used to parse here and then fail in the mint as
+        // `rpc/invalid-argument`, so the durable surface reported two
+        // classes for one fault (rework 12, #2).
+        if methods.len() > crate::kernel::MAX_METHODS_PER_GRANT {
+            return Err(Error::persistence(
+                "a record grants too many methods (at most 64)",
+            ));
+        }
         let budget = value
             .get("budget")
             .and_then(Json::as_object)
@@ -640,6 +649,12 @@ impl CapabilityRecord {
                     return Err(Error::persistence("a record names a malformed topic"));
                 }
             }
+            // Same record-shape rule as `methods` (rework 12, #2).
+            if topics.len() > crate::kernel::MAX_METHODS_PER_GRANT {
+                return Err(Error::persistence(
+                    "a record grants too many topics (at most 64)",
+                ));
+            }
         }
         // The writer always emits `publish`, so the canonical-text rule means
         // an absent field is refused before this default can apply. The default
@@ -673,6 +688,12 @@ impl CapabilityRecord {
                         // against the same rule here (round 38, F6).
                         return Err(Error::persistence("a record names a malformed tool"));
                     }
+                }
+                // Same record-shape rule as `methods` (rework 12, #2).
+                if names.len() > crate::kernel::MAX_METHODS_PER_GRANT {
+                    return Err(Error::persistence(
+                        "a record grants too many tools (at most 64)",
+                    ));
                 }
                 Some(ToolPolicy {
                     allowed: names,
@@ -741,6 +762,15 @@ impl CapabilityRecord {
         if expires_at.is_some() && lease_ms.is_none() {
             return Err(Error::persistence("a bounded record carries no lease"));
         }
+        // A zero lease would restore with no lifetime at all: the restorer
+        // takes its TTL from the lease, so `ttl_ms` is `Some(0)`, the
+        // pre-claim expiry check sees the record's future `expires_at` and
+        // passes, and only the final block refuses — after the store claim
+        // is spent (rework 12, #1). The export can never produce lease 0,
+        // so the parser (the documented boundary) rejects it here.
+        if lease_ms == Some(0) {
+            return Err(Error::persistence("a record carries a zero lease"));
+        }
         let record_id = match value.get("record_id") {
             Some(Json::String(text)) => parse_hex32(text)?,
             _ => return Err(Error::persistence("missing record id")),
@@ -774,6 +804,14 @@ impl CapabilityRecord {
                     }
                     if ids.contains(&id) {
                         return Err(Error::persistence("ancestor record list repeats an id"));
+                    }
+                    // A record that names its own id as an ancestor restores
+                    // and attenuates, but the child can never be exported
+                    // (rework 12, #8).
+                    if id == record_id {
+                        return Err(Error::persistence(
+                            "the ancestor record list names its own record id",
+                        ));
                     }
                     ids.push(id);
                 }
@@ -856,6 +894,54 @@ impl CapabilityRecord {
         attrs.persistence = CapPersistence::Durable;
         attrs.ttl_ms = ttl_ms;
         attrs
+    }
+
+    /// Length of the sealed record a fresh durable mint of `attrs` would
+    /// produce, at worst, in bytes.
+    ///
+    /// The mint refuses a durable grant whose record would pass
+    /// `MAX_RECORD_BYTES` (rework 12, #7): the count ceiling
+    /// (`MAX_METHODS_PER_GRANT`) bounds how many names a grant carries, not
+    /// how long they are, so 64 near-1024-byte methods mint fine and then
+    /// fail every export at the re-parse — a grant that can never be
+    /// exported. This measures the record the export would build, with the
+    /// fields the mint cannot know taken at their largest: a module
+    /// provider's content hash is assumed present, the binding is assumed
+    /// present, and the seal is a full 64 hex characters. A fresh mint has
+    /// no ancestors, and its deadline and lease are the mint-time values,
+    /// which are an upper bound on the export-time ones (the lease only
+    /// shrinks). The probe is therefore an upper bound on the export's
+    /// record, exact except for at most ~180 bytes of assumed-present
+    /// fields — a grant refused in that band would have exported with
+    /// almost nothing to spare.
+    pub(crate) fn fresh_durable_record_len(
+        provider: &str,
+        object: u64,
+        attrs: &CapAttrs,
+        expires_at: Option<u64>,
+        wall_clock: bool,
+    ) -> usize {
+        let probe = Self {
+            provider: provider.to_string(),
+            object,
+            content_hash: Some([0u8; 32]),
+            methods: attrs.methods.clone(),
+            budget: attrs.budget,
+            read_only: attrs.read_only,
+            redact: attrs.redact,
+            path_scope: attrs.path_scope.clone(),
+            topics: attrs.topics.clone(),
+            publish: attrs.publish,
+            tool_policy: attrs.tool_policy.clone(),
+            bound_to: attrs.bound_to.or(Some([0u8; 32])),
+            expires_at,
+            wall_clock,
+            lease_ms: attrs.ttl_ms,
+            record_id: [0u8; 32],
+            ancestor_record_ids: Vec::new(),
+            seal: Some("0".repeat(64)),
+        };
+        probe.to_json().len()
     }
 }
 

@@ -310,3 +310,26 @@ block in this review — the prompt-injection count stays at NINE.
 Verification: five-leg gate 6771 passed / 0 failed (native-all 1880,
 native-nodft 1471, native-invariant 2, docker-all 1891, docker-default 1527);
 clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
+
+## Round 2 audit — R2-PERSIST-05 review rework 11 (2026-11-17)
+
+Review of `086575f` (DeepSeek/max, landed 11:52:07 CST 2026-11-17, exit 0,
+read-only, static-only; 66 lines / 8,953 B, file
+`f1-r2persist05-rework10-review.txt` in the segment-320 gate folder): NOT
+CLEAN — 1 MEDIUM / 4 LOW / 1 trivial doc, all genuine, all fixed in-round in
+commit `cadb915` (fix record `records/F1-RPC/R2-PERSIST-05.md` §22). No
+injection block in this review — the prompt-injection count stays at NINE.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| `restore_capability_with(.., None)` silently bypassed RPC-04 | medium | fixed: the public signature is now `store: &mut dyn RecordStore` (no `Option`); the body moved to a private `restore_capability_inner`; 60 in-repo call sites converted |
+| The durable-surface / `rpc/persistence` fault-domain split was not closed for two parser shapes | low | fixed: ADR-0010 footnote + `wire.md:215` record that any parser refusal is `rpc/persistence`; two new tests pin a sealed no-methods record and a sealed anonymous binding |
+| No test proved a parser refusal leaves the store claim unspent | low | fixed: two new claim-unspent tests (malformed and expired records against a `MemoryRecordStore`) |
+| The wall-clock post-callout export test was a sleep race | low | fixed: a handshake test — the provider blocks in `module_content_hash` until a releaser thread lets the lease pass |
+| Attenuating a restored grant whose sealed ancestor list is at the ceiling was not refused | low | fixed: `attenuate` refuses when `ancestor_record_ids.len() >= MAX_LINEAGE_DEPTH`, with the same `rpc/attenuation-escalation` |
+| `kernel.rs` cited a `persistence.md` that does not exist | trivial | fixed: the citation is ADR-0015 |
+
+Verification: five-leg gate 6781 passed / 0 failed (native-all 1885,
+native-nodft 1471, native-invariant 2, docker-all 1896, docker-default 1527);
+clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
+

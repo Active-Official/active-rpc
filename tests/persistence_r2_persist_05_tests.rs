@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "test-utils")]
-use active_rpc::cap::{CapAttrs, CapPersistence};
+use active_rpc::cap::{CapAttrs, CapPersistence, ToolPolicy};
 #[cfg(feature = "test-utils")]
 use active_rpc::identity::{IdentityPolicy, PeerIdentity};
 #[cfg(feature = "test-utils")]
@@ -2489,6 +2489,11 @@ fn a_live_pin_drops_orphaned_when_durable_is_disabled_or_the_domain_differs() {
 /// rule once for both the reaper path and the lazy payload path — the
 /// store witness alone — plus the tombstone releasing every descendant
 /// pin.
+///
+/// Rework 12, #5/#6. The two restore entry points are both named
+/// (`SECURITY.md` no longer calls `restore_capability_with` the only
+/// path), and `wire.md` + ADR-0010 name the lineage-depth case of
+/// `rpc/attenuation-escalation`.
 #[cfg(feature = "test-utils")]
 #[test]
 fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
@@ -2498,6 +2503,12 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
         .expect("docs/adr/0010-durable-capabilities.md is readable from the crate root");
     let observability = std::fs::read_to_string("docs/spec/observability.md")
         .expect("docs/spec/observability.md is readable from the crate root");
+    // Rework 12, #5/#6: the two restore entry points and the depth case
+    // are pinned in the same place as the witness sentences.
+    let security_root = std::fs::read_to_string("SECURITY.md")
+        .expect("SECURITY.md is readable from the crate root");
+    let wire = std::fs::read_to_string("docs/spec/wire.md")
+        .expect("docs/spec/wire.md is readable from the crate root");
     for (name, text) in [
         ("security.md", security.as_str()),
         ("ADR-0010", adr.as_str()),
@@ -2583,6 +2594,26 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
     assert!(
         !kernel.contains("Only a replay tombstone records here"),
         "kernel.rs must not claim only a replay tombstone records"
+    );
+    assert!(
+        security.contains("restore_capability_in_process_only"),
+        "security.md must name the single-process-only restore path beside restore_capability_with"
+    );
+    assert!(
+        security_root.contains("restore_capability_in_process_only"),
+        "SECURITY.md must name the single-process-only restore path beside restore_capability_with"
+    );
+    assert!(
+        !security_root.contains("is the only path that turns a record into authority"),
+        "SECURITY.md must not claim restore_capability_with is the only path that turns a record into authority"
+    );
+    assert!(
+        wire.contains("or would push the sealed ancestor chain past"),
+        "wire.md must name the lineage-depth case of rpc/attenuation-escalation"
+    );
+    assert!(
+        adr.contains("would push the sealed ancestor chain past"),
+        "ADR-0010 must name the lineage-depth case of rpc/attenuation-escalation"
     );
 }
 
@@ -5104,7 +5135,8 @@ fn restore_capability_with_refuses_a_sealed_zero_record_id() {
         zero.seal_is_valid(&key_old),
         "setup: the zero-id record is sealed under the key"
     );
-    let refused = a.restore_capability_in_process_only(&zero, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = a.restore_capability_with(&zero, &owner, &mut store);
     assert!(refused.is_err(), "a sealed zero-id record must be refused");
     let error = refused.expect_err("a sealed zero-id record must be refused");
     assert_eq!(error.code(), "rpc/persistence");
@@ -5121,6 +5153,10 @@ fn restore_capability_with_refuses_a_sealed_zero_record_id() {
         a.export_pin_count(),
         1,
         "the refused restore releases no pin"
+    );
+    assert!(
+        !store.is_restored(&zero.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5211,7 +5247,7 @@ fn a_record_restored_by_the_claim_hook_is_refused_already_restored_after_the_cla
 /// rework 10 the record restored with `ttl_ms = None`, silently dropping the
 /// sealed lease and minting a grant with no deadline. The restore runs on a
 /// second kernel with the same secret and key, which never exported the
-/// record and holds no pin: the exporting kernel's pin witness would catch
+/// record and holds no pin for it: the exporting kernel's pin witness would catch
 /// the tampering, so the cross-kernel restore is the case only the parser
 /// re-validation closes. The refusal runs after the seal verifies, so an
 /// unsealed record cannot steer it, and it mints nothing.
@@ -5221,8 +5257,12 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
     let secret = [0xc3; 32];
     let key_old = [0xe3; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut leased = record.clone();
     leased.lease_ms = Some(60_000);
@@ -5232,7 +5272,8 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
         leased.seal_is_valid(&key_old),
         "setup: the lease-without-deadline record is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&leased, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&leased, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed lease-without-deadline record must be refused"
@@ -5250,8 +5291,12 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&leased.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5262,15 +5307,19 @@ fn restore_capability_with_refuses_a_sealed_lease_without_a_deadline() {
 /// cannot restore. (This shape already refused pre-fix, at the deadline arm;
 /// the test pins the message as observed through the re-validation.) The
 /// restore runs on a second kernel with the same secret and key, which never
-/// exported the record and holds no pin.
+/// exported the record and holds no pin for it.
 #[cfg(feature = "test-utils")]
 #[test]
 fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
     let secret = [0xc4; 32];
     let key_old = [0xe4; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut bounded = record.clone();
     bounded.expires_at = Some(a.now_ms() + 60_000);
@@ -5280,7 +5329,8 @@ fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
         bounded.seal_is_valid(&key_old),
         "setup: the deadline-without-lease record is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&bounded, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&bounded, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed deadline-without-lease record must be refused"
@@ -5298,8 +5348,12 @@ fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&bounded.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5308,7 +5362,7 @@ fn restore_capability_with_refuses_a_sealed_deadline_without_a_lease() {
 /// restore path must too — before rework 10 the record minted and wrote an
 /// unreachable `ancestor_index[0]` entry, because `tombstone_record`
 /// refuses 0. The restore runs on a second kernel with the same secret and
-/// key, which never exported the record and holds no pin: the exporting
+/// key, which never exported the record and holds no pin for it: the exporting
 /// kernel's pin witness would catch the tampering, so the cross-kernel
 /// restore is the case only the parser re-validation closes. The refusal
 /// runs after the seal verifies, and it mints nothing.
@@ -5318,8 +5372,12 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
     let secret = [0xc5; 32];
     let key_old = [0xe5; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut forged = record.clone();
     forged.ancestor_record_ids = vec![[0u8; 32]];
@@ -5328,7 +5386,8 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
         forged.seal_is_valid(&key_old),
         "setup: the zero-ancestor record is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&forged, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed zero-ancestor record must be refused"
@@ -5346,8 +5405,12 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5355,7 +5418,7 @@ fn restore_capability_with_refuses_a_sealed_zero_ancestor_id() {
 /// sealed record whose ancestor list repeats an id: the parser refuses it,
 /// and the restore path must too — a duplicate names one ancestor twice.
 /// The restore runs on a second kernel with the same secret and key, which
-/// never exported the record and holds no pin: the exporting kernel's pin
+/// never exported the record and holds no pin for it: the exporting kernel's pin
 /// witness would catch the tampering, so the cross-kernel restore is the
 /// case only the parser re-validation closes. The refusal runs after the
 /// seal verifies, and it mints nothing.
@@ -5365,8 +5428,12 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
     let secret = [0xc6; 32];
     let key_old = [0xe6; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut forged = record.clone();
     forged.ancestor_record_ids = vec![[0x77; 32], [0x77; 32]];
@@ -5375,7 +5442,8 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
         forged.seal_is_valid(&key_old),
         "setup: the duplicate-ancestor record is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&forged, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed duplicate-ancestor record must be refused"
@@ -5393,8 +5461,12 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5404,7 +5476,7 @@ fn restore_capability_with_refuses_a_sealed_duplicate_ancestor_id() {
 /// rework 10 the list was accepted into `ancestor_index`, and every later
 /// export of that grant failed `Escalation`. The restore runs on a second
 /// kernel with the same secret and key, which never exported the record and
-/// holds no pin: the exporting kernel's pin witness would catch the
+/// holds no pin for it: the exporting kernel's pin witness would catch the
 /// tampering, so the cross-kernel restore is the case only the parser
 /// re-validation closes. The refusal runs after the seal verifies, and it
 /// mints nothing.
@@ -5414,8 +5486,12 @@ fn restore_capability_with_refuses_a_sealed_ancestor_list_past_the_lineage_ceili
     let secret = [0xc7; 32];
     let key_old = [0xe7; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut forged = record.clone();
     forged.ancestor_record_ids = (1..=65u8)
@@ -5430,7 +5506,8 @@ fn restore_capability_with_refuses_a_sealed_ancestor_list_past_the_lineage_ceili
         forged.seal_is_valid(&key_old),
         "setup: the over-long ancestor list is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&forged, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed over-long ancestor list must be refused"
@@ -5448,8 +5525,12 @@ fn restore_capability_with_refuses_a_sealed_ancestor_list_past_the_lineage_ceili
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 /// Rework 10, L3. An exported, expired, dropped-cap record whose pin was
@@ -5682,15 +5763,19 @@ fn a_virtual_clock_lease_that_expires_during_module_identity_fails_the_export() 
 /// silently when the re-parse landed, and ADR-0010 + `wire.md` now record
 /// that any parser refusal on a record is `rpc/persistence`. The restore
 /// runs on a second kernel with the same secret and key, which never
-/// exported the record and holds no pin.
+/// exported the record and holds no pin for it.
 #[cfg(feature = "test-utils")]
 #[test]
 fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistence() {
     let secret = [0xcb; 32];
     let key_old = [0xeb; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut empty = record.clone();
     empty.methods = std::collections::BTreeSet::new();
@@ -5699,7 +5784,8 @@ fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistenc
         empty.seal_is_valid(&key_old),
         "setup: the no-methods record is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&empty, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&empty, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed record with no methods must be refused"
@@ -5717,8 +5803,12 @@ fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistenc
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&empty.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5732,15 +5822,19 @@ fn restore_capability_with_refuses_a_sealed_record_with_no_methods_as_persistenc
 /// that any parser refusal on a record is `rpc/persistence`. A record bound
 /// to a different *bindable* peer still refuses as `rpc/identity` — only
 /// the unbindable binding moved. The restore runs on a second kernel with
-/// the same secret and key, which never exported the record and holds no pin.
+/// the same secret and key, which never exported the record and holds no pin for it.
 #[cfg(feature = "test-utils")]
 #[test]
 fn restore_capability_with_refuses_a_sealed_anonymous_binding_as_persistence() {
     let secret = [0xcc; 32];
     let key_old = [0xec; 32];
     let (a, pa) = keyed_agent(secret, key_old);
-    let (b, _pb) = keyed_agent(secret, key_old);
+    let (b, pb) = keyed_agent(secret, key_old);
     let record = export_one(&a, pa);
+    // Rework 12, #3: the restorer exports its own record first, so its
+    // pin count is a live control (1), not a vacuous zero: the refused
+    // restore must leave that pin untouched.
+    let _control_record = export_one(&b, pb);
     let owner = admitted(b"durable-owner");
     let mut anonymous = record.clone();
     anonymous.bound_to = Some([0u8; 32]);
@@ -5749,7 +5843,8 @@ fn restore_capability_with_refuses_a_sealed_anonymous_binding_as_persistence() {
         anonymous.seal_is_valid(&key_old),
         "setup: the anonymous-binding record is sealed under the key"
     );
-    let refused = b.restore_capability_in_process_only(&anonymous, &owner);
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&anonymous, &owner, &mut store);
     assert!(
         refused.is_err(),
         "a sealed record with an anonymous binding must be refused"
@@ -5767,8 +5862,12 @@ fn restore_capability_with_refuses_a_sealed_anonymous_binding_as_persistence() {
     );
     assert_eq!(
         b.export_pin_count(),
-        0,
-        "the refused restore leaves no pin on the restorer"
+        1,
+        "the refused restore leaves the restorer's control pin untouched"
+    );
+    assert!(
+        !store.is_restored(&anonymous.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
     );
 }
 
@@ -5940,4 +6039,297 @@ fn attenuating_a_restored_grant_whose_sealed_ancestor_list_is_at_the_ceiling_is_
         format!("{error}").contains("too deep"),
         "the refusal names the chain depth: {error}"
     );
+}
+
+/// Rework 12, #1 (MEDIUM). `restore_capability_with` refuses a hand-built,
+/// correctly sealed record that carries a zero lease with a future deadline:
+/// the parser refuses `lease_ms: Some(0)` before the claim, so the store
+/// never sees the record id — before the fix the restore computed
+/// `ttl_ms = Some(0)`, claimed the record, and only refused at the final
+/// block ("the record's deadline has passed"), spending the claim on a
+/// credential whose sealed deadline never passed. The restore runs on a
+/// second kernel with the same secret and key, which never exported the
+/// record and holds no pin for it, against a `MemoryRecordStore`.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_zero_lease_record_without_spending_the_claim() {
+    let secret = [0xd5; 32];
+    let key_old = [0xf5; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.expires_at = Some(u64::MAX / 2);
+    forged.lease_ms = Some(0);
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the zero-lease record is sealed under the key"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
+    assert!(
+        refused.is_err(),
+        "a sealed zero-lease record must be refused"
+    );
+    let error = refused.expect_err("a sealed zero-lease record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record carries a zero lease"),
+        "the refusal names the zero lease: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 12, #2. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record that grants 65 methods with `rpc/persistence`, not
+/// `rpc/invalid-argument`: the count ceiling (`MAX_METHODS_PER_GRANT`, 64)
+/// is a record-shape invariant, so the parser refuses it before the claim
+/// — before the fix the restore reported the mint's `check_method_names`
+/// refusal. The restore runs on a second kernel with the same secret and
+/// key, which never exported the record and holds no pin for it, against a
+/// `MemoryRecordStore`.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_record_with_too_many_methods_as_persistence() {
+    let secret = [0xd6; 32];
+    let key_old = [0xf6; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.methods = (0..65)
+        .map(|i| format!("m{i:02}"))
+        .collect::<std::collections::BTreeSet<String>>();
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the 65-method record is sealed under the key"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
+    assert!(
+        refused.is_err(),
+        "a sealed 65-method record must be refused"
+    );
+    let error = refused.expect_err("a sealed 65-method record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record grants too many methods"),
+        "the refusal names the method count: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 12, #2. The same fault-domain rule for topics: a sealed record
+/// that names 65 topics refuses as `rpc/persistence` before the claim.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_record_with_too_many_topics_as_persistence() {
+    let secret = [0xd7; 32];
+    let key_old = [0xf7; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.topics = Some(
+        (0..65)
+            .map(|i| format!("t{i:02}"))
+            .collect::<std::collections::BTreeSet<String>>(),
+    );
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the 65-topic record is sealed under the key"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
+    assert!(refused.is_err(), "a sealed 65-topic record must be refused");
+    let error = refused.expect_err("a sealed 65-topic record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record grants too many topics"),
+        "the refusal names the topic count: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 12, #2. The same fault-domain rule for tool names: a sealed record
+/// whose tool policy allows 65 tools refuses as `rpc/persistence` before the
+/// claim.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_record_with_too_many_tools_as_persistence() {
+    let secret = [0xd8; 32];
+    let key_old = [0xf8; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    let tool_names: Vec<String> = (0..65).map(|i| format!("tool{i:02}")).collect();
+    let tool_refs: Vec<&str> = tool_names.iter().map(String::as_str).collect();
+    forged.tool_policy = Some(ToolPolicy::allow(&tool_refs));
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the 65-tool record is sealed under the key"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
+    assert!(refused.is_err(), "a sealed 65-tool record must be refused");
+    let error = refused.expect_err("a sealed 65-tool record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("a record grants too many tools"),
+        "the refusal names the tool count: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 12, #8. `restore_capability_with` refuses a hand-built, correctly
+/// sealed record that names its own record id as an ancestor: the parser
+/// refuses it before the claim — before the fix the record restored, its
+/// attenuated child minted, and the child could never be exported
+/// ("ancestor record list repeats an id"). The restore runs on a second
+/// kernel with the same secret and key, which never exported the record and
+/// holds no pin for it, against a `MemoryRecordStore`.
+#[cfg(feature = "test-utils")]
+#[test]
+fn restore_capability_with_refuses_a_sealed_self_ancestor_record_without_spending_the_claim() {
+    let secret = [0xd9; 32];
+    let key_old = [0xf9; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let (b, _pb) = keyed_agent(secret, key_old);
+    let record = export_one(&a, pa);
+    let owner = admitted(b"durable-owner");
+    let mut forged = record.clone();
+    forged.ancestor_record_ids = vec![record.record_id];
+    forged.seal_with(&key_old);
+    assert!(
+        forged.seal_is_valid(&key_old),
+        "setup: the self-ancestor record is sealed under the key"
+    );
+    let mut store = MemoryRecordStore::new();
+    let refused = b.restore_capability_with(&forged, &owner, &mut store);
+    assert!(
+        refused.is_err(),
+        "a sealed self-ancestor record must be refused"
+    );
+    let error = refused.expect_err("a sealed self-ancestor record must be refused");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("names its own record id"),
+        "the refusal names the self-ancestor id: {error}"
+    );
+    assert_eq!(
+        b.restored_record_count(),
+        0,
+        "the refused restore minted nothing"
+    );
+    assert!(
+        !store.is_restored(&forged.record_id),
+        "the refused restore spent no claim: the store still answers not-restored"
+    );
+}
+
+/// Rework 12, #7. A durable mint whose sealed record would pass
+/// `MAX_RECORD_BYTES` (64 KiB) is refused at mint with
+/// `rpc/invalid-argument`, not at export with `rpc/persistence`: a bound
+/// durable cap with 64 near-1024-byte methods mints fine under the
+/// `MAX_METHODS_PER_GRANT` count ceiling, but its record is ~66 KiB, so the
+/// export re-parse refused it — the grant was intact but could never be
+/// exported. The refusal is before any state is consumed (no serial, no
+/// meter, no cap), so a follow-up mint still works and exports.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_durable_mint_whose_record_would_exceed_the_size_ceiling_is_refused() {
+    let secret = [0xdc; 32];
+    let key_old = [0xfc; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let names: Vec<String> = (0..64)
+        .map(|i| format!("m{i:03}{}", "x".repeat(1020)))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut attrs = CapAttrs::new(&refs);
+    attrs.persistence = CapPersistence::Durable;
+    let refused = a.mint_bound(&owner, pa, 0, attrs);
+    assert!(
+        refused.is_err(),
+        "a durable mint of 64 near-1024-byte methods must be refused"
+    );
+    let error = refused.expect_err("a durable mint of 64 near-1024-byte methods must be refused");
+    assert_eq!(error.code(), "rpc/invalid-argument");
+    assert!(
+        format!("{error}").contains("would exceed its size ceiling"),
+        "the refusal names the record size ceiling: {error}"
+    );
+    assert_eq!(
+        a.consumed_record_count(),
+        0,
+        "the refused mint consumed no record id"
+    );
+    // No burn: the kernel still mints and exports a durable grant.
+    let cap = a
+        .mint_bound(&owner, pa, 0, durable_attrs())
+        .expect("a small durable mint still works after the refusal");
+    a.export_capability(&cap)
+        .expect("the follow-up grant exports");
+}
+
+/// Rework 12, #7 (positive control). A durable mint with 64 short methods
+/// still mints and exports: the envelope bound refuses only grants whose
+/// sealed record would pass `MAX_RECORD_BYTES`, not every 64-method grant.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_durable_mint_with_sixty_four_short_methods_mints_and_exports() {
+    let secret = [0xdd; 32];
+    let key_old = [0xfd; 32];
+    let (a, pa) = keyed_agent(secret, key_old);
+    let owner = admitted(b"durable-owner");
+    let names: Vec<String> = (0..64).map(|i| format!("m{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut attrs = CapAttrs::new(&refs);
+    attrs.persistence = CapPersistence::Durable;
+    let cap = a
+        .mint_bound(&owner, pa, 0, attrs)
+        .expect("a durable mint of 64 short methods mints");
+    a.export_capability(&cap)
+        .expect("the 64-short-method grant exports");
 }

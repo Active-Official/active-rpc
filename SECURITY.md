@@ -63,9 +63,11 @@ capability id at rest (it is a bearer token).
   (RPC-04), and the single-process-only path is the explicit
   `restore_capability_in_process_only`.
 - `CapabilityRecord::from_json` is a parser, not a verifier: it accepts a record
-  with no seal. `restore_capability_with` is the only path that turns a record into
-  authority, and it checks the seal, the tombstone, the binding and the clock
-  first. The attribute bridge it uses is crate-internal for that reason.
+  with no seal. `restore_capability_with` (with a shared `RecordStore`) and
+  `restore_capability_in_process_only` (single-process-only, no shared store)
+  are the two paths that turn a record into authority, and both check the
+  seal, the tombstone, the binding and the clock first. The attribute bridge
+  they use is crate-internal for that reason.
 - A capability's budget bounds its whole subtree even after the parent handle is
   dropped: an ancestor's record and meter live while a derived capability can
   still call through it.
