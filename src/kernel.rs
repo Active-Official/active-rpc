@@ -3649,9 +3649,12 @@ impl Agent {
     /// supplied an explicit policy, which wins. A durable mint is refused
     /// when the sealed record it would produce would pass
     /// `MAX_RECORD_BYTES` (rework 12, #7), and every attenuation re-checks
-    /// the same bound with the child's ancestor list (rework 13, #1): so
-    /// a bound durable grant that is still live is exportable. The claim is
-    /// that far only: an unbound durable grant can never export (export
+    /// the same bound with the child's ancestor list (rework 13, #1):
+    /// the mint/attenuate size bound no longer makes a grant unexportable on its own.
+    /// The claim is that far only: the export's own refusals still apply — a
+    /// restored grant, an ambiguous provider name, a module provider with no
+    /// module at the object, and the record-id ceiling (rework 14, #1) — as do
+    /// the earlier exclusions: an unbound durable grant can never export (export
     /// refuses a record that names no peer), and neither can a grant whose
     /// deadline already passed — including a `ttl_ms: Some(0)` mint, which
     /// is born expired.

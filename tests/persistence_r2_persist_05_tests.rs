@@ -2630,19 +2630,33 @@ fn the_spec_and_adr_state_precisely_what_the_pin_witness_covers() {
         adr.contains("The mint-side size ceiling is the one record-shape refusal that stays `rpc/invalid-argument`"),
         "ADR-0010 must state the mint-side size ceiling stays rpc/invalid-argument"
     );
-    // Rework 13, #6: the exportability claim is qualified, not universal,
-    // and the Durable-capabilities row cites the r2_persist_05 tests.
+    // Rework 13, #6 / rework 14, #1: the exportability claim is the
+    // restated one -- the size bound no longer makes a grant unexportable
+    // on its own, and the export's own refusals still apply -- never a
+    // universal promise, and the Durable-capabilities row cites the
+    // r2_persist_05 tests.
     assert!(
-        adr.contains("a bound durable grant that is still live is exportable"),
-        "ADR-0010 must state the qualified exportability claim"
+        adr.contains(
+            "the mint/attenuate size bound no longer makes a grant unexportable on its own"
+        ),
+        "ADR-0010 must state the restated exportability claim"
     );
     assert!(
         !adr.contains("so every durable grant is exportable"),
         "ADR-0010 must not claim every durable grant is exportable without qualification"
     );
     assert!(
-        kernel.contains("a bound durable grant that is still live is exportable"),
-        "kernel.rs must state the qualified exportability claim"
+        kernel.contains(
+            "the mint/attenuate size bound no longer makes a grant unexportable on its own"
+        ),
+        "kernel.rs must state the restated exportability claim"
+    );
+    // Rework 14, #1: the ADR must not claim universal exportability for
+    // every live grant -- the export's own refusals still apply.
+    assert!(
+        !adr.contains("every live durable grant is exportable")
+            && !adr.contains("every live grant is exportable"),
+        "ADR-0010 must not claim universal exportability for every live grant"
     );
     assert!(
         security.contains("tests/persistence_r2_persist_05_tests.rs"),
@@ -2757,6 +2771,37 @@ impl Provider for SwappableModuleProvider {
 
     fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
         Ok(ModuleIdentity::Hash(*self.current.borrow()))
+    }
+}
+
+/// A module provider with no module at any object (rework 14, #1): the
+/// export must refuse a durable grant over it with `rpc/persistence` --
+/// the size bound is not what makes the grant unexportable; the export's
+/// own refusal is. The mint still succeeds: minting never asks the
+/// provider for its module identity, only the export does.
+#[cfg(feature = "test-utils")]
+struct NoModuleProvider;
+
+#[cfg(feature = "test-utils")]
+impl Provider for NoModuleProvider {
+    fn name(&self) -> &'static str {
+        "no-module"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        Ok(Response::Value(Value::Text("ok".into())))
+    }
+
+    fn module_content_hash(&mut self, _object: u64) -> active_rpc::Result<ModuleIdentity> {
+        Ok(ModuleIdentity::NoSuchObject)
     }
 }
 
@@ -6628,4 +6673,40 @@ fn a_restored_grant_near_the_size_ceiling_refuses_the_attenuation_that_would_cro
         "the last successful child exports within the ceiling (record is {last_len} bytes)"
     );
     println!("near-ceiling restored attenuation: successes={successes} last_len={last_len}");
+}
+
+/// Rework 14, #1. A durable grant over a module provider whose object
+/// has no module mints fine -- the mint/attenuate size bound is not what
+/// makes it unexportable -- but the export refuses `rpc/persistence`:
+/// the export's own refusal still applies, so the restated claim is the
+/// real contract, not universal exportability. The grant stays live
+/// after the refusal: the export burns nothing before the callout.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_durable_grant_over_a_module_provider_with_no_module_cannot_export() {
+    let agent = Agent::with_secret([0x5a; 32]);
+    agent.set_durable_capabilities(true);
+    agent.set_record_seal_key([0xa5; 32]);
+    let provider = agent
+        .register(Box::new(NoModuleProvider))
+        .expect("register the no-module provider");
+    let owner = admitted(b"durable-owner");
+    let cap = agent
+        .mint_bound(&owner, provider, 0, durable_attrs())
+        .expect("a durable mint over a module provider with no module still mints");
+    let refused = agent.export_capability(&cap);
+    assert!(
+        refused.is_err(),
+        "the export must refuse a grant whose module is not installed"
+    );
+    let error = refused.expect_err("the export must refuse a grant whose module is not installed");
+    assert_eq!(error.code(), "rpc/persistence");
+    assert!(
+        format!("{error}").contains("is not installed on its provider"),
+        "the refusal names the missing module: {error}"
+    );
+    assert!(
+        call_ok(&agent, &cap, b"durable-owner"),
+        "the refused grant is still live: the export burned nothing"
+    );
 }
