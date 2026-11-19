@@ -159,13 +159,18 @@ pub struct BudgetMeter {
     /// True once a failed egress charge stuck this meter: a dropped
     /// charge always sticks, a value charge only on cumulative
     /// exhaustion (a reply larger than the grant's whole ceiling is a
-    /// per-call refusal, not exhaustion). Sticky by design: budgets
-    /// only narrow, so a stuck meter never unsticks on its own. Set
-    /// by `charge_egress_for` on the meter that refused, and checked
-    /// in dispatch prepare, before `invoke` (R2-R08B-09 review
-    /// rework 3, F1): the exhaustion belongs to the capability whose
-    /// grant failed, not to the lane it happened to share -- an
-    /// unrelated capability on the same lane must still run.
+    /// per-call refusal, not exhaustion). Set by `charge_egress_for`
+    /// on the meter that refused, and checked in dispatch prepare,
+    /// before `invoke` (R2-R08B-09 review rework 3, F1): the exhaustion
+    /// belongs to the capability whose grant failed, not to the lane it
+    /// happened to share -- an unrelated capability on the same lane
+    /// must still run. The stick lasts only while the meter's remaining
+    /// bytes stay below the charge that failed it: `release` clears it
+    /// when bytes return (R2-R08B-09 review rework 4, F1), because the
+    /// reservation return re-arms a meter whose remaining grew -- a
+    /// reply that still does not fit fails at egress again and
+    /// re-sticks it. A stuck meter never unsticks on its own; only a
+    /// returned grant re-arms it.
     byte_exhausted: bool,
 }
 
@@ -237,10 +242,19 @@ impl BudgetMeter {
     /// (R2-PERSIST-02). Saturating: a meter whose capability was dropped
     /// since the reserve is gone, and a reservation is returned at most once
     /// (the pin that records it is removed first), so the subtraction can
-    /// never run past what the reserve added.
+    /// never run past what the reserve added. Returning bytes also
+    /// re-arms a meter a failed egress charge stuck (R2-R08B-09 review
+    /// rework 4, F1): the stick means no reply could fit the meter's
+    /// remaining bytes, and the return grew them, so the meter is usable
+    /// again -- a reply that still does not fit fails at egress again
+    /// and re-sticks it. A return of zero bytes changes nothing and
+    /// leaves the flag alone.
     pub fn release(&mut self, calls: u64, bytes: u64) {
         self.calls = self.calls.saturating_sub(calls);
         self.bytes = self.bytes.saturating_sub(bytes);
+        if bytes > 0 {
+            self.byte_exhausted = false;
+        }
     }
 
     /// Calls charged so far.

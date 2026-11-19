@@ -414,9 +414,9 @@ clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only).
 Review of `7b70868` (DeepSeek/max, landed 14:43:11 CST 2026-11-18, exit 0,
 read-only, static-only; 46 lines / 6,282 B, file
 `f1-r2r08b09-rework2-review.txt` in the segment-320 gate folder): NOT
-CLEAN — 1 MEDIUM / 6 LOW, F1 genuine and fixed in-round (fix record
-`records/F1-RPC/R2-R08B-09.md` §11; the commit hash is filled in by a
-later round, per the REVIEWS.md pattern); F2–F7 LOWs filed in
+CLEAN — 1 MEDIUM / 6 LOW, F1 genuine and fixed in-round in commit
+`0b5b004` (fix record `records/F1-RPC/R2-R08B-09.md` §11); F2–F7 LOWs
+filed in
 FIX-REGISTRY-F1-RPC.md, not fixed in-round. No injection block in this
 review — the prompt-injection count stays at NINE.
 
@@ -438,3 +438,42 @@ native-nodft 1484, native-invariant 2, docker-all 1919, docker-default 1540);
 clippy both feature sets, fmt, rust-analyzer baseline (inactive_code only;
 per-file vs rework 2: kernel.rs 11 → 11, budget.rs 0 → 0, lane.rs 0 → 0,
 test file 18 → 20, the +2 one per new test in the pre-existing class).
+
+## Round 2 audit — R2-R08B-09 review rework 4 (2026-11-19)
+
+Review of `0b5b004` (DeepSeek/max, landed 16:25:38 CST 2026-11-18, exit 0,
+read-only, static-only; 68 lines / 7,446 B, file
+`f1-r2r08b09-rework3-review.txt` in the segment-320 gate folder): NOT
+CLEAN — 0 Critical/High, 2 MEDIUM / 3 LOW, F1+F2 genuine and fixed
+in-round (fix record `records/F1-RPC/R2-R08B-09.md` §12; the commit hash is
+filled in by a later round, per the REVIEWS.md pattern); F3–F5 LOWs already
+filed in FIX-REGISTRY-F1-RPC.md by the coordinator, not fixed in-round. No
+injection block in this review — the prompt-injection count stays at NINE.
+This is the one bounded round 4 Bud decided after the round-3 escalation
+(DONE RULES rule 4); the finding CLOSES regardless after this round.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| The sticky meter survives the export-reservation return and permanently kills a live grant (`BudgetMeter::release` never clears `byte_exhausted`, so a reaped reservation returns bytes the prepare gate still refuses) | medium | fixed: `release` clears `byte_exhausted` when bytes return (the accounting rollback re-arms a meter whose remaining grew; a reply that still does not fit fails at egress again and re-sticks it); the flag is untouched in `charge_egress_for`; the F1 test extends `release_expired_pins_reaps_without_a_restore_attempt` with a byte-budgeted root/child — stick the root through a sibling while the reservation is held, reap, prove the root runs again |
+| The new lineage arm is not exercised (both rework-3 tests mint root capabilities, so `record.lineage` is empty) | medium | fixed by test: mint parent P, attenuate children C1/C2, stick P via C1, prove a C2 call is refused in prepare (provider counter unchanged) and a capability outside P still runs |
+
+The F1 test's stick call uses a fixed-big-reply provider, not the echo
+provider: an echo reply is the argument, and a 705-byte argument would fail
+the queue charge against the root's 100 remaining bytes before the provider
+ever ran. The stick reply is a 705-byte value (5 + 700), so it fits the
+grant's whole ceiling but not what is left after the 900-byte export
+reservation. Two test subtleties found live: a bound capability refuses a
+peer-less `call` (the test calls as the admitted peer), and a read-only
+method's egress failure settles as a bare `rpc/budget-exceeded`, not
+`provider/reply-withheld` (the withheld conversion applies only to a
+mutating method) — the MCP `echo` tool is mutating, so the rework-3 tests
+see the withheld code there. The per-call value exception is intact: the
+standing round-31 test `a_mutating_patch_refused_on_egress_reports_the_write`
+passes in the targeted run and in all five legs.
+
+Verification: five-leg gate 6857 passed / 0 failed (native-all 1909,
+native-nodft 1485, native-invariant 2, docker-all 1920, docker-default
+1541); clippy both feature sets, fmt, rust-analyzer baseline (inactive_code
+only; per-file vs rework 3: budget.rs 0 → 0, kernel.rs 11 → 11,
+persistence tests 68 → 72, tool tests 20 → 21, the deltas one per new
+cfg-gated item / new test in the pre-existing class).

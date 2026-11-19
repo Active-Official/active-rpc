@@ -34,6 +34,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 #[cfg(feature = "test-utils")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "test-utils")]
+use std::sync::Arc;
 
 #[cfg(feature = "test-utils")]
 fn admitted(name: &[u8]) -> active_rpc::AdmittedIdentity {
@@ -892,6 +894,45 @@ impl Provider for Persist02Echo {
     }
 }
 
+/// R2-R08B-09 review rework 4, F1: a provider that answers every call with
+/// a fixed-size text value, however small the arguments are -- so a test can
+/// stick a byte-budgeted ancestor through a sibling without the queue charge
+/// (which counts the arguments) refusing first. The reply's wire size is
+/// `5 + reply_bytes` (`Value::shape`: a `Text` costs 5 plus its length).
+/// It also answers `echo`, so `persist02_advance_clock` can run on it.
+#[cfg(feature = "test-utils")]
+struct PersistBigReply {
+    calls: Arc<AtomicUsize>,
+    reply_bytes: usize,
+}
+
+#[cfg(feature = "test-utils")]
+impl PersistBigReply {
+    fn new(calls: Arc<AtomicUsize>, reply_bytes: usize) -> Self {
+        Self { calls, reply_bytes }
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl Provider for PersistBigReply {
+    fn name(&self) -> &'static str {
+        "big-reply"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["big".to_string(), "echo".to_string()]
+    }
+
+    fn mutating(&self, _method: &str) -> bool {
+        false
+    }
+
+    fn invoke(&mut self, _object: u64, _call: &Call) -> active_rpc::Result<Response> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::Value(Value::Text("x".repeat(self.reply_bytes))))
+    }
+}
+
 /// Agent pair sharing one kernel secret and one seal key (one deployment,
 /// two kernels), each with its own drop-tracking Echo provider.
 #[cfg(feature = "test-utils")]
@@ -1277,6 +1318,172 @@ fn release_expired_pins_reaps_without_a_restore_attempt() {
         .restore_capability_in_process_only(&record, &owner)
         .expect_err("an expired record must not restore after the reap");
     assert_eq!(error.code(), "rpc/persistence");
+
+    // Rework 4, F1: the sticky meter survives the export-reservation return
+    // and permanently kills a live grant -- unless the return re-arms it.
+    // A second agent with a byte-budgeted root/child and a fixed-big-reply
+    // provider: the root grants 1,000 bytes, the child export reserves 900
+    // of them (100 left), a sibling call returns a 705-byte reply
+    // (5 + 700) that fits the grant's whole ceiling but not what is left,
+    // so the egress charge fails cumulatively and sticks the root; the
+    // reaper then returns the reservation, and the root must run again.
+    let big_calls = Arc::new(AtomicUsize::new(0));
+    let big = PersistBigReply::new(Arc::clone(&big_calls), 700);
+    let agent2 = Agent::with_secret([0x7e; 32]);
+    agent2.set_durable_capabilities(true);
+    agent2.set_record_seal_key([0x9e; 32]);
+    agent2.set_latency(100);
+    let provider2 = agent2.register(Box::new(big)).expect("register provider");
+    let owner2 = persist04_admitted(b"durable-owner");
+    let root_budget = Budget {
+        max_bytes: 1_000,
+        ..Budget::calls(10)
+    };
+    let mut root2_attrs = CapAttrs::new(&["big"]).with_budget(root_budget);
+    root2_attrs.persistence = CapPersistence::Durable;
+    let root2 = agent2
+        .mint_bound(&owner2, provider2, 0, root2_attrs)
+        .expect("root2");
+    // The sibling is attenuated BEFORE the export, while the root's whole
+    // grant is still unreserved; it shares the root's provider, so its
+    // calls charge the root's meter through the lineage.
+    let sibling = agent2
+        .attenuate(
+            &root2,
+            CapAttrs::new(&["big"]).with_budget(Budget {
+                max_bytes: 1_000,
+                ..Budget::calls(10)
+            }),
+        )
+        .expect("sibling");
+    let mut child2_attrs = CapAttrs::new(&["big"])
+        .with_budget(Budget {
+            max_bytes: 900,
+            ..Budget::calls(4)
+        })
+        .with_ttl_ms(100);
+    child2_attrs.persistence = CapPersistence::Durable;
+    let child2 = agent2.attenuate(&root2, child2_attrs).expect("child2");
+    let _record2 = agent2.export_capability(&child2).expect("export child2");
+    assert_eq!(
+        agent2.remaining_bytes(&root2).expect("remaining"),
+        100,
+        "setup: the export must reserve 900 of the root's 1,000 bytes"
+    );
+    assert_eq!(
+        agent2.remaining_calls(&root2).expect("remaining"),
+        6,
+        "setup: the export must reserve 4 of the root's 10 calls"
+    );
+    drop(child2);
+    agent2.run();
+    // Stick the root through the sibling while the reservation is held: a
+    // no-arg call charges nothing at queue time, and the 705-byte reply
+    // fails the egress charge on the root (900 reserved + 705 > 1,000;
+    // 705 <= 1,000, so it sticks).
+    let lane2 = agent2
+        .create_lane("stick", Budget::default())
+        .expect("lane");
+    let stick = agent2
+        .call_as(
+            Some(&persist04_peer(b"durable-owner")),
+            lane2,
+            &sibling,
+            "big",
+            Vec::new(),
+        )
+        .expect("queue stick call");
+    agent2.run();
+    let err = stick
+        .value()
+        .expect_err("the oversize reply must be refused at egress");
+    // A bare budget refusal, not `provider/reply-withheld`: the withheld
+    // conversion applies only to a mutating method (or a provider that
+    // answers withheld itself), and `big` is read-only -- the MCP `echo`
+    // tool is mutating, so the rework-3 tests see the withheld code here.
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        big_calls.load(Ordering::SeqCst),
+        1,
+        "the stick call must reach the provider once"
+    );
+    // The root is stuck now: refused in prepare, before invoke.
+    let probe = agent2
+        .call_as(
+            Some(&persist04_peer(b"durable-owner")),
+            lane2,
+            &root2,
+            "big",
+            Vec::new(),
+        )
+        .expect("queue root probe");
+    agent2.run();
+    let err = probe
+        .value()
+        .expect_err("the stuck root must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        big_calls.load(Ordering::SeqCst),
+        1,
+        "the stuck root must not reach the provider"
+    );
+    // Reap with the store witness: the reservation returns, and the
+    // return re-arms the meter -- the root runs again.
+    persist02_advance_clock(&agent2, provider2);
+    // The virtual clock advances one latency per round trip, so the stick
+    // and probe runs already moved it: only "past the ttl" matters here,
+    // and the reap count below proves the pin expired.
+    assert!(
+        agent2.now_ms() >= 100,
+        "the clock must have advanced past the ttl"
+    );
+    let mut store2 = MemoryRecordStore::new();
+    assert_eq!(
+        agent2.release_expired_pins(Some(&mut store2)),
+        1,
+        "one expired pin reaped"
+    );
+    assert_eq!(agent2.export_pin_count(), 0, "no pin left");
+    assert_eq!(
+        agent2.remaining_bytes(&root2).expect("remaining"),
+        1_000,
+        "the reaper returned the 900-byte reservation to the root"
+    );
+    assert_eq!(
+        agent2.remaining_calls(&root2).expect("remaining"),
+        8,
+        "the reaper returned the 4 reserved calls less the 2 queue charges"
+    );
+    let after = agent2
+        .call_as(
+            Some(&persist04_peer(b"durable-owner")),
+            lane2,
+            &root2,
+            "big",
+            Vec::new(),
+        )
+        .expect("queue root call after reap");
+    agent2.run();
+    let value = after
+        .value()
+        .expect("the root must run again after the reap");
+    assert_eq!(
+        value,
+        Value::Text("x".repeat(700)),
+        "the root's reply after the reap is the full 705-byte value"
+    );
+    // Three runs, not two: the clock-advance call between the probe and
+    // the reap also went through this provider.
+    assert_eq!(
+        big_calls.load(Ordering::SeqCst),
+        3,
+        "the root call after the reap must reach the provider"
+    );
+    assert_eq!(
+        agent2.remaining_bytes(&root2).expect("remaining"),
+        295,
+        "the root's reply after the reap charges its 705 bytes"
+    );
 }
 
 /// R2-PERSIST-02 (guard): the reaper leaves live records alone — their pins

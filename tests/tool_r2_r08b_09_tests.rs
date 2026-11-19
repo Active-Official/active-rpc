@@ -1778,3 +1778,157 @@ fn mcp_narrow_cap_dropped_exhaustion_does_not_block_fresh_cap_on_same_lane() {
     );
     println!("R2-R08B-09 narrow-cap dropped: fresh-cap reply={value:?}");
 }
+
+#[test]
+fn mcp_stuck_parent_refuses_descendant_call_but_not_unrelated_cap() {
+    // Rework 4, F2: the lineage arm of the prepare gate
+    // (`src/kernel.rs:8651-8661`) is not exercised -- both rework-3 tests
+    // mint root capabilities, so `record.lineage` is empty and only
+    // `std::iter::once(&job.cap)` runs. A regression that checks only
+    // `job.cap` (or breaks the chain walk) passes all 20 tests, while a
+    // descendant of a stuck ancestor keeps invoking the provider. Mint
+    // parent P, attenuate children C1/C2, stick P via C1, and prove a C2
+    // call is refused in prepare (provider counter unchanged) while a
+    // capability outside P still runs. Numbers (probed, same calibration
+    // as the rework-3 value test): 66 items is a 614-byte reply; the
+    // queue charge for the `hi` argument is 8 bytes. P grants 1,000
+    // bytes; the first C1 reply fits (8 + 614 = 622), the second fails
+    // cumulatively (622 + 8 + 614 = 1,244 > 1,000; 614 <= 1,000, so it
+    // sticks P, not C1's own meter -- the chain walk checks P first).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = FakeTransport::new(0, 0)
+        .with_result_items(66)
+        .with_call_counter(Arc::clone(&calls));
+    let session = McpSession::handshake(transport).expect("handshake");
+    let policy = session.policy();
+    let agent = Agent::with_secret([0x42; 32]);
+    let provider = agent.register(Box::new(session)).expect("register");
+    let narrow = Budget {
+        max_bytes: 1_000,
+        ..lane_budget()
+    };
+    let lane = agent.create_lane("p", lane_budget()).expect("lane");
+    let parent = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy.clone())
+                .with_budget(narrow),
+        )
+        .expect("mint P");
+    let c1 = agent
+        .attenuate(
+            &parent,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy.clone())
+                .with_budget(narrow),
+        )
+        .expect("attenuate C1");
+    let c2 = agent
+        .attenuate(
+            &parent,
+            CapAttrs::new(&["echo"])
+                .with_tool_policy(policy.clone())
+                .with_budget(narrow),
+        )
+        .expect("attenuate C2");
+    let outside = agent
+        .mint(
+            provider,
+            0,
+            CapAttrs::new(&["echo"]).with_tool_policy(policy),
+        )
+        .expect("mint outside P");
+    // Stick P via C1: two identical calls, the second refused at egress.
+    let first = agent
+        .call(
+            lane,
+            &c1,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let value = first.value().expect("the first reply must fit");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the first call must reach the provider"
+    );
+    println!("R2-R08B-09 stuck-parent: first reply={value:?}");
+    let second = agent
+        .call(
+            lane,
+            &c1,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = second
+        .value()
+        .expect_err("the second reply must be refused cumulatively");
+    assert_eq!(err.provider_code(), Some("provider/reply-withheld"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the second call must reach the provider"
+    );
+    // P itself is stuck now: refused in prepare, before invoke.
+    let parent_probe = agent
+        .call(
+            lane,
+            &parent,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = parent_probe
+        .value()
+        .expect_err("the stuck parent must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the stuck parent must not reach the provider again"
+    );
+    // C2 is a descendant of P, not the stuck call's own cap: the lineage
+    // arm must refuse it in prepare too, before invoke.
+    let third = agent
+        .call(
+            lane,
+            &c2,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let err = third
+        .value()
+        .expect_err("the descendant of a stuck parent must be refused before invoke");
+    assert_eq!(err.code(), "rpc/budget-exceeded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the descendant must not reach the provider"
+    );
+    // A capability outside P has no stuck meter in its chain and still runs.
+    let fourth = agent
+        .call(
+            lane,
+            &outside,
+            "echo",
+            vec![Arg::Value(Value::Text("hi".into()))],
+        )
+        .expect("queue");
+    agent.run();
+    let value = fourth.value().expect("the outside cap must still run");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the outside cap must reach the provider"
+    );
+    println!("R2-R08B-09 stuck-parent: outside reply={value:?}");
+}
