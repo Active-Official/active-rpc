@@ -147,10 +147,13 @@ carries the hash it was built with, so a retransmission does not re-hash it.
   ran (`content_error: wall`) is recomputed at most once on a later `finish` that
   still has wall left, and the record then says it did: the first replay that can
   pay runs the pass, and the attempt consumes the one shot whether it finishes or
-  degrades to `wall` again, so a replay loop cannot buy repeated redactions
-  (round 16; R2-R10-02 review, F1/F3).
+  degrades to `wall` again -- recorded as `wall-final`, so a later replay
+  answers the same terminal value instead of running the pass again -- so a
+  replay loop cannot buy repeated redactions
+  (round 16; R2-R10-02 review, F1/F3; rework 2, F2).
 - The finish reply carries `canonical`, and `content_error` when an image's
-  address could not be computed (`wall`, `parser` or `memory` when the provider
+  address could not be computed (`wall`, `wall-final` once the one recompute
+  was spent, `parser` or `memory` when the provider
   bound cannot cover the classification); a degraded reply is
   recorded as degraded instead of looking like a body without an address.
 - `finish` is the one bulk path that reads the wall clock: the grant is a

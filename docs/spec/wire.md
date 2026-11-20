@@ -804,13 +804,21 @@ a redacting call) and, when the body is an Active Infinity image, `content`: the
 canonical content address of the **redacted** image, the same value the domain
 provider serves. When the address could have been computed but was not,
 `canonical` is false and `content_error` says why (`wall`: the grant was spent
-before classification or expired while it ran. A grant spent before classification
-says nothing about whether the body is an image; a grant that expired while it
-ran means the body decoded as an image and the redaction started, so the reply
-does know that much;
-`parser`: an image that cannot be redacted; `memory`: the provider-wide bound
+before classification or expired while it ran; `wall-final`: the one
+recomputation was spent and the address is still missing, so later replays
+will not compute it; `parser`: a body that claims to be an image but cannot
+be redacted; `memory`: the provider-wide bound
 cannot cover the classification's extra body-sized projections, so it was
-skipped). The finish reply is up to 205 bytes and four entries, and a `put`
+skipped). No `content_error` value proves image status: `wall` and `memory`
+are assigned before classification when the grant is spent or the bound is
+tight, so a non-image gets them too, and `parser` is emitted for a body that
+merely claims to be an image (magic prefix) without decoding. A grant that
+expired while it ran does mean the body decoded and the redaction started,
+but the wire value is the same `wall` as a grant spent before classification,
+so a peer reading it cannot tell the two apart. The finish reply is up to
+205 bytes and four entries (`wall-final` is six bytes longer than `wall`, but
+a degraded reply carries no `content` entry, so it stays under that shape),
+and a `put`
 reply is a three-entry map: a capability
 whose `max_value_size`/`max_array_len` cannot carry one completes the body but
 has that reply withheld, and `plan` then refuses the untaken body, so mint at
@@ -828,7 +836,14 @@ Four more dimensions bound the same transfer. The wall grant should cover
 `BulkPlan::required_wall_ms()` (assembly, verification, digest and the redacted
 content address, linear in the body) **on both the capability and the lane**,
 because the kernel meters a call against the narrower of the two
-(`required_lane_wall_ms()` is the same number). That is the recommended sizing;
+(`required_lane_wall_ms()` is the same number). The finish deadline is that
+grant, never by the 1 h transfer lifetime: a grant at `required_wall_ms()`
+buys the whole model, even when the model prices past 1 h (a 1 GiB plan
+prices at ~9.3 h), and a grant above the model buys its own slack for a slow
+host -- only an unbounded `u64::MAX` grant clamps to the plan's model cost.
+The 1 h bound is the
+transfer slot's lifetime, enforced when a finish starts, not a bound on the
+finish's own wall. That is the recommended sizing;
 `BulkPlan::assembly_wall_ms()` is the estimate the freeze is judged against — the
 body's own cost at the documented rate, a per-chunk term, the node-bound
 redaction term (`total / 64 x 2.0 ms`, the measured worst case for secret-dense images) and 100 ms of slack —
@@ -878,7 +893,9 @@ starts, and a reply degraded because the grant was spent or expired while it ran
 (`content_error: wall`) is recomputed **at most once** on a later `finish` that
 still has wall left: the first replay that can pay runs the pass, and the attempt
 consumes the one shot whether it finishes or degrades to `wall` again, so a replay
-loop cannot buy repeated redactions.
+loop cannot buy repeated redactions. A wall the shot was spent on is recorded as
+`wall-final`, so a later replay -- even with a much larger grant -- answers the
+same terminal value instead of running the pass again.
 
 A bulk body is data, never authority: authority stays on the ARP1 envelope that
 opens the transfer.

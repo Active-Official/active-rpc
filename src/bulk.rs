@@ -1442,11 +1442,21 @@ pub struct BulkBody {
     body: Vec<u8>,
     body_hash: [u8; 32],
     content: Option<[u8; 32]>,
-    /// Why the canonical address is missing, when it could have been computed
-    /// (`"wall"` for a grant spent before classification or expired while it
-    /// ran, `"parser"` for a body that decodes as an image but cannot be
-    /// redacted). `None` alongside an absent `content` means the body is not
-    /// an image (round 10, M-4; R2-R10-02 review, F3).
+    /// Why the canonical address is missing, when it could have been computed.
+    ///
+    /// `"wall"` for a grant spent before classification or expired while it
+    /// ran; `"wall-final"` when the one recompute was spent and the address
+    /// is still missing, so later replays will not compute it; `"memory"`
+    /// when the provider bound cannot cover the classification; `"parser"`
+    /// for a body that claims to be an image but cannot be redacted.
+    /// `None` alongside an absent `content` means the body is not an image
+    /// (round 10, M-4; R2-R10-02 review, F3).
+    ///
+    /// No value here proves image status: `"wall"` and `"memory"` are
+    /// assigned *before* classification when the grant is spent or the bound
+    /// is tight, so a non-image body gets them too, and `"parser"` is emitted
+    /// for a body that merely claims to be an image (magic prefix) without
+    /// decoding (R2-R10-02 rework 2, F5).
     content_error: Option<&'static str>,
 }
 
@@ -1498,9 +1508,13 @@ impl BulkBody {
 
     /// Why [`BulkBody::content_hash`] is absent for an image that should have
     /// one: `"wall"` (the grant was spent before classification or expired
-    /// while it ran) or `"parser"` (the body decodes but cannot be redacted).
-    /// `None` with no address means the body is not an image (round 10, M-4;
-    /// R2-R10-02 review, F3).
+    /// while it ran), `"wall-final"` (the one recompute was spent and the
+    /// address is still missing -- terminal), `"memory"` (the provider bound
+    /// cannot cover the classification) or `"parser"` (the body claims to be
+    /// an image but cannot be redacted). `None` with no address means the
+    /// body is not an image (round 10, M-4; R2-R10-02 review, F3). No value
+    /// proves image status: `"wall"` and `"memory"` are assigned before
+    /// classification, so a non-image gets them too (R2-R10-02 rework 2, F5).
     pub fn content_error(&self) -> Option<&'static str> {
         self.content_error
     }
@@ -1540,6 +1554,13 @@ struct CompletedTransfer {
     /// attempt that degrades to `wall` spends it too (R-10 round 16, #5;
     /// R2-R10-02 review, F1).
     recomputed: bool,
+    /// Whether the finish reply for this body omits `body_hash`, decided at
+    /// insert from the body bytes and recorded here so a completed replay
+    /// answers in O(1): the old code re-ran the full structural secret scan
+    /// (`suppress_body_hash`) on every replay, so a 45-byte `finish` frame
+    /// bought a full decode of a resident body (R2-R10-02 rework 2, F4).
+    /// Updated only when the one-shot recompute changes `content_error`.
+    suppress_body_hash: bool,
 }
 
 /// The digest reply for a finished body, kept after the host takes the bytes so
@@ -1564,6 +1585,98 @@ struct FinishedTransfer {
     at_ms: u64,
 }
 
+/// Wall milliseconds a finish or recompute may run: the caller's grant.
+///
+/// The old rule clamped the grant to `MAX_TRANSFER_LIFETIME_MS` (1 h), so a
+/// funded grant for a body whose model exceeds 1 h -- a 1 GiB plan prices at
+/// 33,562,550 ms (~9.3 h) -- was silently cut to 1 h and the classification
+/// degraded to `wall` after the host had spent up to the model's CPU
+/// (R2-R10-02 rework 2, F1). The 1 h bound is the transfer *slot* lifetime,
+/// enforced at finish entry by `expire_for_finish`; it is not a bound on the
+/// finish's own wall.
+///
+/// Only an unbounded grant clamps to the model: a `u64::MAX` grant is the
+/// "no bound" sentinel, so it buys the model's own cost. Every other grant
+/// is the deadline as funded -- including a grant above the model, whose
+/// extra is caller-funded slack for a slow host or model error. Cutting a
+/// grant to the model was the first rework-2 shape of this fix and the
+/// docker-default leg proved it wrong: a 60 s grant cut to the ~4.9 s model
+/// walled the classification-bound test while the pass took ~5.2 s under
+/// load. A grant below the model is the deadline too: the caller is
+/// under-funded and the reply degrades to `wall`.
+fn deadline_ms_for(grant_ms: u64, model_ms: u64) -> u64 {
+    if grant_ms == u64::MAX {
+        model_ms
+    } else {
+        grant_ms
+    }
+}
+
+/// The wall a finish may run for `plan` under `grant_ms`: the caller's grant
+/// ([`BulkPlan::assembly_wall_ms`] only for an unbounded `u64::MAX` grant).
+fn finish_deadline_for(plan: &BulkPlan, grant_ms: u64) -> u64 {
+    deadline_ms_for(grant_ms, plan.assembly_wall_ms())
+}
+
+/// An instant `deadline_ms` after `entered`, falling back to the model when
+/// the grant overflows the clock (a grant just under `u64::MAX`): the model
+/// is a few hours at most, so the fallback cannot overflow, and the
+/// already-passed instant is only the last resort (round 11, L-5).
+fn deadline_instant(
+    entered: std::time::Instant,
+    deadline_ms: u64,
+    model_ms: u64,
+) -> std::time::Instant {
+    entered
+        .checked_add(std::time::Duration::from_millis(deadline_ms))
+        .or_else(|| entered.checked_add(std::time::Duration::from_millis(model_ms)))
+        .unwrap_or_else(std::time::Instant::now)
+}
+
+/// Which `content_error` a finish records before classification, if any.
+///
+/// Pure so the assignment is testable without a clock seam: a spent grant
+/// says `wall` and a provider bound that cannot cover the classification
+/// says `memory`, and both are assigned *before* classification -- so a
+/// non-image body gets them too, and no value here proves image status
+/// (R2-R10-02 rework 2, F5). `None` means classification runs.
+fn pre_classification_error(spent: bool, classify_room: bool) -> Option<&'static str> {
+    if spent {
+        Some("wall")
+    } else if !classify_room {
+        Some("memory")
+    } else {
+        None
+    }
+}
+
+// Test-only classifier override (R2-R10-02 rework 2, F3): when set,
+// `classify_body` calls this instead of the real redaction, so a test can
+// force a `wall` outcome without running a multi-second pass -- and can
+// prove the one-shot recompute is spent on it. Thread-local, so tests
+// running on other threads never see it; cleared by dropping the guard
+// installed by the test that sets it.
+/// A classifier stand-in for tests: the same signature as `classify_body`.
+#[cfg(test)]
+type TestClassifier =
+    fn(&[u8], Option<std::time::Instant>) -> (Option<[u8; 32]>, Option<&'static str>);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLASSIFIER: std::cell::Cell<Option<TestClassifier>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn test_classifier() -> Option<TestClassifier> {
+    TEST_CLASSIFIER.with(|cell| cell.get())
+}
+
+#[cfg(test)]
+fn set_test_classifier(classify: Option<TestClassifier>) {
+    TEST_CLASSIFIER.with(|cell| cell.set(classify));
+}
+
 /// The content address of a body, if the body has one.
 ///
 /// `(None, Some("wall"))` means the grant was spent before the classification
@@ -1584,6 +1697,11 @@ fn classify_body(
     body: &[u8],
     deadline: Option<std::time::Instant>,
 ) -> (Option<[u8; 32]>, Option<&'static str>) {
+    // Test seam (R2-R10-02 rework 2, F3): a forced outcome, no real pass.
+    #[cfg(test)]
+    if let Some(classify) = test_classifier() {
+        return classify(body, deadline);
+    }
     let classified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match crate::security::redact_module_within(body, deadline) {
             Ok(redacted) => {
@@ -1616,6 +1734,28 @@ fn classify_body(
     }
 }
 
+// Test-only count of `suppress_body_hash` calls on this thread (R2-R10-02
+// rework 2, F4): a completed replay must not rescan the body, so the count
+// must not move across replays. Thread-local, so tests running in parallel
+// on other threads never interfere.
+#[cfg(test)]
+thread_local! {
+    static SUPPRESS_BODY_HASH_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Calls to `suppress_body_hash` on this thread since the last reset.
+#[cfg(test)]
+fn suppress_body_hash_calls() -> usize {
+    SUPPRESS_BODY_HASH_CALLS.with(|cell| cell.get())
+}
+
+/// Reset this thread's `suppress_body_hash` call count.
+#[cfg(test)]
+fn reset_suppress_body_hash_calls() {
+    SUPPRESS_BODY_HASH_CALLS.with(|cell| cell.set(0));
+}
+
 /// Whether a finish reply must omit `body_hash` for this body.
 ///
 /// The raw Blake3 digest is an offline equality oracle over the un-redacted
@@ -1630,6 +1770,8 @@ fn classify_body(
 /// decode panic fails closed: a body that cannot be read cannot be proven
 /// secret-free.
 fn suppress_body_hash(body: &[u8], content_error: Option<&'static str>) -> bool {
+    #[cfg(test)]
+    SUPPRESS_BODY_HASH_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     if matches!(content_error, Some("parser")) {
         return true;
     }
@@ -2197,15 +2339,17 @@ impl BulkProvider {
                 ))
                 .max(1);
             // The recompute is a body-sized classification, so it runs under
-            // the same deadline the initial finish uses: the replay's own
-            // grant, clamped to the absolute lifetime (R2-R10-02). The
-            // `needed_ms` gate stays as the admission floor; the deadline is
-            // what bounds the pass it admits.
-            let recompute_deadline = std::time::Instant::now()
-                .checked_add(std::time::Duration::from_millis(
-                    call.budget.max_wall_ms.min(MAX_TRANSFER_LIFETIME_MS),
-                ))
-                .unwrap_or_else(std::time::Instant::now);
+            // the replay's own grant: the old clamp to the absolute lifetime
+            // cut a funded grant to 1 h while the model prices up to ~9.3 h
+            // (R2-R10-02 rework 2, F1), and cutting a grant to the model was
+            // itself wrong -- a grant above `needed_ms` is caller-funded
+            // slack for a slow host. Only an unbounded grant clamps to the
+            // model. The `needed_ms` gate stays as the admission floor; the
+            // deadline is what bounds the pass it admits, and it is never
+            // clamped below `needed_ms` for an admitted replay.
+            let recompute_deadline_ms = deadline_ms_for(call.budget.max_wall_ms, needed_ms);
+            let recompute_deadline =
+                deadline_instant(std::time::Instant::now(), recompute_deadline_ms, needed_ms);
             if !done.recomputed
                 && done.body.content_hash().is_none()
                 && matches!(done.body.content_error(), Some("wall") | Some("memory"))
@@ -2224,38 +2368,59 @@ impl BulkProvider {
                     if let Some(last) = self.last_finished.get_mut(&object) {
                         last.content_error = Some("memory");
                     }
+                } else if recompute_deadline_ms < needed_ms {
+                    // The deadline was clamped below what the pass needs: the
+                    // attempt never had a fair chance, so it spends neither
+                    // CPU nor the one shot (R2-R10-02 rework 2, F2).
+                    // Unreachable while the F1 deadline rule holds -- the gate
+                    // admits only grants at or above `needed_ms` and the
+                    // deadline is the grant bounded by that same model -- but
+                    // this is the enforcement point if that rule ever changes.
                 } else {
                     let (content, content_error) =
                         classify_body(done.body.body(), Some(recompute_deadline));
-                    // Any attempted recompute consumes the one shot, including
+                    // A fairly-funded attempt consumes the one shot, including
                     // one that degrades to `wall`: the gate admits only a
                     // lower-bound estimate, so a wall outcome proves nothing
                     // about what a later grant could do, and leaving the shot
                     // unspent lets a replay loop buy a full redaction pass per
-                    // 45-byte frame (R2-R10-02 review, F1).
+                    // 45-byte frame (R2-R10-02 review, F1). A wall the shot
+                    // was spent on is terminal, so the wire says
+                    // `"wall-final"`: later replays -- even with a much larger
+                    // grant -- will not compute the address (rework 2, F2).
                     done.recomputed = true;
+                    let content_error = match content_error {
+                        Some("wall") => Some("wall-final"),
+                        other => other,
+                    };
                     done.body.content = content;
                     done.body.content_error = content_error;
+                    // The recompute can move the error (to `"parser"` or
+                    // `"wall-final"`), so the recorded omission moves with it
+                    // (R2-BND-02); the completed record keeps its own copy so
+                    // replays answer in O(1) (rework 2, F4).
+                    let suppress = suppress_body_hash(done.body.body(), done.body.content_error());
+                    done.suppress_body_hash = suppress;
                     if let Some(last) = self.last_finished.get_mut(&object) {
                         last.content = content;
                         last.content_error = content_error;
-                        // The recompute can move the error to `"parser"`, so
-                        // the recorded omission moves with it (R2-BND-02).
-                        last.suppress_body_hash =
-                            suppress_body_hash(done.body.body(), done.body.content_error());
+                        last.suppress_body_hash = suppress;
                     }
                 }
             }
-            // The body is still resident here, so the omission is computed
-            // fresh from it — the recorded flag is only for the
-            // `last_finished` path below, where the bytes are gone.
+            // The omission was decided at insert (and re-decided only by the
+            // one-shot recompute) and is stored on the record, so a replay
+            // answers in O(1) without re-running the structural secret scan
+            // over the resident body (R2-R10-02 rework 2, F4). The
+            // `last_finished` path below reads its own stored copy, where
+            // the bytes are gone.
             let reply = finished_reply(
                 done.body.len() as u64,
                 done.body.body_hash(),
                 done.body.content_hash(),
                 done.body.content_error(),
                 call.redact,
-                suppress_body_hash(done.body.body(), done.body.content_error()),
+                done.suppress_body_hash,
             );
             return Ok(reply);
         }
@@ -2273,7 +2438,7 @@ impl BulkProvider {
         // Validate before taking: a marker for another transfer, or a finish
         // that arrives before the last chunk, must not destroy the chunks the
         // caller has already paid for.
-        let (root, total) = {
+        let (root, total, deadline_ms, model_ms) = {
             let active = self
                 .transfers
                 .get(&object)
@@ -2284,7 +2449,12 @@ impl BulkProvider {
             if !active.receiver.is_complete() {
                 return Err(Error::Bulk("body is incomplete"));
             }
-            (active.plan.root(), active.plan.total())
+            (
+                active.plan.root(),
+                active.plan.total(),
+                finish_deadline_for(&active.plan, call.budget.max_wall_ms),
+                active.plan.assembly_wall_ms(),
+            )
         };
         // The transfer stays in the map until the reply is built: the chunks are
         // released by `finish_within` on success, but a panic in the parser
@@ -2300,20 +2470,16 @@ impl BulkProvider {
         // work" is deterministic rather than a sub-millisecond race
         // (round 12, L-4).
         let entered = std::time::Instant::now();
-        let deadline = entered
-            .checked_add(std::time::Duration::from_millis(
-                call.budget.max_wall_ms.min(MAX_TRANSFER_LIFETIME_MS),
-            ))
-            // `checked_add` cannot fail after the clamp on any sane clock, but
-            // a `None` here used to mean "no deadline at all": fall back to the
-            // absolute lifetime instead (round 10, L-2).
-            .or_else(|| {
-                std::time::Instant::now()
-                    .checked_add(std::time::Duration::from_millis(MAX_TRANSFER_LIFETIME_MS))
-            })
-            // A None deadline would mean no bound at all: an already-passed
-            // deadline fails closed instead (round 11, L-5).
-            .unwrap_or_else(std::time::Instant::now);
+        // The deadline is the caller's grant, not the 1 h transfer lifetime
+        // (R2-R10-02 rework 2, F1): a grant at `required_wall_ms()` buys the
+        // whole model, a grant above the model buys its own slack, and only
+        // a `u64::MAX` grant clamps to the model. The lifetime still bounds
+        // the transfer slot (see `expire_for_finish` above); it never bound
+        // the finish's own wall. A grant that overflows the clock falls back
+        // to the model instead of disabling the check: a `None` here used to
+        // mean "no deadline at all", so an already-passed deadline fails
+        // closed instead (round 11, L-5).
+        let deadline = deadline_instant(entered, deadline_ms, model_ms);
         // A transfer that keeps running out of wall gets three sub-estimate
         // assemblies and then only refusals: a cheap frame must not buy
         // repeated CPU. Every sub-estimate failure counts, whatever its grant,
@@ -2415,12 +2581,14 @@ impl BulkProvider {
                 .live_bytes()
                 .saturating_add(CLASSIFY_BODY_COPIES.saturating_mul(length))
                 <= self.max_live_bytes;
-        let (content, content_error) = if spent {
-            (None, Some("wall"))
-        } else if !classify_room {
-            (None, Some("memory"))
-        } else {
-            classify_body(&body, Some(deadline))
+        // The pre-classification assignment is one pure decision
+        // (`pre_classification_error`): a spent grant says `wall` and a
+        // tight provider bound says `memory` before the body is ever
+        // classified, so a non-image gets them too and no value here proves
+        // image status (R2-R10-02 rework 2, F5).
+        let (content, content_error) = match pre_classification_error(spent, classify_room) {
+            Some(error) => (None, Some(error)),
+            None => classify_body(&body, Some(deadline)),
         };
         self.transfers.remove(&object);
         // The window starts when the work ended, not when the call was stamped
@@ -2479,8 +2647,13 @@ impl BulkProvider {
                 // classification inside its grant, so a replay recomputes it
                 // at most once -- only while the address is still missing
                 // and no recompute has been attempted, including one that
-                // degraded to `wall` (round 16, #5; R2-R10-02 review, F1/F3).
+                // degraded to `wall` (recorded as `"wall-final"` once the
+                // shot is spent; round 16, #5; R2-R10-02 review, F1/F3).
                 recomputed: false,
+                // The omission decision is stored with the record, so a
+                // replay answers in O(1) without rescanning the resident
+                // body (R2-R10-02 rework 2, F4).
+                suppress_body_hash: suppress,
             },
         );
         Ok(reply)
@@ -2674,8 +2847,11 @@ mod receiver_tests {
 #[cfg(test)]
 mod throttle_tests {
     use super::{
-        throttle, BulkBody, BulkFinish, BulkPlan, BulkProvider, BulkReceiver, BulkTransfer,
-        CompletedTransfer, Throttle, FUNDED_ASSEMBLY_LIMIT, WALL_REFUSAL_LIMIT,
+        finish_deadline_for, pre_classification_error, reset_suppress_body_hash_calls,
+        set_test_classifier, suppress_body_hash, suppress_body_hash_calls, throttle, BulkBody,
+        BulkFinish, BulkPlan, BulkProvider, BulkReceiver, BulkTransfer, CompletedTransfer,
+        TestClassifier, Throttle, FUNDED_ASSEMBLY_LIMIT, MAX_TRANSFER_LIFETIME_MS,
+        WALL_REFUSAL_LIMIT,
     };
     use crate::kernel::Provider;
     use crate::value::{Call, Response, Value};
@@ -2832,6 +3008,9 @@ mod throttle_tests {
             .saturating_sub(1);
         let mut provider = BulkProvider::new().with_max_live_bytes(bound);
         for (object, body) in [(0u64, y.clone()), (1u64, x.clone())] {
+            // The stored omission is what a real finish would have recorded
+            // for this body and error (R2-R10-02 rework 2, F4).
+            let suppress = suppress_body_hash(&body, Some("wall"));
             provider.completed.insert(
                 object,
                 CompletedTransfer {
@@ -2849,6 +3028,7 @@ mod throttle_tests {
                     },
                     at_ms: COMPLETED_IDLE_MS,
                     recomputed: false,
+                    suppress_body_hash: suppress,
                 },
             );
         }
@@ -2900,6 +3080,9 @@ mod throttle_tests {
                     total: plan.total(),
                     at_ms: COMPLETED_IDLE_MS,
                     recomputed: false,
+                    // What a real finish would have recorded for this body
+                    // and error (R2-R10-02 rework 2, F4).
+                    suppress_body_hash: suppress_body_hash(&body, Some("wall")),
                 },
             );
         };
@@ -3014,6 +3197,9 @@ mod throttle_tests {
         let image = active_infinity::encode(&module).expect("encode");
         let plan = BulkPlan::new(&image, 4_096).expect("plan");
         let mut provider = BulkProvider::new();
+        // The stored omission is what a real finish would have recorded for
+        // this body and error (R2-R10-02 rework 2, F4).
+        let suppress = suppress_body_hash(&image, Some("wall"));
         provider.completed.insert(
             0,
             CompletedTransfer {
@@ -3029,6 +3215,7 @@ mod throttle_tests {
                 total: plan.total(),
                 at_ms: 0,
                 recomputed: false,
+                suppress_body_hash: suppress,
             },
         );
         let marker = BulkFinish::new(&plan).encode();
@@ -3057,11 +3244,15 @@ mod throttle_tests {
 
         // Break the body and mark the reply degraded again without clearing the
         // one-shot flag: the shipped fast path must not run the pass again.
+        // The degraded value is the terminal one a spent recompute records
+        // (R2-R10-02 rework 2, F2); the stored omission stays the one the
+        // real image recorded, even though the broken bytes would scan clean
+        // (rework 2, F4).
         {
             let done = provider.completed.get_mut(&0).expect("record");
             done.body.body = vec![0u8; 8];
             done.body.content = None;
-            done.body.content_error = Some("wall");
+            done.body.content_error = Some("wall-final");
         }
         let reply = provider.invoke(0, &request).expect("the second replay");
         let Response::Value(Value::Map(entries)) = reply else {
@@ -3069,8 +3260,8 @@ mod throttle_tests {
         };
         assert_eq!(
             entries.get("content_error"),
-            Some(&Value::text("wall")),
-            "one recomputation per transfer, not one per replay"
+            Some(&Value::text("wall-final")),
+            "one recomputation per transfer, not one per replay: the spent address is terminal"
         );
     }
 
@@ -3080,6 +3271,7 @@ mod throttle_tests {
     #[test]
     fn a_replay_that_cannot_pay_does_not_start_the_classification() {
         let image = vec![0u8; 200_000];
+        let suppress = suppress_body_hash(&image, Some("wall"));
         let plan = BulkPlan::new(&image, 4_096).expect("plan");
         assert!(
             plan.total()
@@ -3107,6 +3299,9 @@ mod throttle_tests {
                 total: plan.total(),
                 at_ms: 0,
                 recomputed: false,
+                // What a real finish would have recorded for this body and
+                // error (R2-R10-02 rework 2, F4).
+                suppress_body_hash: suppress,
             },
         );
         let marker = BulkFinish::new(&plan).encode();
@@ -3158,10 +3353,13 @@ mod throttle_tests {
         encode(&module).expect("encode")
     }
 
-    /// Drive a whole transfer through the provider and time the finish.
-    fn drive_finish(image: &[u8], wall_ms: u64) -> (std::time::Duration, Response, BulkProvider) {
+    /// Drive a whole transfer through `provider` and time the finish.
+    fn drive_finish_with(
+        image: &[u8],
+        wall_ms: u64,
+        mut provider: BulkProvider,
+    ) -> (std::time::Duration, Response, BulkProvider) {
         let transfer = BulkTransfer::new(image.to_vec(), 256 * 1024).expect("transfer");
-        let mut provider = BulkProvider::new();
         provider
             .invoke(
                 0,
@@ -3183,6 +3381,11 @@ mod throttle_tests {
         let started = std::time::Instant::now();
         let reply = provider.invoke(0, &finish).expect("finish");
         (started.elapsed(), reply, provider)
+    }
+
+    /// Drive a whole transfer through the provider and time the finish.
+    fn drive_finish(image: &[u8], wall_ms: u64) -> (std::time::Duration, Response, BulkProvider) {
+        drive_finish_with(image, wall_ms, BulkProvider::new())
     }
 
     /// Classification runs with no deadline: a finish granted a 100 ms wall
@@ -3244,6 +3447,9 @@ mod throttle_tests {
     #[test]
     fn a_recompute_runs_once_and_later_replays_do_not_run_the_pass() {
         let image = dense_secret_image(2_000);
+        // The stored omission is what a real finish would have recorded for
+        // this body and error (R2-R10-02 rework 2, F4).
+        let suppress = suppress_body_hash(&image, Some("wall"));
         let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
         let needed_ms = plan
             .total()
@@ -3264,6 +3470,7 @@ mod throttle_tests {
                 total: plan.total(),
                 at_ms: 0,
                 recomputed: false,
+                suppress_body_hash: suppress,
             },
         );
         let marker = BulkFinish::new(&plan).encode();
@@ -3484,6 +3691,295 @@ mod throttle_tests {
             !done.recomputed,
             "a wall-degraded reply stays recomputable for a later grant"
         );
+    }
+
+    /// The finish deadline is the caller's grant, not the 1 h transfer
+    /// lifetime (R2-R10-02 rework 2, F1): the 1 GiB plan prices at
+    /// 33,562,550 ms (~9.3 h), which the old clamp cut to 3,600,000 ms. No
+    /// 9 h run: the helper is pure.
+    #[test]
+    fn a_funded_grant_is_not_clamped_to_the_transfer_lifetime() {
+        let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
+        hashes[0] = [1u8; 32];
+        let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
+        assert_eq!(large.assembly_wall_ms(), 33_562_550);
+        assert_eq!(large.required_wall_ms(), 33_562_550);
+        // The model itself exceeds the old 1 h clamp.
+        assert!(
+            large.required_wall_ms() > MAX_TRANSFER_LIFETIME_MS,
+            "the 1 GiB model exceeds the 1 h lifetime"
+        );
+        // A u64::MAX grant clamps to the plan's model, not to the lifetime.
+        assert_eq!(finish_deadline_for(&large, u64::MAX), 33_562_550);
+        // A grant at the advertised estimate buys the whole model.
+        assert_eq!(
+            finish_deadline_for(&large, large.required_wall_ms()),
+            33_562_550
+        );
+        // A grant below the model is the deadline: under-funded, degrades.
+        assert_eq!(finish_deadline_for(&large, 100), 100);
+        assert_eq!(finish_deadline_for(&large, 0), 0);
+        // A grant above the model is honored, not cut to the model: the extra
+        // is caller-funded slack for a slow host or model error. The first
+        // rework-2 shape cut it, and the docker-default leg proved that wrong
+        // (a 60 s grant cut to the ~4.9 s model walled the
+        // classification-bound test while the pass took ~5.2 s under load).
+        let small =
+            BulkPlan::from_hashes(256 * 1024, 256 * 1024, vec![[0u8; 32]]).expect("small plan");
+        assert!(
+            small.assembly_wall_ms() < 60_000,
+            "the small model is under a minute"
+        );
+        assert_eq!(finish_deadline_for(&small, 60_000), 60_000);
+        assert_eq!(
+            finish_deadline_for(&small, u64::MAX),
+            small.assembly_wall_ms()
+        );
+    }
+
+    /// A forced `wall` recompute spends the one shot, and the wire says the
+    /// address is terminal (R2-R10-02 rework 2, F2/F3): the first replay
+    /// runs the classifier once and records `wall-final`, and a second replay
+    /// -- even with a much larger grant -- does not call it again. The
+    /// classifier seam makes the wall outcome deterministic: the real
+    /// redaction of this fixture would succeed, so without the seam this
+    /// test could not force the wall path at all.
+    ///
+    /// Failing-first: on the pre-647e891 code the spend was conditional on
+    /// the outcome not being `wall`
+    /// (`if !matches!(content_error, Some("wall")) { done.recomputed = true; }`),
+    /// so the forced wall left `recomputed` false and the second replay
+    /// called the classifier again -- this test fails there (negctl
+    /// `f1-r2r10-02-rework2-negctl.log`).
+    #[test]
+    fn a_forced_wall_recompute_spends_the_one_shot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FORCED_WALL_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn forced_wall(
+            _body: &[u8],
+            _deadline: Option<std::time::Instant>,
+        ) -> (Option<[u8; 32]>, Option<&'static str>) {
+            FORCED_WALL_CALLS.fetch_add(1, Ordering::SeqCst);
+            (None, Some("wall"))
+        }
+        // Installs the classifier override; dropping it clears it.
+        struct ClassifierGuard;
+        impl ClassifierGuard {
+            fn install(classify: TestClassifier) -> Self {
+                set_test_classifier(Some(classify));
+                ClassifierGuard
+            }
+        }
+        impl Drop for ClassifierGuard {
+            fn drop(&mut self) {
+                set_test_classifier(None);
+            }
+        }
+
+        let image = dense_secret_image(2_000);
+        let suppress = suppress_body_hash(&image, Some("wall"));
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let needed_ms = plan
+            .total()
+            .div_ceil(crate::bulk::FINISH_BYTES_PER_MS)
+            .saturating_add(plan.classification_wall_ms())
+            .max(1);
+        let mut provider = BulkProvider::new();
+        provider.completed.insert(
+            0,
+            CompletedTransfer {
+                body: BulkBody {
+                    body_hash: *blake3::hash(&image).as_bytes(),
+                    body: image,
+                    content: None,
+                    content_error: Some("wall"),
+                },
+                root: plan.root(),
+                total: plan.total(),
+                at_ms: 0,
+                recomputed: false,
+                suppress_body_hash: suppress,
+            },
+        );
+        let marker = BulkFinish::new(&plan).encode();
+        FORCED_WALL_CALLS.store(0, Ordering::SeqCst);
+        let _guard = ClassifierGuard::install(forced_wall);
+
+        // The first replay that can pay runs the forced wall once.
+        let mut paid = Call::new("finish", Vec::new()).with_payload(marker.clone());
+        paid.now_ms = 1;
+        paid.budget.max_wall_ms = needed_ms;
+        let reply = provider.invoke(0, &paid).expect("the paying replay");
+        // The one shot is spent first: on the pre-fix code this is false.
+        assert!(
+            provider.completed.get(&0).expect("record").recomputed,
+            "a forced wall recompute spends the one shot"
+        );
+        assert_eq!(
+            FORCED_WALL_CALLS.load(Ordering::SeqCst),
+            1,
+            "the classifier ran exactly once"
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall-final")),
+            "a spent wall is terminal on the wire: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "no address when the recompute degraded: {entries:?}"
+        );
+
+        // A second replay with a much larger grant does not call the
+        // classifier again and still says terminal.
+        let mut wider = Call::new("finish", Vec::new()).with_payload(marker);
+        wider.now_ms = 1;
+        wider.budget.max_wall_ms = 60_000;
+        let reply = provider.invoke(0, &wider).expect("the wider replay");
+        assert_eq!(
+            FORCED_WALL_CALLS.load(Ordering::SeqCst),
+            1,
+            "the second replay did not call the classifier again"
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall-final")),
+            "the terminal value survives a wider grant: {entries:?}"
+        );
+    }
+
+    /// A completed replay answers in O(1) (R2-R10-02 rework 2, F4): after
+    /// the one recompute has run, five more replays make no
+    /// `suppress_body_hash` call at all -- the stored omission is used, and
+    /// the body is never rescanned. The counter is thread-local, so parallel
+    /// tests never move it.
+    #[test]
+    fn completed_replays_do_not_rescan_the_body_for_secrets() {
+        let image = dense_secret_image(2_000);
+        let suppress = suppress_body_hash(&image, Some("wall"));
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let needed_ms = plan
+            .total()
+            .div_ceil(crate::bulk::FINISH_BYTES_PER_MS)
+            .saturating_add(plan.classification_wall_ms())
+            .max(1);
+        let mut provider = BulkProvider::new();
+        provider.completed.insert(
+            0,
+            CompletedTransfer {
+                body: BulkBody {
+                    body_hash: *blake3::hash(&image).as_bytes(),
+                    body: image,
+                    content: None,
+                    content_error: Some("wall"),
+                },
+                root: plan.root(),
+                total: plan.total(),
+                at_ms: 0,
+                recomputed: false,
+                suppress_body_hash: suppress,
+            },
+        );
+        let marker = BulkFinish::new(&plan).encode();
+        // The first replay runs the one real recompute (and its one
+        // suppression decision); the counter is reset after it, so the
+        // replays below are measured on their own. It is funded wide on
+        // purpose: the funding boundary is the recompute-once test's job,
+        // this test is about the rescan counter, and funding it at the model
+        // walled it in the docker-default leg when the pass took 6.1 s
+        // against a 4.8 s model under load.
+        let mut paid = Call::new("finish", Vec::new()).with_payload(marker.clone());
+        paid.now_ms = 1;
+        paid.budget.max_wall_ms = 60_000;
+        let reply = provider.invoke(0, &paid).expect("the paying replay");
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert!(
+            entries.contains_key("content"),
+            "the paying replay recomputes the address: {entries:?}"
+        );
+        reset_suppress_body_hash_calls();
+        for grant in [needed_ms, needed_ms + 10, 60_000, 60_000, needed_ms] {
+            let mut replay = Call::new("finish", Vec::new()).with_payload(marker.clone());
+            replay.now_ms = 1;
+            replay.budget.max_wall_ms = grant;
+            let reply = provider.invoke(0, &replay).expect("the replay answers");
+            let Response::Value(Value::Map(entries)) = reply else {
+                panic!("a map reply");
+            };
+            assert!(
+                entries.contains_key("content"),
+                "the replay still answers the address: {entries:?}"
+            );
+            assert!(
+                !entries.contains_key("body_hash"),
+                "the stored omission still withholds the raw digest: {entries:?}"
+            );
+        }
+        assert_eq!(
+            suppress_body_hash_calls(),
+            0,
+            "five completed replays ran no secret scan"
+        );
+    }
+
+    /// A non-image with a tight provider bound reports `memory`, not an
+    /// address and not a wall (R2-R10-02 rework 2, F5): the bound covers
+    /// the assembly (`required_live_bytes`) but not the classification's
+    /// extra projections, so the reply degrades before classification --
+    /// which is exactly why `content_error` never proves image status.
+    #[test]
+    fn a_non_image_with_a_tight_live_bound_reports_memory() {
+        let plain = vec![0u8; 10_000];
+        let plan = BulkPlan::new(&plain, 256 * 1024).expect("plan");
+        let required = plan.required_wall_ms();
+        let provider = BulkProvider::new().with_max_live_bytes(plan.required_live_bytes());
+        let (_, reply, provider) = drive_finish_with(&plain, required, provider);
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("memory")),
+            "a tight bound degrades a non-image to memory: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "no address when the classification did not run: {entries:?}"
+        );
+        let done = provider.completed.get(&0).expect("record");
+        assert_eq!(
+            done.body.content_error(),
+            Some("memory"),
+            "the record says the reply degraded"
+        );
+    }
+
+    /// The pre-classification assignment never proves image status
+    /// (R2-R10-02 rework 2, F5): a spent grant says `wall` and a tight
+    /// bound says `memory` before the body is ever classified, so a
+    /// non-image gets them too; only a run classification can say anything
+    /// about the body. A spent grant on a non-image cannot be driven
+    /// deterministically end to end -- the deadline is a wall clock, and a
+    /// grant that expires mid-assembly errors the call instead of replying
+    /// -- so the assignment itself is what this pins; the `wall` reply
+    /// wiring is proven by the image tests.
+    #[test]
+    fn pre_classification_error_never_proves_image_status() {
+        // Spent grant: wall, whatever the bound.
+        assert_eq!(pre_classification_error(true, true), Some("wall"));
+        assert_eq!(pre_classification_error(true, false), Some("wall"));
+        // Tight bound: memory, when the grant is not spent.
+        assert_eq!(pre_classification_error(false, false), Some("memory"));
+        // Room and time: classification runs, no error assigned.
+        assert_eq!(pre_classification_error(false, true), None);
     }
 }
 
