@@ -85,21 +85,26 @@ fn a_spent_grant_is_refused_before_the_first_hash() {
 #[test]
 fn the_body_wall_is_the_bodys_own() {
     let small = BulkPlan::new(&body(2_000, 0x12), 1_000).expect("small plan");
-    // 2 KB is one chunk at the documented rate, two chunks of per-chunk term and
-    // the 100 ms slack.
+    // 2,000 bytes is 1 ms at the documented rate, 2 chunks are 1 ms of
+    // per-chunk term, 32 nodes are 64 ms of redaction term
+    // (`total / 64 x 2.0 ms`) and the 100 ms slack: 166 ms
+    // (R2-R10-02 review, F2).
     assert_eq!(small.chunk_count(), 2);
-    assert_eq!(small.assembly_wall_ms(), 103);
+    assert_eq!(small.assembly_wall_ms(), 166);
     // The recommendation never asks for less than the default grant.
     assert_eq!(small.required_wall_ms(), 5_000);
 
-    // A body large enough that its own cost dominates: 1 GiB is 8 000 ms at the
-    // documented rate, 4 096 chunks are 17 ms of per-chunk term, plus the slack.
+    // A body large enough that its own cost dominates: 1 GiB is 8,001 ms at the
+    // documented rate, 4,096 chunks are 17 ms of per-chunk term, 16,777,216
+    // nodes are 33,554,432 ms of redaction term and the 100 ms slack:
+    // 33,562,550 ms. The node term dominates because the model prices the
+    // measured worst case for secret-dense images (R2-R10-02 review, F2).
     let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
     hashes[0] = [1u8; 32];
     let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
     assert_eq!(large.chunk_count(), 4_096);
-    assert_eq!(large.assembly_wall_ms(), 209_445);
-    assert_eq!(large.required_wall_ms(), 209_445);
+    assert_eq!(large.assembly_wall_ms(), 33_562_550);
+    assert_eq!(large.required_wall_ms(), 33_562_550);
 
     // The per-chunk term is a real term, not a constant: a body with the same
     // bytes in more chunks needs strictly more wall, which is the shape the
@@ -116,18 +121,23 @@ fn the_body_wall_is_the_bodys_own() {
     );
 }
 
-/// A capability whose wall is between the body's own wall and the recommended
-/// sizing still finishes after three refusals: gating the freeze on the default
-/// 5 s grant made a narrow-profile deployment lose a fully paid body it could
-/// have finished (R-10 round 15, #2).
+/// The freeze gates on the body's own wall, not the default 5 s grant: after
+/// three refusals a grant at the default still refuses, while a grant at the
+/// body's wall finishes (R-10 round 15, #2). A 4 MiB body's wall is ~98 s
+/// under the corrected redaction model, so the old "between wall and default"
+/// scenario no longer exists for a body whose assembly takes over a
+/// millisecond (R2-R10-02 review, F2).
 #[test]
 fn a_grant_above_the_bodys_wall_finishes_after_three_refusals() {
-    // 4 MiB needs ~132 ms at the documented rate, measured with 5x margin.
+    // 4 MiB needs ~131 s at the corrected rate: the node-bound redaction term
+    // dominates (65,536 nodes x 2.0 ms), so the body's wall sits far above the
+    // default 5 s grant and the recommended sizing is the body's own wall.
     let transfer = BulkTransfer::new(body(4 << 20, 0x13), 256 * 1024).expect("transfer");
     let plan = transfer.plan().clone();
+    let wall = plan.assembly_wall_ms();
     assert!(
-        plan.assembly_wall_ms() < 1_000 && plan.required_wall_ms() == 5_000,
-        "the fixture must sit between the body's wall and the default grant"
+        wall > 5_000 && plan.required_wall_ms() == wall,
+        "the fixture's wall must sit above the default grant: {wall}ms"
     );
     let mut provider = BulkProvider::new();
     drive(&mut provider, &transfer);
@@ -139,10 +149,16 @@ fn a_grant_above_the_bodys_wall_finishes_after_three_refusals() {
             .to_string();
         assert_eq!(code, "rpc/budget-exceeded");
     }
-    // 1 s is under the recommended 5 s but over the body's 132 ms, so the
-    // attempt can pay for the work and must run rather than answer the freeze.
+    // A grant at the default 5 s is below the body's wall, so the freeze
+    // still refuses it: the freeze gates on the body's wall, not the default.
+    let error = provider
+        .invoke(0, &with_wall("finish", transfer.finish_frame(), 5_000))
+        .expect_err("a default grant is below the body's wall");
+    assert_eq!(error.code(), "rpc/bulk", "{error}");
+    // A grant at the body's own wall can pay for the work and must run
+    // rather than answer the freeze.
     provider
-        .invoke(0, &with_wall("finish", transfer.finish_frame(), 1_000))
+        .invoke(0, &with_wall("finish", transfer.finish_frame(), wall))
         .expect("the body's own wall is what the freeze gates on");
     assert!(provider.has_body(0), "the finish completed");
 }
@@ -251,9 +267,14 @@ fn repeating_a_refused_grant_does_not_get_a_free_pass() {
         .expect_err("the fourth attempt at the same grant is frozen");
     assert_eq!(error.code(), "rpc/bulk", "{error}");
     assert!(error.to_string().contains("abort"), "{error}");
-    // A strictly wider grant is a price the transfer has not refused.
+    // A grant at the body's wall is a price the transfer has not refused:
+    // it is funded, so it clears the count and runs. (A fixed 60 s grant
+    // stopped being funded when the redaction model was corrected to the
+    // measured worst case -- 64 MiB needs ~2,098 s at 2.0 ms/node -- so the
+    // grant is read off the plan, not hardcoded; R2-R10-02 review, F2.)
+    let wall = transfer.plan().assembly_wall_ms();
     provider
-        .invoke(0, &with_wall("finish", transfer.finish_frame(), 60_000))
+        .invoke(0, &with_wall("finish", transfer.finish_frame(), wall))
         .expect("the wider grant finishes the paid body");
 }
 
@@ -335,9 +356,13 @@ fn a_zero_grant_attempt_never_counts_against_the_budget() {
         .invoke(0, &with_wall("finish", transfer.finish_frame(), 1))
         .expect_err("three attempts at a refused grant are spent");
     assert_eq!(error.code(), "rpc/bulk", "{error}");
-    // And the paid escape still works.
+    // And the paid escape still works: a grant at the body's wall is funded.
+    // (A fixed 60 s grant stopped being funded when the redaction model was
+    // corrected -- 8 MiB needs ~262 s at 2.0 ms/node -- so the grant is read
+    // off the plan, not hardcoded; R2-R10-02 review, F2.)
+    let wall = transfer.plan().assembly_wall_ms();
     provider
-        .invoke(0, &with_wall("finish", transfer.finish_frame(), 60_000))
+        .invoke(0, &with_wall("finish", transfer.finish_frame(), wall))
         .expect("a wider grant finishes");
 }
 

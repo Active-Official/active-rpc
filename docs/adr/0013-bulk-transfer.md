@@ -143,9 +143,12 @@ carries the hash it was built with, so a retransmission does not re-hash it.
   shared object hands that party the right to discard it; the object model's
   one-principal rule is the boundary, and a provider cannot see the capability id
   today (recorded as RPC-11).
-- A reply degraded because the grant was spent (`content_error: wall`) is
-  recomputed once on a later `finish` that still has wall left, and the record
-  then says it did, so a replay loop cannot buy repeated redactions (round 16).
+- A reply degraded because the grant was spent or expired while the classification
+  ran (`content_error: wall`) is recomputed at most once on a later `finish` that
+  still has wall left, and the record then says it did: the first replay that can
+  pay runs the pass, and the attempt consumes the one shot whether it finishes or
+  degrades to `wall` again, so a replay loop cannot buy repeated redactions
+  (round 16; R2-R10-02 review, F1/F3).
 - The finish reply carries `canonical`, and `content_error` when an image's
   address could not be computed (`wall`, `parser` or `memory` when the provider
   bound cannot cover the classification); a degraded reply is
@@ -159,7 +162,7 @@ carries the hash it was built with, so a retransmission does not re-hash it.
   is real-time (R-10 round 17).
   The redaction pass itself is not interruptible, which is why the grant is
   sized for it and the reply degrades to `content_error: "wall"` when the grant
-  is spent before it starts.
+  is spent before it starts or expires while it runs (R2-R10-02 review, F3).
 - The per-chunk hash means a receiver verifies each chunk on arrival; the root
   proves the whole set. It is a two-level Merkle shape without the tree.
 - Authority stays on the ARP1 envelope: the provider is reached through a

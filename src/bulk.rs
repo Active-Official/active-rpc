@@ -458,11 +458,18 @@ impl BulkPlan {
     /// Milliseconds the redaction path can need over a body of `total` bytes.
     ///
     /// The redaction is node-bound, not byte-bound: a dense image of one-byte
-    /// secret nodes measured ~11.9 us per node, and a body has at most one node
-    /// per 64 bytes. The term is `total / 64 x 12 us`, rounded up
-    /// (R-10 round 19, F2).
+    /// secret nodes measured ~1.16 ms per secret node single-threaded (2.32 s
+    /// for 2,000 secrets, probe `f1-r2r1002-probe2-native.log`), and a body
+    /// has at most one node per 64 bytes (measured one per ~77). Under the
+    /// gate's parallel load the same fixture took 3.72 s (1.54 ms/node, the
+    /// nodft leg), so the worst case the model must cover is the under-load
+    /// one. The term is `total / 64 x 2.0 ms`, rounded up: that worst case
+    /// plus ~1.3x margin -- the old 12 us/node model under-priced
+    /// secret-dense redaction ~100x, so a caller paying the funded estimate
+    /// got `wall` after the full phase instead of the address
+    /// (R2-R10-02 review, F2).
     fn classification_wall_ms_for(total: u64) -> u64 {
-        total.div_ceil(64).saturating_mul(12).div_ceil(1_000)
+        total.div_ceil(64).saturating_mul(2_000).div_ceil(1_000)
     }
 
     /// Milliseconds the classification of this body can need.
@@ -1436,9 +1443,10 @@ pub struct BulkBody {
     body_hash: [u8; 32],
     content: Option<[u8; 32]>,
     /// Why the canonical address is missing, when it could have been computed
-    /// (`"wall"` for a spent grant, `"parser"` for a body that decodes as an
-    /// image but cannot be redacted). `None` alongside an absent `content`
-    /// means the body is not an image (round 10, M-4).
+    /// (`"wall"` for a grant spent before classification or expired while it
+    /// ran, `"parser"` for a body that decodes as an image but cannot be
+    /// redacted). `None` alongside an absent `content` means the body is not
+    /// an image (round 10, M-4; R2-R10-02 review, F3).
     content_error: Option<&'static str>,
 }
 
@@ -1489,9 +1497,10 @@ impl BulkBody {
     }
 
     /// Why [`BulkBody::content_hash`] is absent for an image that should have
-    /// one: `"wall"` (the grant was spent) or `"parser"` (the body decodes but
-    /// cannot be redacted). `None` with no address means the body is not an
-    /// image (round 10, M-4).
+    /// one: `"wall"` (the grant was spent before classification or expired
+    /// while it ran) or `"parser"` (the body decodes but cannot be redacted).
+    /// `None` with no address means the body is not an image (round 10, M-4;
+    /// R2-R10-02 review, F3).
     pub fn content_error(&self) -> Option<&'static str> {
         self.content_error
     }
@@ -1526,9 +1535,10 @@ struct CompletedTransfer {
     root: [u8; 32],
     total: u64,
     at_ms: u64,
-    /// Whether a `wall`-degraded content address has already been recomputed
-    /// once. A replay may pay for one recomputation, never for a loop of them
-    /// (R-10 round 16, #5).
+    /// Whether the one recomputation has already been attempted. A replay
+    /// may pay for one recomputation, never for a loop of them, and an
+    /// attempt that degrades to `wall` spends it too (R-10 round 16, #5;
+    /// R2-R10-02 review, F1).
     recomputed: bool,
 }
 
@@ -2170,9 +2180,11 @@ impl BulkProvider {
         let live = if limit == 0 { 0 } else { self.live_bytes() };
         if let Some(done) = self.completed.get_mut(&object) {
             BulkFinish::decode_for(&call.payload, done.total, done.root)?;
-            // A reply degraded by a spent grant is not final while the body is
-            // still resident: one replay that can pay recomputes the address
-            // once, and the record then says it did (R-10 round 16, #5).
+            // A reply degraded by a spent grant is recomputed at most once
+            // while the body is still resident: the first replay that can
+            // pay runs the pass, and the record then says it did -- whether
+            // the pass finished or degraded to `wall` (R-10 round 16, #5;
+            // R2-R10-02 review, F1).
             // The recompute is a body-sized classification, so a grant that
             // cannot pay for one must not start it: `> 0` let a 45-byte replay
             // with a 1 ms cap run an unbounded redaction pass
@@ -2215,13 +2227,13 @@ impl BulkProvider {
                 } else {
                     let (content, content_error) =
                         classify_body(done.body.body(), Some(recompute_deadline));
-                    // A recompute that degraded to `wall` did not finish, so
-                    // the one shot stays unspent: a later replay that can pay
-                    // still recomputes the address (R2-R10-02). A parser
-                    // verdict or an address is final.
-                    if !matches!(content_error, Some("wall")) {
-                        done.recomputed = true;
-                    }
+                    // Any attempted recompute consumes the one shot, including
+                    // one that degrades to `wall`: the gate admits only a
+                    // lower-bound estimate, so a wall outcome proves nothing
+                    // about what a later grant could do, and leaving the shot
+                    // unspent lets a replay loop buy a full redaction pass per
+                    // 45-byte frame (R2-R10-02 review, F1).
+                    done.recomputed = true;
                     done.body.content = content;
                     done.body.content_error = content_error;
                     if let Some(last) = self.last_finished.get_mut(&object) {
@@ -2464,8 +2476,10 @@ impl BulkProvider {
                 total,
                 at_ms: finished_ms,
                 // The reply this record is built from already ran the
-                // classification inside its grant, so a replay must not run it
-                // again (round 16, #5).
+                // classification inside its grant, so a replay recomputes it
+                // at most once -- only while the address is still missing
+                // and no recompute has been attempted, including one that
+                // degraded to `wall` (round 16, #5; R2-R10-02 review, F1/F3).
                 recomputed: false,
             },
         );
@@ -3125,12 +3139,12 @@ mod throttle_tests {
         );
     }
 
-    /// A dense image the estimator prices but the classifier cannot finish
-    /// in-grant (R2-R10-02 probe fixture: 2,000 one-byte secret nodes).
+    /// A dense image of 2,000 one-byte secret nodes (R2-R10-02 probe fixture).
     ///
     /// The redaction is node-bound, not byte-bound: `redact_image` over this
-    /// image takes ~2.3 s while `assembly_wall_ms` grants ~132 ms (probe
-    /// `f1-r2r1002-probe2-native.log`: 2.64 s for a 132 ms grant, 20x).
+    /// image takes ~2.3 s (probe `f1-r2r1002-probe2-native.log`: 2.64 s for a
+    /// 132 ms grant, 20x, under the old 12 us/node model). The corrected
+    /// model grants ~3.7 s for it (R2-R10-02 review, F2).
     fn dense_secret_image(count: usize) -> Vec<u8> {
         use active_infinity::{encode, InfinityModule, Inode};
         let mut module = InfinityModule::new();
@@ -3217,13 +3231,18 @@ mod throttle_tests {
         );
     }
 
-    /// The completed-branch recompute is gated only by `needed_ms` and then
-    /// runs the same unbounded pass (R2-R10-02): a replay whose grant pays
-    /// the gate but expires mid-classification must degrade to `wall` and
-    /// stay recomputable, not consume the one shot on a pass it could not
-    /// finish.
+    /// The completed-branch recompute is one shot, and a wall-degraded
+    /// attempt spends it (R2-R10-02 review, F1): the first replay that can
+    /// pay runs the pass once, and later replays -- identical or wider --
+    /// must not run it again. The 2,000-secret fixture is the slowest shape
+    /// the estimator prices, so the first replay's elapsed time proves the
+    /// pass ran and the later replays' elapsed times prove they did not; a
+    /// wall outcome needs a shape the estimator under-prices, and the
+    /// corrected model covers every reachable one on this host (see the
+    /// record), so the loop closure -- not a wall outcome -- is what this
+    /// test pins.
     #[test]
-    fn a_recompute_past_its_deadline_degrades_and_stays_recomputable() {
+    fn a_recompute_runs_once_and_later_replays_do_not_run_the_pass() {
         let image = dense_secret_image(2_000);
         let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
         let needed_ms = plan
@@ -3248,39 +3267,15 @@ mod throttle_tests {
             },
         );
         let marker = BulkFinish::new(&plan).encode();
-        let mut tight = Call::new("finish", Vec::new()).with_payload(marker.clone());
-        tight.now_ms = 1;
-        tight.budget.max_wall_ms = needed_ms;
-        let started = std::time::Instant::now();
-        let reply = provider.invoke(0, &tight).expect("the replay answers");
-        let elapsed = started.elapsed();
-        println!("R2-R10-02 recompute: needed_ms={needed_ms} elapsed={elapsed:?}");
-        let Response::Value(Value::Map(entries)) = reply else {
-            panic!("a map reply");
-        };
-        assert_eq!(
-            entries.get("content_error"),
-            Some(&Value::text("wall")),
-            "a recompute whose grant expires mid-classification degrades: {entries:?}"
-        );
-        assert!(
-            !entries.contains_key("content"),
-            "no address when the recompute did not finish: {entries:?}"
-        );
-        assert!(
-            !provider.completed.get(&0).expect("record").recomputed,
-            "a wall-degraded recompute does not consume the one shot"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "the deadline bounds the recompute to one phase: {elapsed:?}"
-        );
 
-        // A later replay that can pay still recomputes the address once.
-        let mut paid = Call::new("finish", Vec::new()).with_payload(marker);
+        // The first replay that can pay runs the pass once and records it.
+        let mut paid = Call::new("finish", Vec::new()).with_payload(marker.clone());
         paid.now_ms = 1;
-        paid.budget.max_wall_ms = 60_000;
+        paid.budget.max_wall_ms = needed_ms;
+        let started = std::time::Instant::now();
         let reply = provider.invoke(0, &paid).expect("the paying replay");
+        let elapsed = started.elapsed();
+        println!("R2-R10-02 rework 1 recompute: needed_ms={needed_ms} elapsed={elapsed:?}");
         let Response::Value(Value::Map(entries)) = reply else {
             panic!("a map reply");
         };
@@ -3291,6 +3286,145 @@ mod throttle_tests {
         assert!(
             provider.completed.get(&0).expect("record").recomputed,
             "the paying replay records the recompute"
+        );
+        assert!(
+            elapsed > std::time::Duration::from_secs(1),
+            "the first replay ran the pass: {elapsed:?}"
+        );
+
+        // An identical replay must not run the pass again.
+        let mut again = Call::new("finish", Vec::new()).with_payload(marker.clone());
+        again.now_ms = 1;
+        again.budget.max_wall_ms = needed_ms;
+        let started = std::time::Instant::now();
+        let reply = provider.invoke(0, &again).expect("the identical replay");
+        let elapsed = started.elapsed();
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert!(
+            entries.contains_key("content"),
+            "the identical replay still answers the address: {entries:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "the identical replay did not re-run the pass: {elapsed:?}"
+        );
+
+        // A slowly widened sequence must not run it either: widening the
+        // grant by 1 ms, then 10 ms, then to 60 s buys no second pass.
+        for grant in [needed_ms + 1, needed_ms + 10, 60_000] {
+            let mut wider = Call::new("finish", Vec::new()).with_payload(marker.clone());
+            wider.now_ms = 1;
+            wider.budget.max_wall_ms = grant;
+            let started = std::time::Instant::now();
+            let reply = provider.invoke(0, &wider).expect("the widened replay");
+            let elapsed = started.elapsed();
+            let Response::Value(Value::Map(entries)) = reply else {
+                panic!("a map reply");
+            };
+            assert!(
+                entries.contains_key("content"),
+                "the widened replay still answers the address: {entries:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "a widened replay (grant={grant}ms) did not re-run the pass: {elapsed:?}"
+            );
+        }
+        assert!(
+            provider.completed.get(&0).expect("record").recomputed,
+            "the one shot stays spent"
+        );
+    }
+
+    /// A caller that pays the documented funded estimate must finish
+    /// (R2-R10-02 review, F2): the 2,000-secret fixture finished with
+    /// exactly `assembly_wall_ms()` returns `wall` before the model fix
+    /// (the old estimate was ~132 ms against a ~2.3 s redaction) and the
+    /// content address after it.
+    #[test]
+    fn a_dense_secret_image_finishes_at_its_funded_estimate() {
+        let image = dense_secret_image(2_000);
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let estimate = plan.assembly_wall_ms();
+        let (elapsed, reply, _) = drive_finish(&image, estimate);
+        println!(
+            "R2-R10-02 rework 1 funded estimate: bytes={} estimate={estimate}ms elapsed={elapsed:?}",
+            image.len()
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert!(
+            entries.contains_key("content"),
+            "a grant at the funded estimate finishes: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content_error"),
+            "no degradation at the funded estimate: {entries:?}"
+        );
+    }
+
+    /// The recommended sizing must finish too (R2-R10-02 review, F2):
+    /// the same fixture at `required_wall_ms()` carries the address.
+    #[test]
+    fn a_dense_secret_image_finishes_at_required_wall_ms() {
+        let image = dense_secret_image(2_000);
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let required = plan.required_wall_ms();
+        let (elapsed, reply, _) = drive_finish(&image, required);
+        println!(
+            "R2-R10-02 rework 1 required wall: bytes={} required={required}ms elapsed={elapsed:?}",
+            image.len()
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert!(
+            entries.contains_key("content"),
+            "a grant at the recommended sizing finishes: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content_error"),
+            "no degradation at the recommended sizing: {entries:?}"
+        );
+    }
+
+    /// `content_error` semantics are wire-visible (docs/spec/wire.md): a
+    /// wall-degraded reply says `wall`, which is distinguishable from a
+    /// body that is not an image (`content_error` absent). A peer must never
+    /// read a `wall` reply as "not an image" (R2-R10-02 review, F3).
+    #[test]
+    fn a_wall_reply_is_distinguishable_from_a_non_image() {
+        // Wall: the dense-secret fixture finished with a 100 ms grant.
+        let image = dense_secret_image(2_000);
+        let (_, reply, _) = drive_finish(&image, 100);
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall")),
+            "a wall reply names the reason: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "no address when the classification did not finish: {entries:?}"
+        );
+        // Non-image: zero bytes finish with no error and no address.
+        let plain = vec![0u8; 10_000];
+        let (_, reply, _) = drive_finish(&plain, 60_000);
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert!(
+            !entries.contains_key("content_error"),
+            "a non-image carries no error: {entries:?}"
+        );
+        assert!(
+            !entries.contains_key("content"),
+            "a non-image carries no address: {entries:?}"
         );
     }
 

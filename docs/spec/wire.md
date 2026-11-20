@@ -804,7 +804,10 @@ a redacting call) and, when the body is an Active Infinity image, `content`: the
 canonical content address of the **redacted** image, the same value the domain
 provider serves. When the address could have been computed but was not,
 `canonical` is false and `content_error` says why (`wall`: the grant was spent
-before classification, so the reply does not say whether the body is an image;
+before classification or expired while it ran. A grant spent before classification
+says nothing about whether the body is an image; a grant that expired while it
+ran means the body decoded as an image and the redaction started, so the reply
+does know that much;
 `parser`: an image that cannot be redacted; `memory`: the provider-wide bound
 cannot cover the classification's extra body-sized projections, so it was
 skipped). The finish reply is up to 205 bytes and four entries, and a `put`
@@ -828,7 +831,7 @@ because the kernel meters a call against the narrower of the two
 (`required_lane_wall_ms()` is the same number). That is the recommended sizing;
 `BulkPlan::assembly_wall_ms()` is the estimate the freeze is judged against — the
 body's own cost at the documented rate, a per-chunk term, the node-bound
-redaction term (`total / 64 x 12 us`) and 100 ms of slack —
+redaction term (`total / 64 x 2.0 ms`, the measured worst case for secret-dense images) and 100 ms of slack —
 so a deployment that mints narrow grants can still finish a small body. The lane's cumulative
 `max_bytes` must cover `BulkPlan::required_lane_bytes()`. A provider built with
 `with_max_live_bytes` refuses with `rpc/budget-exceeded` anything that would push
@@ -871,8 +874,11 @@ it with `abort` (or lets it expire).
 A same-root `plan` frame does **not** clear the freeze, which is what stops a
 53-byte frame from re-assembling a paid body. The verification pass is inside
 the wall grant, chunk by chunk; the redaction pass of a valid image runs once it
-starts, and a reply degraded because the grant was spent (`content_error: wall`)
-is recomputed **once** on a later `finish` that still has wall left.
+starts, and a reply degraded because the grant was spent or expired while it ran
+(`content_error: wall`) is recomputed **at most once** on a later `finish` that
+still has wall left: the first replay that can pay runs the pass, and the attempt
+consumes the one shot whether it finishes or degrades to `wall` again, so a replay
+loop cannot buy repeated redactions.
 
 A bulk body is data, never authority: authority stays on the ARP1 envelope that
 opens the transfer.
