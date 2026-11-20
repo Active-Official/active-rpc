@@ -150,28 +150,51 @@ impl Budget {
     }
 }
 
+/// Why a meter stuck, once a failed egress charge stuck it.
+///
+/// The kind decides whether a returned reservation can ever re-arm
+/// the meter (R2-R08B-09 review rework 5): a dropped charge moved
+/// bytes the ledger can never record, so its stick is permanent; a
+/// value charge failed only because the meter was cumulatively
+/// exhausted, so its stick lasts only while the meter's remaining
+/// bytes stay below the charge that failed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stuck {
+    /// A dropped charge failed: the adapter/provider already moved
+    /// these bytes, the meter records nothing for them, and no later
+    /// reservation return can un-move them. Permanent.
+    Dropped,
+    /// A value charge failed cumulatively. Cleared by `release`
+    /// only once the meter's remaining bytes cover it.
+    Value {
+        /// The charge that failed it, in bytes.
+        bytes: u64,
+    },
+}
+
 /// Mutable charge counter attached to one capability use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetMeter {
     budget: Budget,
     calls: u64,
     bytes: u64,
-    /// True once a failed egress charge stuck this meter: a dropped
-    /// charge always sticks, a value charge only on cumulative
-    /// exhaustion (a reply larger than the grant's whole ceiling is a
-    /// per-call refusal, not exhaustion). Set by `charge_egress_for`
+    /// Why this meter stuck, once a failed egress charge stuck it
+    /// (R2-R08B-09 review rework 3, F1; made kind- and size-aware in
+    /// review rework 5): a dropped charge always sticks, because the
+    /// bytes already moved and the ledger can never record them -- a
+    /// dropped stick is permanent and no reservation return ever
+    /// clears it. A value charge sticks only on cumulative exhaustion
+    /// (a reply larger than the grant's whole ceiling is a per-call
+    /// refusal, not exhaustion), and records the charge that failed
+    /// it: `release` clears it only when the meter's remaining bytes
+    /// have grown to cover that charge. Set by `charge_egress_for`
     /// on the meter that refused, and checked in dispatch prepare,
-    /// before `invoke` (R2-R08B-09 review rework 3, F1): the exhaustion
-    /// belongs to the capability whose grant failed, not to the lane it
-    /// happened to share -- an unrelated capability on the same lane
-    /// must still run. The stick lasts only while the meter's remaining
-    /// bytes stay below the charge that failed it: `release` clears it
-    /// when bytes return (R2-R08B-09 review rework 4, F1), because the
-    /// reservation return re-arms a meter whose remaining grew -- a
-    /// reply that still does not fit fails at egress again and
-    /// re-sticks it. A stuck meter never unsticks on its own; only a
-    /// returned grant re-arms it.
-    byte_exhausted: bool,
+    /// before `invoke`: the exhaustion belongs to the capability whose
+    /// grant failed, not to the lane it happened to share -- an
+    /// unrelated capability on the same lane must still run. A stuck
+    /// meter never unsticks on its own; only a returned grant that
+    /// covers the failed value charge re-arms it.
+    byte_exhausted: Option<Stuck>,
 }
 
 impl BudgetMeter {
@@ -181,19 +204,36 @@ impl BudgetMeter {
             budget,
             calls: 0,
             bytes: 0,
-            byte_exhausted: false,
+            byte_exhausted: None,
         }
     }
 
     /// True once a failed egress charge stuck this meter.
     pub fn is_byte_exhausted(&self) -> bool {
-        self.byte_exhausted
+        self.byte_exhausted.is_some()
     }
 
     /// Mark this meter byte-exhausted: no further provider run may be
     /// admitted on the capability this meter bounds.
-    pub fn mark_byte_exhausted(&mut self) {
-        self.byte_exhausted = true;
+    ///
+    /// The mark is kind- and size-aware (R2-R08B-09 review rework 5):
+    /// `Stuck::Dropped` is permanent -- a later mark never downgrades
+    /// it to a value stick, because the dropped bytes already moved
+    /// and the ledger can never record them. A value stick records
+    /// the charge that failed it, and a later value mark keeps the
+    /// larger of the two: the stick must cover the largest failed
+    /// charge, or a return covering only the smaller one would clear
+    /// a meter the larger charge still exhausts.
+    pub fn mark_byte_exhausted(&mut self, stuck: Stuck) {
+        match (self.byte_exhausted, stuck) {
+            (Some(Stuck::Dropped), _) => {}
+            (Some(Stuck::Value { bytes: old }), Stuck::Value { bytes: new }) => {
+                self.byte_exhausted = Some(Stuck::Value {
+                    bytes: old.max(new),
+                });
+            }
+            (_, stuck) => self.byte_exhausted = Some(stuck),
+        }
     }
 
     /// The ceiling this meter enforces.
@@ -243,17 +283,25 @@ impl BudgetMeter {
     /// since the reserve is gone, and a reservation is returned at most once
     /// (the pin that records it is removed first), so the subtraction can
     /// never run past what the reserve added. Returning bytes also
-    /// re-arms a meter a failed egress charge stuck (R2-R08B-09 review
-    /// rework 4, F1): the stick means no reply could fit the meter's
-    /// remaining bytes, and the return grew them, so the meter is usable
-    /// again -- a reply that still does not fit fails at egress again
-    /// and re-sticks it. A return of zero bytes changes nothing and
-    /// leaves the flag alone.
+    /// re-arms a meter a failed VALUE egress charge stuck (R2-R08B-09
+    /// review rework 4, F1, refined in review rework 5): the stick
+    /// records the charge that failed it, and the return clears it
+    /// only when the meter's remaining bytes now cover that charge --
+    /// a return smaller than the failed charge leaves the meter stuck,
+    /// and a reply that still does not fit fails at egress again and
+    /// re-sticks it. A DROPPED-charge stick is never cleared: the
+    /// bytes already moved and the ledger can never record them, so
+    /// no return, however large, re-arms that meter. A return of zero
+    /// bytes changes nothing and leaves the flag alone.
     pub fn release(&mut self, calls: u64, bytes: u64) {
         self.calls = self.calls.saturating_sub(calls);
         self.bytes = self.bytes.saturating_sub(bytes);
         if bytes > 0 {
-            self.byte_exhausted = false;
+            if let Some(Stuck::Value { bytes: failed }) = self.byte_exhausted {
+                if self.remaining_bytes() >= failed {
+                    self.byte_exhausted = None;
+                }
+            }
         }
     }
 

@@ -445,8 +445,8 @@ Review of `0b5b004` (DeepSeek/max, landed 16:25:38 CST 2026-11-18, exit 0,
 read-only, static-only; 68 lines / 7,446 B, file
 `f1-r2r08b09-rework3-review.txt` in the segment-320 gate folder): NOT
 CLEAN — 0 Critical/High, 2 MEDIUM / 3 LOW, F1+F2 genuine and fixed
-in-round (fix record `records/F1-RPC/R2-R08B-09.md` §12; the commit hash is
-filled in by a later round, per the REVIEWS.md pattern); F3–F5 LOWs already
+in-round in commit `1f8d838` (fix record `records/F1-RPC/R2-R08B-09.md` §12);
+F3–F5 LOWs already
 filed in FIX-REGISTRY-F1-RPC.md by the coordinator, not fixed in-round. No
 injection block in this review — the prompt-injection count stays at NINE.
 This is the one bounded round 4 Bud decided after the round-3 escalation
