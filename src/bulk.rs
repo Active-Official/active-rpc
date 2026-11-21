@@ -1585,7 +1585,8 @@ struct FinishedTransfer {
     at_ms: u64,
 }
 
-/// Wall milliseconds a finish or recompute may run: the caller's grant.
+/// Wall milliseconds a finish or recompute may run: the caller's grant,
+/// bounded proportionally to the model.
 ///
 /// The old rule clamped the grant to `MAX_TRANSFER_LIFETIME_MS` (1 h), so a
 /// funded grant for a body whose model exceeds 1 h -- a 1 GiB plan prices at
@@ -1595,25 +1596,35 @@ struct FinishedTransfer {
 /// enforced at finish entry by `expire_for_finish`; it is not a bound on the
 /// finish's own wall.
 ///
-/// Only an unbounded grant clamps to the model: a `u64::MAX` grant is the
-/// "no bound" sentinel, so it buys the model's own cost. Every other grant
-/// is the deadline as funded -- including a grant above the model, whose
-/// extra is caller-funded slack for a slow host or model error. Cutting a
-/// grant to the model was the first rework-2 shape of this fix and the
-/// docker-default leg proved it wrong: a 60 s grant cut to the ~4.9 s model
-/// walled the classification-bound test while the pass took ~5.2 s under
-/// load. A grant below the model is the deadline too: the caller is
-/// under-funded and the reply degrades to `wall`.
+/// The rework-2 correction then honored every grant in full, so a grant
+/// above the model bought its own unbounded slack: a 10^12 ms grant on a
+/// 1 GiB plan bought a 10^12 ms deadline, and one finish could park the
+/// single-threaded provider for that whole wall (CAND-R10-02-R2-F1). The
+/// deadline is now `min(grant, model + max(model / 2, 1_000))`: a grant
+/// above the model still buys caller-funded slack for a slow host or
+/// model error -- cutting a grant to the model was the first rework-2
+/// shape and the docker-default leg proved it wrong (a 60 s grant cut to
+/// the ~4.9 s model walled the classification-bound test while the pass
+/// took ~5.2 s under load) -- but the slack is bounded to half the model
+/// (at least 1,000 ms), never the whole grant. A grant below the model is
+/// the deadline too: the caller is under-funded and the reply degrades
+/// to `wall`. Only an unbounded `u64::MAX` grant clamps to the model
+/// itself: it is the "no bound" sentinel, so it buys the model's own
+/// cost, and a finite grant just under it can therefore buy up to half
+/// a model more -- the sentinel is a distinct semantic, not a funding
+/// claim, and the asymmetry is pinned by
+/// `a_grant_above_the_model_is_bounded`.
 fn deadline_ms_for(grant_ms: u64, model_ms: u64) -> u64 {
     if grant_ms == u64::MAX {
         model_ms
     } else {
-        grant_ms
+        grant_ms.min(model_ms.saturating_add((model_ms / 2).max(1_000)))
     }
 }
 
 /// The wall a finish may run for `plan` under `grant_ms`: the caller's grant
-/// ([`BulkPlan::assembly_wall_ms`] only for an unbounded `u64::MAX` grant).
+/// bounded to the model's proportional bound (an unbounded `u64::MAX` grant
+/// is the sentinel and buys the model itself, see [`deadline_ms_for`]).
 fn finish_deadline_for(plan: &BulkPlan, grant_ms: u64) -> u64 {
     deadline_ms_for(grant_ms, plan.assembly_wall_ms())
 }
@@ -2343,10 +2354,12 @@ impl BulkProvider {
             // cut a funded grant to 1 h while the model prices up to ~9.3 h
             // (R2-R10-02 rework 2, F1), and cutting a grant to the model was
             // itself wrong -- a grant above `needed_ms` is caller-funded
-            // slack for a slow host. Only an unbounded grant clamps to the
-            // model. The `needed_ms` gate stays as the admission floor; the
-            // deadline is what bounds the pass it admits, and it is never
-            // clamped below `needed_ms` for an admitted replay.
+            // slack for a slow host. A grant above the model is now bounded
+            // to the model's proportional bound instead of honored in full
+            // (CAND-R10-02-R2-F1); only an unbounded grant clamps to the
+            // model itself. The `needed_ms` gate stays as the admission
+            // floor; the deadline is what bounds the pass it admits, and it
+            // is never clamped below `needed_ms` for an admitted replay.
             let recompute_deadline_ms = deadline_ms_for(call.budget.max_wall_ms, needed_ms);
             let recompute_deadline =
                 deadline_instant(std::time::Instant::now(), recompute_deadline_ms, needed_ms);
@@ -2374,8 +2387,10 @@ impl BulkProvider {
                     // CPU nor the one shot (R2-R10-02 rework 2, F2).
                     // Unreachable while the F1 deadline rule holds -- the gate
                     // admits only grants at or above `needed_ms` and the
-                    // deadline is the grant bounded by that same model -- but
-                    // this is the enforcement point if that rule ever changes.
+                    // deadline is the grant bounded by the model's
+                    // proportional bound, which is never below the model --
+                    // but this is the enforcement point if that rule ever
+                    // changes.
                 } else {
                     let (content, content_error) =
                         classify_body(done.body.body(), Some(recompute_deadline));
@@ -2472,13 +2487,15 @@ impl BulkProvider {
         let entered = std::time::Instant::now();
         // The deadline is the caller's grant, not the 1 h transfer lifetime
         // (R2-R10-02 rework 2, F1): a grant at `required_wall_ms()` buys the
-        // whole model, a grant above the model buys its own slack, and only
-        // a `u64::MAX` grant clamps to the model. The lifetime still bounds
-        // the transfer slot (see `expire_for_finish` above); it never bound
-        // the finish's own wall. A grant that overflows the clock falls back
-        // to the model instead of disabling the check: a `None` here used to
-        // mean "no deadline at all", so an already-passed deadline fails
-        // closed instead (round 11, L-5).
+        // whole model, a grant above the model buys bounded slack -- the
+        // model plus half the model, at least 1,000 ms -- never the whole
+        // grant (CAND-R10-02-R2-F1), and only a `u64::MAX` grant clamps to
+        // the model itself. The lifetime still bounds the transfer slot
+        // (see `expire_for_finish` above); it never bound the finish's own
+        // wall. A grant that overflows the clock falls back to the model
+        // instead of disabling the check: a `None` here used to mean "no
+        // deadline at all", so an already-passed deadline fails closed
+        // instead (round 11, L-5).
         let deadline = deadline_instant(entered, deadline_ms, model_ms);
         // A transfer that keeps running out of wall gets three sub-estimate
         // assemblies and then only refusals: a cheap frame must not buy
@@ -3695,8 +3712,10 @@ mod throttle_tests {
 
     /// The finish deadline is the caller's grant, not the 1 h transfer
     /// lifetime (R2-R10-02 rework 2, F1): the 1 GiB plan prices at
-    /// 33,562,550 ms (~9.3 h), which the old clamp cut to 3,600,000 ms. No
-    /// 9 h run: the helper is pure.
+    /// 33,562,550 ms (~9.3 h), which the old clamp cut to 3,600,000 ms. A
+    /// grant above the model is bounded to the model's proportional bound,
+    /// not honored in full (CAND-R10-02-R2-F1). No 9 h run: the helper is
+    /// pure.
     #[test]
     fn a_funded_grant_is_not_clamped_to_the_transfer_lifetime() {
         let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
@@ -3719,22 +3738,67 @@ mod throttle_tests {
         // A grant below the model is the deadline: under-funded, degrades.
         assert_eq!(finish_deadline_for(&large, 100), 100);
         assert_eq!(finish_deadline_for(&large, 0), 0);
-        // A grant above the model is honored, not cut to the model: the extra
-        // is caller-funded slack for a slow host or model error. The first
-        // rework-2 shape cut it, and the docker-default leg proved that wrong
-        // (a 60 s grant cut to the ~4.9 s model walled the
-        // classification-bound test while the pass took ~5.2 s under load).
+        // A grant above the model is bounded, not honored in full: the extra
+        // is caller-funded slack for a slow host or model error, capped at
+        // half the model (at least 1,000 ms). The first rework-2 shape cut
+        // it to the model, and the docker-default leg proved that wrong (a
+        // 60 s grant cut to the ~4.9 s model walled the
+        // classification-bound test while the pass took ~5.2 s under load);
+        // the rework-2 correction then honored the whole grant, and that
+        // pinned the bug this test used to assert
+        // (`finish_deadline_for(&small, 60_000) == 60_000`): a 10^12 ms
+        // grant bought a 10^12 ms deadline (CAND-R10-02-R2-F1). The bound
+        // keeps the rework-2 lesson (half a model of slack) while capping
+        // the head-of-line blocking at 1.5x the model.
         let small =
             BulkPlan::from_hashes(256 * 1024, 256 * 1024, vec![[0u8; 32]]).expect("small plan");
         assert!(
             small.assembly_wall_ms() < 60_000,
             "the small model is under a minute"
         );
-        assert_eq!(finish_deadline_for(&small, 60_000), 60_000);
+        let small_model = small.assembly_wall_ms();
+        assert_eq!(small_model, 8_295);
+        let small_bound = small_model + (small_model / 2).max(1_000);
+        assert_eq!(small_bound, 12_442);
+        assert_eq!(finish_deadline_for(&small, 60_000), small_bound);
         assert_eq!(
             finish_deadline_for(&small, u64::MAX),
             small.assembly_wall_ms()
         );
+    }
+
+    /// A grant above the model is bounded proportionally to the model
+    /// (CAND-R10-02-R2-F1): the finish deadline is
+    /// `min(grant, model + max(model / 2, 1_000))`, so no caller-funded
+    /// grant can park the single-threaded provider for an arbitrary
+    /// wall. A 1 GiB plan with a 10^12 ms grant gets at most 1.5x its
+    /// model, not 10^12 ms. The rework-2 test pinned the opposite shape
+    /// (`finish_deadline_for(&small, 60_000) == 60_000`); that assertion
+    /// pinned the bug, not the contract, and is replaced in the test
+    /// above.
+    #[test]
+    fn a_grant_above_the_model_is_bounded() {
+        let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
+        hashes[0] = [1u8; 32];
+        let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
+        let model = large.assembly_wall_ms();
+        assert_eq!(model, 33_562_550);
+        let bound = model + (model / 2).max(1_000);
+        assert_eq!(bound, 50_343_825);
+        // The filed missing test: a u64::MAX grant and a 10^12 ms grant
+        // both stay inside [model, 2 * model].
+        for grant in [u64::MAX, 10u64.pow(12)] {
+            let deadline = finish_deadline_for(&large, grant);
+            assert!(
+                deadline >= model && deadline <= 2 * model,
+                "a {grant} ms grant on a 1 GiB plan must be bounded to [model, 2*model], got {deadline} ms (model {model} ms)"
+            );
+        }
+        // The proportional shape, exactly: above the bound clamps to it,
+        // below it the grant is honored in full.
+        assert_eq!(finish_deadline_for(&large, 60_000_000), bound);
+        assert_eq!(finish_deadline_for(&large, 40_000_000), 40_000_000);
+        assert_eq!(finish_deadline_for(&large, model), model);
     }
 
     /// A forced `wall` recompute spends the one shot, and the wire says the

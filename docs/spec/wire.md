@@ -837,11 +837,12 @@ Four more dimensions bound the same transfer. The wall grant should cover
 content address, linear in the body) **on both the capability and the lane**,
 because the kernel meters a call against the narrower of the two
 (`required_lane_wall_ms()` is the same number). The finish deadline is that
-grant, never by the 1 h transfer lifetime: a grant at `required_wall_ms()`
-buys the whole model, even when the model prices past 1 h (a 1 GiB plan
-prices at ~9.3 h), and a grant above the model buys its own slack for a slow
-host -- only an unbounded `u64::MAX` grant clamps to the plan's model cost.
-The 1 h bound is the
+grant bounded proportionally to the model, never by the 1 h transfer
+lifetime: a grant at `required_wall_ms()` buys the whole model, even when
+the model prices past 1 h (a 1 GiB plan prices at ~9.3 h), and a grant above
+the model buys bounded slack for a slow host -- the model plus half the
+model, at least 1,000 ms -- never the whole grant; only an unbounded
+`u64::MAX` grant clamps to the plan's model cost. The 1 h bound is the
 transfer slot's lifetime, enforced when a finish starts, not a bound on the
 finish's own wall. That is the recommended sizing;
 `BulkPlan::assembly_wall_ms()` is the estimate the freeze is judged against — the
