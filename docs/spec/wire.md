@@ -803,8 +803,9 @@ of the body: a transfer-integrity value, **never** a content address; omitted fo
 a redacting call) and, when the body is an Active Infinity image, `content`: the
 canonical content address of the **redacted** image, the same value the domain
 provider serves. When the address could have been computed but was not,
-`canonical` is false and `content_error` says why (`wall`: the grant was spent
-before classification or expired while it ran; `wall-final`: the one
+`canonical` is false and `content_error` says why (`wall`: the finish deadline (grant or proportional cap) expired -- the
+grant was spent before classification, the grant expired while it ran, or
+the cap expired with the grant untouched; `wall-final`: the one
 recomputation was spent and the address is still missing, so later replays
 will not compute it; `parser`: a body that claims to be an image but cannot
 be redacted; `memory`: the provider-wide bound
@@ -815,7 +816,10 @@ tight, so a non-image gets them too, and `parser` is emitted for a body that
 merely claims to be an image (magic prefix) without decoding. A grant that
 expired while it ran does mean the body decoded and the redaction started,
 but the wire value is the same `wall` as a grant spent before classification,
-so a peer reading it cannot tell the two apart. The finish reply is up to
+so a peer reading it cannot tell the two apart.
+Above the cap a larger grant cannot help: the deadline is the smaller of the
+grant and the model's proportional bound, so raising the grant past the cap
+buys no more wall. The finish reply is up to
 205 bytes and four entries (`wall-final` is six bytes longer than `wall`, but
 a degraded reply carries no `content` entry, so it stays under that shape),
 and a `put`
@@ -837,12 +841,13 @@ Four more dimensions bound the same transfer. The wall grant should cover
 content address, linear in the body) **on both the capability and the lane**,
 because the kernel meters a call against the narrower of the two
 (`required_lane_wall_ms()` is the same number). The finish deadline is that
-grant bounded proportionally to the model, never by the 1 h transfer
-lifetime: a grant at `required_wall_ms()` buys the whole model, even when
+grant bounded proportionally to the model -- `min(grant, model + max(model / 2, 1_000))` --
+never by the 1 h transfer lifetime: a grant at `required_wall_ms()` buys the whole model, even when
 the model prices past 1 h (a 1 GiB plan prices at ~9.3 h), and a grant above
 the model buys bounded slack for a slow host -- the model plus half the
-model, at least 1,000 ms -- never the whole grant; only an unbounded
-`u64::MAX` grant clamps to the plan's model cost. The 1 h bound is the
+model, at least 1,000 ms -- never the whole grant; an unbounded `u64::MAX` grant buys the same proportional bound,
+so the deadline is monotone in the grant and an attenuated child never buys
+more wall than its parent. The 1 h bound is the
 transfer slot's lifetime, enforced when a finish starts, not a bound on the
 finish's own wall. That is the recommended sizing;
 `BulkPlan::assembly_wall_ms()` is the estimate the freeze is judged against — the

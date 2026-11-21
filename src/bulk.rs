@@ -1444,8 +1444,8 @@ pub struct BulkBody {
     content: Option<[u8; 32]>,
     /// Why the canonical address is missing, when it could have been computed.
     ///
-    /// `"wall"` for a grant spent before classification or expired while it
-    /// ran; `"wall-final"` when the one recompute was spent and the address
+    /// `"wall"` when the finish deadline (grant or proportional cap) expired;
+    /// `"wall-final"` when the one recompute was spent and the address
     /// is still missing, so later replays will not compute it; `"memory"`
     /// when the provider bound cannot cover the classification; `"parser"`
     /// for a body that claims to be an image but cannot be redacted.
@@ -1507,8 +1507,8 @@ impl BulkBody {
     }
 
     /// Why [`BulkBody::content_hash`] is absent for an image that should have
-    /// one: `"wall"` (the grant was spent before classification or expired
-    /// while it ran), `"wall-final"` (the one recompute was spent and the
+    /// one: `"wall"` (the finish deadline -- grant or proportional cap --
+    /// expired), `"wall-final"` (the one recompute was spent and the
     /// address is still missing -- terminal), `"memory"` (the provider bound
     /// cannot cover the classification) or `"parser"` (the body claims to be
     /// an image but cannot be redacted). `None` with no address means the
@@ -1608,23 +1608,27 @@ struct FinishedTransfer {
 /// took ~5.2 s under load) -- but the slack is bounded to half the model
 /// (at least 1,000 ms), never the whole grant. A grant below the model is
 /// the deadline too: the caller is under-funded and the reply degrades
-/// to `wall`. Only an unbounded `u64::MAX` grant clamps to the model
-/// itself: it is the "no bound" sentinel, so it buys the model's own
-/// cost, and a finite grant just under it can therefore buy up to half
-/// a model more -- the sentinel is a distinct semantic, not a funding
-/// claim, and the asymmetry is pinned by
-/// `a_grant_above_the_model_is_bounded`.
+/// to `wall`. An unbounded `u64::MAX` grant buys the same proportional
+/// bound as any grant above the model: it is the "no bound" sentinel, so
+/// it buys the provider's maximum, and the deadline is monotone
+/// non-decreasing in the grant -- an attenuated child never buys more
+/// wall than its parent (CAND-R10-02-R2-F1 rework 1, F1). The old shape
+/// clamped the sentinel to the model itself, so a finite grant just
+/// under it bought up to half a model more; that inversion is pinned by
+/// `finish_deadline_is_monotone_in_the_grant` and
+/// `an_attenuated_child_never_buys_more_wall_than_its_parent`.
 fn deadline_ms_for(grant_ms: u64, model_ms: u64) -> u64 {
+    let bound = model_ms.saturating_add((model_ms / 2).max(1_000));
     if grant_ms == u64::MAX {
-        model_ms
+        bound
     } else {
-        grant_ms.min(model_ms.saturating_add((model_ms / 2).max(1_000)))
+        grant_ms.min(bound)
     }
 }
 
 /// The wall a finish may run for `plan` under `grant_ms`: the caller's grant
 /// bounded to the model's proportional bound (an unbounded `u64::MAX` grant
-/// is the sentinel and buys the model itself, see [`deadline_ms_for`]).
+/// is the sentinel and buys the same proportional bound, see [`deadline_ms_for`]).
 fn finish_deadline_for(plan: &BulkPlan, grant_ms: u64) -> u64 {
     deadline_ms_for(grant_ms, plan.assembly_wall_ms())
 }
@@ -1690,9 +1694,11 @@ fn set_test_classifier(classify: Option<TestClassifier>) {
 
 /// The content address of a body, if the body has one.
 ///
-/// `(None, Some("wall"))` means the grant was spent before the classification
-/// started, or expired while it ran; `(None, None)` means the body is not an
-/// image; `(None, Some("parser"))` means it is an image the redaction
+/// `(None, Some("wall"))` means the finish deadline (grant or proportional
+/// cap) expired: the grant was spent before the classification started,
+/// expired while it ran, or the cap expired with the grant untouched.
+/// `(None, None)` means the body is not an image; `(None, Some("parser"))`
+/// means it is an image the redaction
 /// refuses. A panic in the Infinity parser must not leave the object without
 /// a digest reply: the content address is optional, the record is not
 /// (round 8, L2). The probe runs inside `catch_unwind` because the caller
@@ -2356,10 +2362,11 @@ impl BulkProvider {
             // itself wrong -- a grant above `needed_ms` is caller-funded
             // slack for a slow host. A grant above the model is now bounded
             // to the model's proportional bound instead of honored in full
-            // (CAND-R10-02-R2-F1); only an unbounded grant clamps to the
-            // model itself. The `needed_ms` gate stays as the admission
-            // floor; the deadline is what bounds the pass it admits, and it
-            // is never clamped below `needed_ms` for an admitted replay.
+            // (CAND-R10-02-R2-F1); an unbounded grant buys the same
+            // proportional bound (rework 1, F1). The `needed_ms` gate stays
+            // as the admission floor; the deadline is what bounds the pass
+            // it admits, and it is never clamped below `needed_ms` for an
+            // admitted replay.
             let recompute_deadline_ms = deadline_ms_for(call.budget.max_wall_ms, needed_ms);
             let recompute_deadline =
                 deadline_instant(std::time::Instant::now(), recompute_deadline_ms, needed_ms);
@@ -2489,8 +2496,9 @@ impl BulkProvider {
         // (R2-R10-02 rework 2, F1): a grant at `required_wall_ms()` buys the
         // whole model, a grant above the model buys bounded slack -- the
         // model plus half the model, at least 1,000 ms -- never the whole
-        // grant (CAND-R10-02-R2-F1), and only a `u64::MAX` grant clamps to
-        // the model itself. The lifetime still bounds the transfer slot
+        // grant (CAND-R10-02-R2-F1), and an unbounded `u64::MAX` grant buys
+        // the same proportional bound (rework 1, F1). The lifetime still
+        // bounds the transfer slot
         // (see `expire_for_finish` above); it never bound the finish's own
         // wall. A grant that overflows the clock falls back to the model
         // instead of disabling the check: a `None` here used to mean "no
@@ -3728,8 +3736,9 @@ mod throttle_tests {
             large.required_wall_ms() > MAX_TRANSFER_LIFETIME_MS,
             "the 1 GiB model exceeds the 1 h lifetime"
         );
-        // A u64::MAX grant clamps to the plan's model, not to the lifetime.
-        assert_eq!(finish_deadline_for(&large, u64::MAX), 33_562_550);
+        // A u64::MAX grant buys the plan's proportional bound, not the
+        // lifetime (rework 1, F1): the sentinel used to clamp to the model.
+        assert_eq!(finish_deadline_for(&large, u64::MAX), 50_343_825);
         // A grant at the advertised estimate buys the whole model.
         assert_eq!(
             finish_deadline_for(&large, large.required_wall_ms()),
@@ -3761,10 +3770,9 @@ mod throttle_tests {
         let small_bound = small_model + (small_model / 2).max(1_000);
         assert_eq!(small_bound, 12_442);
         assert_eq!(finish_deadline_for(&small, 60_000), small_bound);
-        assert_eq!(
-            finish_deadline_for(&small, u64::MAX),
-            small.assembly_wall_ms()
-        );
+        // The sentinel buys the small plan's bound, not its model
+        // (rework 1, F1).
+        assert_eq!(finish_deadline_for(&small, u64::MAX), small_bound);
     }
 
     /// A grant above the model is bounded proportionally to the model
@@ -3794,11 +3802,293 @@ mod throttle_tests {
                 "a {grant} ms grant on a 1 GiB plan must be bounded to [model, 2*model], got {deadline} ms (model {model} ms)"
             );
         }
+        // The sentinel buys the cap, not the model (rework 1, F1): the
+        // old shape clamped `u64::MAX` to the model while `u64::MAX - 1`
+        // bought the bound.
+        assert_eq!(finish_deadline_for(&large, u64::MAX), bound);
+        assert_eq!(finish_deadline_for(&large, u64::MAX - 1), bound);
         // The proportional shape, exactly: above the bound clamps to it,
         // below it the grant is honored in full.
         assert_eq!(finish_deadline_for(&large, 60_000_000), bound);
         assert_eq!(finish_deadline_for(&large, 40_000_000), 40_000_000);
         assert_eq!(finish_deadline_for(&large, model), model);
+    }
+
+    /// The finish deadline is monotone non-decreasing in the grant
+    /// (CAND-R10-02-R2-F1 rework 1, F1): the `u64::MAX` sentinel used to
+    /// buy the model itself while a finite grant just under it bought up
+    /// to half a model more, so a numerically narrower capability got a
+    /// longer per-call wall than its parent. The sentinel now buys the
+    /// same proportional bound as every grant above the model, so the
+    /// deadline never shrinks as the grant grows.
+    #[test]
+    fn finish_deadline_is_monotone_in_the_grant() {
+        let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
+        hashes[0] = [1u8; 32];
+        let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
+        let model = large.assembly_wall_ms();
+        assert_eq!(model, 33_562_550);
+        let bound = model + (model / 2).max(1_000);
+        assert_eq!(bound, 50_343_825);
+        let mut previous = 0u64;
+        for grant in [
+            0,
+            100,
+            model,
+            model + 1,
+            bound - 1,
+            bound,
+            bound + 1,
+            10u64.pow(12),
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let deadline = finish_deadline_for(&large, grant);
+            assert!(
+                deadline >= previous,
+                "the deadline must not shrink as the grant grows: grant {grant} buys {deadline} ms after {previous} ms"
+            );
+            previous = deadline;
+        }
+        // The boundary, exactly: a grant just above the model is honored
+        // in full (it is below the cap), and the sentinel and the grant
+        // just under it both buy the cap.
+        assert_eq!(finish_deadline_for(&large, model + 1), model + 1);
+        assert_eq!(finish_deadline_for(&large, u64::MAX - 1), bound);
+        assert_eq!(finish_deadline_for(&large, u64::MAX), bound);
+    }
+
+    /// Attenuation never widens the wall (CAND-R10-02-R2-F1 rework 1,
+    /// F1): a child attenuated from the `u64::MAX` sentinel to
+    /// `u64::MAX - 1` used to buy up to half a model MORE wall than its
+    /// parent, because the parent clamped to the model while the child
+    /// bought the proportional bound. Both now buy the cap.
+    #[test]
+    fn an_attenuated_child_never_buys_more_wall_than_its_parent() {
+        let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
+        hashes[0] = [1u8; 32];
+        let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
+        let model = large.assembly_wall_ms();
+        let bound = model + (model / 2).max(1_000);
+        let parent = finish_deadline_for(&large, u64::MAX);
+        let child = finish_deadline_for(&large, u64::MAX - 1);
+        assert!(
+            child <= parent,
+            "attenuating u64::MAX to u64::MAX-1 must not widen the deadline: parent {parent} ms, child {child} ms (model {model} ms)"
+        );
+        assert_eq!(parent, bound, "the sentinel buys the cap");
+        assert_eq!(child, bound, "the attenuated child buys the cap");
+    }
+
+    /// A forced-`wall` replay at `u64::MAX` hands the classifier a
+    /// deadline at or above the plan model (CAND-R10-02-R2-F1 rework 1,
+    /// F1): the replay path used to pass `needed_ms` for the sentinel,
+    /// up to 231 ms short of the model, so a `u64::MAX` finish could
+    /// wall, burn the one shot, and permanently lose the canonical
+    /// address via `wall-final` while a 60 s grant recovered. The
+    /// sentinel now buys the proportional bound, which is at least
+    /// 1,000 ms past the model, so the deadline the classifier sees
+    /// covers the model. The classifier seam records the deadline it
+    /// receives, so this is measured, not inferred from the helper.
+    #[test]
+    fn a_forced_wall_replay_at_u64_max_hands_the_classifier_the_model() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RECORDED_DEADLINE: std::sync::Mutex<Option<std::time::Instant>> =
+            std::sync::Mutex::new(None);
+        fn recording_wall(
+            _body: &[u8],
+            deadline: Option<std::time::Instant>,
+        ) -> (Option<[u8; 32]>, Option<&'static str>) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            *RECORDED_DEADLINE.lock().expect("deadline slot") = deadline;
+            (None, Some("wall"))
+        }
+        struct ClassifierGuard;
+        impl ClassifierGuard {
+            fn install(classify: TestClassifier) -> Self {
+                set_test_classifier(Some(classify));
+                ClassifierGuard
+            }
+        }
+        impl Drop for ClassifierGuard {
+            fn drop(&mut self) {
+                set_test_classifier(None);
+            }
+        }
+
+        let image = dense_secret_image(2_000);
+        let suppress = suppress_body_hash(&image, Some("wall"));
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let model = plan.assembly_wall_ms();
+        let needed_ms = plan
+            .total()
+            .div_ceil(crate::bulk::FINISH_BYTES_PER_MS)
+            .saturating_add(plan.classification_wall_ms())
+            .max(1);
+        assert!(
+            needed_ms < model,
+            "the fixture must price the replay below the plan model, or the probe cannot see the shortfall: needed {needed_ms} ms, model {model} ms"
+        );
+        let mut provider = BulkProvider::new();
+        provider.completed.insert(
+            0,
+            CompletedTransfer {
+                body: BulkBody {
+                    body_hash: *blake3::hash(&image).as_bytes(),
+                    body: image,
+                    content: None,
+                    content_error: Some("wall"),
+                },
+                root: plan.root(),
+                total: plan.total(),
+                at_ms: 0,
+                recomputed: false,
+                suppress_body_hash: suppress,
+            },
+        );
+        let marker = BulkFinish::new(&plan).encode();
+        CALLS.store(0, Ordering::SeqCst);
+        *RECORDED_DEADLINE.lock().expect("deadline slot") = None;
+        let _guard = ClassifierGuard::install(recording_wall);
+
+        let mut replay = Call::new("finish", Vec::new()).with_payload(marker.clone());
+        replay.now_ms = 1;
+        replay.budget.max_wall_ms = u64::MAX;
+        let started = std::time::Instant::now();
+        let reply = provider.invoke(0, &replay).expect("the u64::MAX replay");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "the classifier ran exactly once"
+        );
+        let deadline = RECORDED_DEADLINE
+            .lock()
+            .expect("deadline slot")
+            .expect("the classifier received a deadline");
+        let handed_ms = deadline.duration_since(started).as_millis();
+        println!(
+            "u64::MAX replay: model={model} ms needed={needed_ms} ms deadline handed to the classifier={handed_ms} ms"
+        );
+        assert!(
+            handed_ms >= u128::from(model),
+            "the deadline handed to the classifier must cover the plan model: {handed_ms} ms handed, model {model} ms (needed {needed_ms} ms)"
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall-final")),
+            "the forced wall spends the one shot: {entries:?}"
+        );
+    }
+
+    /// A `wall` can be emitted with the caller's grant untouched
+    /// (CAND-R10-02-R2-F1 rework 1, F3): the finish deadline is
+    /// `min(grant, model + max(model / 2, 1_000))`, so when the grant is
+    /// above the model the proportional cap expires first. The
+    /// classifier seam records the deadline it receives: it is the cap,
+    /// not the grant, and the forced wall still spends the one shot, so
+    /// the reply is terminal `wall-final`. Raising the grant past the cap
+    /// buys no more wall (docs/spec/wire.md).
+    #[test]
+    fn a_cap_expiry_walls_with_the_grant_untouched() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RECORDED_DEADLINE: std::sync::Mutex<Option<std::time::Instant>> =
+            std::sync::Mutex::new(None);
+        fn recording_wall(
+            _body: &[u8],
+            deadline: Option<std::time::Instant>,
+        ) -> (Option<[u8; 32]>, Option<&'static str>) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            *RECORDED_DEADLINE.lock().expect("deadline slot") = deadline;
+            (None, Some("wall"))
+        }
+        struct ClassifierGuard;
+        impl ClassifierGuard {
+            fn install(classify: TestClassifier) -> Self {
+                set_test_classifier(Some(classify));
+                ClassifierGuard
+            }
+        }
+        impl Drop for ClassifierGuard {
+            fn drop(&mut self) {
+                set_test_classifier(None);
+            }
+        }
+
+        let image = dense_secret_image(2_000);
+        let suppress = suppress_body_hash(&image, Some("wall"));
+        let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
+        let needed_ms = plan
+            .total()
+            .div_ceil(crate::bulk::FINISH_BYTES_PER_MS)
+            .saturating_add(plan.classification_wall_ms())
+            .max(1);
+        let cap_ms = needed_ms + (needed_ms / 2).max(1_000);
+        let grant_ms = 60_000u64;
+        assert!(
+            grant_ms > cap_ms,
+            "the grant must be above the cap, or the cap cannot bind: grant {grant_ms} ms, cap {cap_ms} ms"
+        );
+        let mut provider = BulkProvider::new();
+        provider.completed.insert(
+            0,
+            CompletedTransfer {
+                body: BulkBody {
+                    body_hash: *blake3::hash(&image).as_bytes(),
+                    body: image,
+                    content: None,
+                    content_error: Some("wall"),
+                },
+                root: plan.root(),
+                total: plan.total(),
+                at_ms: 0,
+                recomputed: false,
+                suppress_body_hash: suppress,
+            },
+        );
+        let marker = BulkFinish::new(&plan).encode();
+        CALLS.store(0, Ordering::SeqCst);
+        *RECORDED_DEADLINE.lock().expect("deadline slot") = None;
+        let _guard = ClassifierGuard::install(recording_wall);
+
+        let mut replay = Call::new("finish", Vec::new()).with_payload(marker.clone());
+        replay.now_ms = 1;
+        replay.budget.max_wall_ms = grant_ms;
+        let started = std::time::Instant::now();
+        let reply = provider.invoke(0, &replay).expect("the capped replay");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "the classifier ran exactly once"
+        );
+        let deadline = RECORDED_DEADLINE
+            .lock()
+            .expect("deadline slot")
+            .expect("the classifier received a deadline");
+        let handed_ms = deadline.duration_since(started).as_millis();
+        println!(
+            "cap expiry: grant={grant_ms} ms cap={cap_ms} ms deadline handed to the classifier={handed_ms} ms"
+        );
+        assert!(
+            handed_ms >= u128::from(cap_ms),
+            "the deadline handed to the classifier must be at least the cap: {handed_ms} ms handed, cap {cap_ms} ms"
+        );
+        assert!(
+            handed_ms < u128::from(grant_ms),
+            "the cap expired, not the grant: {handed_ms} ms handed against a {grant_ms} ms grant"
+        );
+        let Response::Value(Value::Map(entries)) = reply else {
+            panic!("a map reply");
+        };
+        assert_eq!(
+            entries.get("content_error"),
+            Some(&Value::text("wall-final")),
+            "the capped wall spends the one shot: {entries:?}"
+        );
     }
 
     /// A forced `wall` recompute spends the one shot, and the wire says the

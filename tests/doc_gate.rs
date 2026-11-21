@@ -58,6 +58,25 @@ fn wire_spec_documents_the_envelope_and_capability_table() {
     }
 }
 
+/// The finish `wall` contract (CAND-R10-02-R2-F1 rework 1, F1/F3): the
+/// deadline is `min(grant, model + max(model / 2, 1_000))`, so a `wall` can
+/// be emitted with the grant untouched when the proportional cap expires,
+/// and an unbounded `u64::MAX` grant buys the same cap as any grant above
+/// the model. If the prose drifts back to the old "grant spent" wording,
+/// or the sentinel clause, this test fails.
+#[test]
+fn wire_spec_defines_the_finish_wall_deadline_and_its_cap() {
+    let spec = fs::read_to_string(repo_path("docs/spec/wire.md")).expect("wire spec");
+    for needle in [
+        "the finish deadline (grant or proportional cap) expired",
+        "Above the cap a larger grant cannot help",
+        "min(grant, model + max(model / 2, 1_000))",
+        "an unbounded `u64::MAX` grant buys the same proportional bound",
+    ] {
+        assert!(spec.contains(needle), "wire spec must define {needle}");
+    }
+}
+
 #[test]
 fn security_spec_lists_every_invariant() {
     let spec = fs::read_to_string(repo_path("docs/spec/security.md")).expect("security spec");
