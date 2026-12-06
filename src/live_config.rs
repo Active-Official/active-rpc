@@ -47,6 +47,9 @@ use std::sync::{Mutex, MutexGuard, RwLock};
 
 use active_core::Value;
 
+use crate::error::{Error, Result as RpcResult};
+use crate::value::{Arg, Call, Response, Value as RpcValue};
+
 /// Domain separator for a receipt hash. Bumping it is a format change.
 const RECEIPT_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/receipt/v1\0";
 /// Domain separator for the retained snapshot payload hash.
@@ -2503,10 +2506,707 @@ impl<'a> RecordReader<'a> {
     }
 }
 
+/// The provider object id a live-config service registers.
+pub const LIVE_CONFIG_OBJECT: u64 = 1;
+/// The status method name.
+pub const CONFIG_STATUS: &str = "config_status";
+/// The propose method name.
+pub const CONFIG_PROPOSE: &str = "config_propose";
+/// The rollback method name.
+pub const CONFIG_ROLLBACK: &str = "config_rollback";
+
+/// The live-config provider: three method grants over one in-memory or file
+/// journal.
+///
+/// `invoke` runs synchronously on the dispatch thread (the kernel provider
+/// contract), so wire calls serialise; the service API's readers remain
+/// concurrent. The provider enforces `read_only` per operation, refuses a path
+/// scope and a redacted mutation, validates the exact argument shape, and maps
+/// a state-machine refusal to a receipt value. Authorization failures and
+/// shape violations are provider errors with stable local codes and append no
+/// live receipt.
+pub struct LiveConfigProvider<J: LiveJournal + 'static> {
+    config: std::sync::Arc<LiveConfig<J>>,
+    local_actor: String,
+}
+
+impl<J: LiveJournal + 'static> LiveConfigProvider<J> {
+    /// Build a provider over an open service. `local_actor` is the actor id
+    /// used for local/in-process calls, which carry no verified peer identity.
+    pub fn new(config: std::sync::Arc<LiveConfig<J>>, local_actor: impl Into<String>) -> Self {
+        Self {
+            config,
+            local_actor: local_actor.into(),
+        }
+    }
+
+    /// The service this provider drives.
+    pub fn config(&self) -> &std::sync::Arc<LiveConfig<J>> {
+        &self.config
+    }
+
+    fn actor(&self, call: &Call) -> RpcResult<ActorId> {
+        match call.actor.stable.as_deref() {
+            Some(crate::value::LOCAL_ACTOR) => Ok(ActorId {
+                stable: self.local_actor.clone(),
+                correlation: call.actor.correlation.clone(),
+            }),
+            Some(stable) => Ok(ActorId {
+                stable: stable.to_string(),
+                correlation: call.actor.correlation.clone(),
+            }),
+            None => Err(provider_error("live/no-actor")),
+        }
+    }
+}
+
+impl<J: LiveJournal + 'static> crate::kernel::Provider for LiveConfigProvider<J> {
+    fn name(&self) -> &'static str {
+        "live-config"
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec![
+            CONFIG_STATUS.to_string(),
+            CONFIG_PROPOSE.to_string(),
+            CONFIG_ROLLBACK.to_string(),
+        ]
+    }
+
+    fn mutating(&self, method: &str) -> bool {
+        matches!(method, CONFIG_PROPOSE | CONFIG_ROLLBACK)
+    }
+
+    fn invoke(&mut self, object: u64, call: &Call) -> RpcResult<Response> {
+        if object != LIVE_CONFIG_OBJECT {
+            return Err(provider_error("live/object"));
+        }
+        if call.path_scope.is_some() {
+            return Err(provider_error("live/path-scope"));
+        }
+        match call.method.as_str() {
+            CONFIG_STATUS => {
+                if !call.read_only {
+                    return Err(provider_error("live/read-only"));
+                }
+                if !call.payload.is_empty() {
+                    return Err(provider_error("live/shape"));
+                }
+                let map = argument_map(call)?;
+                if !map.is_empty() {
+                    return Err(provider_error("live/shape"));
+                }
+                Ok(Response::Value(status_value(&self.config.status())?))
+            }
+            CONFIG_PROPOSE => {
+                if call.read_only {
+                    return Err(provider_error("live/read-only"));
+                }
+                if call.redact {
+                    return Err(provider_error("live/redact"));
+                }
+                if call.payload.len() > crate::document::MAX_DOCUMENT_BYTES {
+                    return Err(Error::BudgetExceeded("payload"));
+                }
+                let request = propose_request(call)?;
+                let actor = self.actor(call)?;
+                let receipt = self
+                    .config
+                    .propose(&actor, &request, &call.budget)
+                    .map_err(provider_live_error)?;
+                Ok(Response::Value(receipt_value(&receipt)?))
+            }
+            CONFIG_ROLLBACK => {
+                if call.read_only {
+                    return Err(provider_error("live/read-only"));
+                }
+                if call.redact {
+                    return Err(provider_error("live/redact"));
+                }
+                if !call.payload.is_empty() {
+                    return Err(provider_error("live/shape"));
+                }
+                let request = rollback_request(call)?;
+                let actor = self.actor(call)?;
+                let receipt = self
+                    .config
+                    .rollback(&actor, &request)
+                    .map_err(provider_live_error)?;
+                Ok(Response::Value(receipt_value(&receipt)?))
+            }
+            _ => Err(Error::MethodNotGranted {
+                method: call.method.clone(),
+            }),
+        }
+    }
+}
+
+fn provider_error(code: &str) -> Error {
+    Error::Provider {
+        code: code.to_string(),
+    }
+}
+
+fn provider_live_error(error: LiveError) -> Error {
+    let code = match error {
+        LiveError::Shape(_) => "live/shape",
+        LiveError::Conflict => "live/expectation-conflict",
+        LiveError::Misuse => "live/idempotency-misuse",
+        LiveError::Journal => "live/journal",
+        LiveError::Degraded => "live/degraded",
+        LiveError::ChainBroken { .. } => "live/chain-broken",
+        LiveError::Refused { .. } => "live/refused",
+    };
+    provider_error(code)
+}
+
+fn argument_map(call: &Call) -> RpcResult<&std::collections::BTreeMap<String, RpcValue>> {
+    match call.args.as_slice() {
+        [Arg::Value(RpcValue::Map(map))] => Ok(map),
+        _ => Err(provider_error("live/shape")),
+    }
+}
+
+fn exact_keys(map: &std::collections::BTreeMap<String, RpcValue>, keys: &[&str]) -> bool {
+    map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key))
+}
+
+fn int_arg(map: &std::collections::BTreeMap<String, RpcValue>, key: &str) -> RpcResult<u64> {
+    match map.get(key) {
+        Some(RpcValue::Int(number)) if *number >= 0 => Ok(*number as u64),
+        _ => Err(provider_error("live/shape")),
+    }
+}
+
+fn text_arg(map: &std::collections::BTreeMap<String, RpcValue>, key: &str) -> RpcResult<String> {
+    match map.get(key) {
+        Some(RpcValue::Text(text)) => Ok(text.clone()),
+        _ => Err(provider_error("live/shape")),
+    }
+}
+
+fn optional_text_arg(
+    map: &std::collections::BTreeMap<String, RpcValue>,
+    key: &str,
+) -> RpcResult<Option<String>> {
+    match map.get(key) {
+        Some(RpcValue::Null) => Ok(None),
+        Some(RpcValue::Text(text)) => Ok(Some(text.clone())),
+        _ => Err(provider_error("live/shape")),
+    }
+}
+
+fn optional_int_arg(
+    map: &std::collections::BTreeMap<String, RpcValue>,
+    key: &str,
+) -> RpcResult<Option<u64>> {
+    match map.get(key) {
+        Some(RpcValue::Null) => Ok(None),
+        Some(RpcValue::Int(number)) if *number >= 0 => Ok(Some(*number as u64)),
+        _ => Err(provider_error("live/shape")),
+    }
+}
+
+fn bool_arg(map: &std::collections::BTreeMap<String, RpcValue>, key: &str) -> RpcResult<bool> {
+    match map.get(key) {
+        Some(RpcValue::Bool(flag)) => Ok(*flag),
+        _ => Err(provider_error("live/shape")),
+    }
+}
+
+fn reason_arg(map: &std::collections::BTreeMap<String, RpcValue>) -> RpcResult<ReasonCode> {
+    let text = text_arg(map, "reason")?;
+    ReasonCode::parse(&text).ok_or_else(|| provider_error("live/shape"))
+}
+
+fn propose_request(call: &Call) -> RpcResult<ProposeRequest> {
+    let map = argument_map(call)?;
+    if !exact_keys(
+        map,
+        &[
+            "expected_generation",
+            "expected_result_hash",
+            "idempotency_key",
+            "at_ms",
+            "reason",
+            "force",
+        ],
+    ) {
+        return Err(provider_error("live/shape"));
+    }
+    Ok(ProposeRequest {
+        expected_generation: int_arg(map, "expected_generation")?,
+        expected_result_hash: optional_text_arg(map, "expected_result_hash")?,
+        idempotency_key: text_arg(map, "idempotency_key")?,
+        at_ms: int_arg(map, "at_ms")?,
+        reason: reason_arg(map)?,
+        force: bool_arg(map, "force")?,
+        envelope_bytes: call.payload.clone(),
+    })
+}
+
+fn rollback_request(call: &Call) -> RpcResult<RollbackRequest> {
+    let map = argument_map(call)?;
+    if !exact_keys(
+        map,
+        &[
+            "expected_generation",
+            "expected_result_hash",
+            "target_generation",
+            "idempotency_key",
+            "at_ms",
+            "reason",
+        ],
+    ) {
+        return Err(provider_error("live/shape"));
+    }
+    Ok(RollbackRequest {
+        expected_generation: int_arg(map, "expected_generation")?,
+        expected_result_hash: optional_text_arg(map, "expected_result_hash")?,
+        target_generation: optional_int_arg(map, "target_generation")?,
+        idempotency_key: text_arg(map, "idempotency_key")?,
+        at_ms: int_arg(map, "at_ms")?,
+        reason: reason_arg(map)?,
+    })
+}
+
+fn int_value(number: u64) -> RpcResult<RpcValue> {
+    i64::try_from(number)
+        .map(RpcValue::Int)
+        .map_err(|_| provider_error("live/shape"))
+}
+
+fn optional_text_value(value: Option<&str>) -> RpcValue {
+    value.map_or(RpcValue::Null, |text| RpcValue::Text(text.to_string()))
+}
+
+fn status_value(status: &LiveStatus) -> RpcResult<RpcValue> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("generation".to_string(), int_value(status.generation)?);
+    map.insert(
+        "result_hash".to_string(),
+        optional_text_value(status.result_hash.as_deref()),
+    );
+    map.insert(
+        "schema_version".to_string(),
+        optional_text_value(status.schema_version.as_deref()),
+    );
+    map.insert(
+        "schema_hash".to_string(),
+        optional_text_value(status.schema_hash.as_deref()),
+    );
+    map.insert("tainted".to_string(), RpcValue::Bool(status.tainted));
+    map.insert(
+        "chain_head_hash".to_string(),
+        RpcValue::Text(status.chain_head_hash.clone()),
+    );
+    map.insert(
+        "receipt_count".to_string(),
+        int_value(status.receipt_count)?,
+    );
+    map.insert("degraded".to_string(), RpcValue::Bool(status.degraded));
+    Ok(RpcValue::Map(map))
+}
+
+fn receipt_value(receipt: &LiveReceipt) -> RpcResult<RpcValue> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("sequence".to_string(), int_value(receipt.sequence)?);
+    map.insert(
+        "prev_receipt_hash".to_string(),
+        RpcValue::Text(receipt.prev_receipt_hash.clone()),
+    );
+    map.insert(
+        "receipt_hash".to_string(),
+        RpcValue::Text(receipt.receipt_hash.clone()),
+    );
+    map.insert(
+        "outcome".to_string(),
+        RpcValue::Text(receipt.outcome.as_str().to_string()),
+    );
+    map.insert(
+        "operation".to_string(),
+        RpcValue::Text(receipt.operation.as_str().to_string()),
+    );
+    map.insert(
+        "generation_before".to_string(),
+        int_value(receipt.generation_before)?,
+    );
+    map.insert(
+        "generation_after".to_string(),
+        int_value(receipt.generation_after)?,
+    );
+    map.insert(
+        "result_hash_before".to_string(),
+        optional_text_value(receipt.result_hash_before.as_deref()),
+    );
+    map.insert(
+        "result_hash_after".to_string(),
+        optional_text_value(receipt.result_hash_after.as_deref()),
+    );
+    map.insert(
+        "candidate_hash".to_string(),
+        optional_text_value(receipt.candidate_hash.as_deref()),
+    );
+    map.insert(
+        "target_generation".to_string(),
+        match receipt.target_generation {
+            Some(generation) => int_value(generation)?,
+            None => RpcValue::Null,
+        },
+    );
+    map.insert(
+        "codes".to_string(),
+        RpcValue::List(
+            receipt
+                .codes
+                .iter()
+                .map(|code| RpcValue::Text(code.clone()))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "actor".to_string(),
+        RpcValue::Text(receipt.actor.stable.clone()),
+    );
+    map.insert(
+        "correlation".to_string(),
+        RpcValue::Text(receipt.actor.correlation.clone()),
+    );
+    map.insert(
+        "sender_claim".to_string(),
+        optional_text_value(receipt.sender_claim.as_deref()),
+    );
+    map.insert(
+        "idempotency_key".to_string(),
+        RpcValue::Text(receipt.idempotency_key.clone()),
+    );
+    map.insert(
+        "request_hash".to_string(),
+        RpcValue::Text(receipt.request_hash.clone()),
+    );
+    map.insert("at_ms".to_string(), int_value(receipt.at_ms)?);
+    map.insert(
+        "reason".to_string(),
+        RpcValue::Text(receipt.reason.as_str().to_string()),
+    );
+    Ok(RpcValue::Map(map))
+}
+
+fn value_map(value: &RpcValue) -> RpcResult<&std::collections::BTreeMap<String, RpcValue>> {
+    match value {
+        RpcValue::Map(map) => Ok(map),
+        _ => Err(Error::Wire("a live-config response is not a map")),
+    }
+}
+
+fn parse_status_value(value: &RpcValue) -> RpcResult<LiveStatus> {
+    let map = value_map(value)?;
+    if !exact_keys(
+        map,
+        &[
+            "generation",
+            "result_hash",
+            "schema_version",
+            "schema_hash",
+            "tainted",
+            "chain_head_hash",
+            "receipt_count",
+            "degraded",
+        ],
+    ) {
+        return Err(Error::Wire("a live-config status map has the wrong keys"));
+    }
+    Ok(LiveStatus {
+        generation: report_int(map, "generation")?,
+        result_hash: report_optional_text(map, "result_hash")?,
+        schema_version: report_optional_text(map, "schema_version")?,
+        schema_hash: report_optional_text(map, "schema_hash")?,
+        tainted: report_bool(map, "tainted")?,
+        chain_head_hash: report_text(map, "chain_head_hash")?,
+        receipt_count: report_int(map, "receipt_count")?,
+        degraded: report_bool(map, "degraded")?,
+    })
+}
+
+fn parse_receipt_value(value: &RpcValue) -> RpcResult<LiveReceipt> {
+    let map = value_map(value)?;
+    if !exact_keys(
+        map,
+        &[
+            "sequence",
+            "prev_receipt_hash",
+            "receipt_hash",
+            "outcome",
+            "operation",
+            "generation_before",
+            "generation_after",
+            "result_hash_before",
+            "result_hash_after",
+            "candidate_hash",
+            "target_generation",
+            "codes",
+            "actor",
+            "correlation",
+            "sender_claim",
+            "idempotency_key",
+            "request_hash",
+            "at_ms",
+            "reason",
+        ],
+    ) {
+        return Err(Error::Wire("a live-config receipt map has the wrong keys"));
+    }
+    let outcome = LiveOutcome::parse(&report_text(map, "outcome")?)
+        .ok_or(Error::Wire("a live-config receipt has an unknown outcome"))?;
+    let operation = LiveOperation::parse(&report_text(map, "operation")?).ok_or(Error::Wire(
+        "a live-config receipt has an unknown operation",
+    ))?;
+    let reason = ReasonCode::parse(&report_text(map, "reason")?)
+        .ok_or(Error::Wire("a live-config receipt has an unknown reason"))?;
+    let codes = match map.get("codes") {
+        Some(RpcValue::List(items)) => items
+            .iter()
+            .map(|item| match item {
+                RpcValue::Text(code) => Ok(code.clone()),
+                _ => Err(Error::Wire("a live-config receipt code is not text")),
+            })
+            .collect::<RpcResult<Vec<_>>>()?,
+        _ => return Err(Error::Wire("a live-config receipt code list is invalid")),
+    };
+    Ok(LiveReceipt {
+        sequence: report_int(map, "sequence")?,
+        prev_receipt_hash: report_text(map, "prev_receipt_hash")?,
+        receipt_hash: report_text(map, "receipt_hash")?,
+        outcome,
+        operation,
+        generation_before: report_int(map, "generation_before")?,
+        generation_after: report_int(map, "generation_after")?,
+        result_hash_before: report_optional_text(map, "result_hash_before")?,
+        result_hash_after: report_optional_text(map, "result_hash_after")?,
+        candidate_hash: report_optional_text(map, "candidate_hash")?,
+        target_generation: report_optional_int(map, "target_generation")?,
+        codes,
+        actor: ActorId {
+            stable: report_text(map, "actor")?,
+            correlation: report_text(map, "correlation")?,
+        },
+        sender_claim: report_optional_text(map, "sender_claim")?,
+        idempotency_key: report_text(map, "idempotency_key")?,
+        request_hash: report_text(map, "request_hash")?,
+        at_ms: report_int(map, "at_ms")?,
+        reason,
+    })
+}
+
+fn report_int(map: &std::collections::BTreeMap<String, RpcValue>, key: &str) -> RpcResult<u64> {
+    match map.get(key) {
+        Some(RpcValue::Int(number)) if *number >= 0 => Ok(*number as u64),
+        _ => Err(Error::Wire("a live-config report integer is invalid")),
+    }
+}
+
+fn report_text(map: &std::collections::BTreeMap<String, RpcValue>, key: &str) -> RpcResult<String> {
+    match map.get(key) {
+        Some(RpcValue::Text(text)) => Ok(text.clone()),
+        _ => Err(Error::Wire("a live-config report text is invalid")),
+    }
+}
+
+fn report_optional_text(
+    map: &std::collections::BTreeMap<String, RpcValue>,
+    key: &str,
+) -> RpcResult<Option<String>> {
+    match map.get(key) {
+        Some(RpcValue::Null) => Ok(None),
+        Some(RpcValue::Text(text)) => Ok(Some(text.clone())),
+        _ => Err(Error::Wire("a live-config report text is invalid")),
+    }
+}
+
+fn report_optional_int(
+    map: &std::collections::BTreeMap<String, RpcValue>,
+    key: &str,
+) -> RpcResult<Option<u64>> {
+    match map.get(key) {
+        Some(RpcValue::Null) => Ok(None),
+        Some(RpcValue::Int(number)) if *number >= 0 => Ok(Some(*number as u64)),
+        _ => Err(Error::Wire("a live-config report integer is invalid")),
+    }
+}
+
+fn report_bool(map: &std::collections::BTreeMap<String, RpcValue>, key: &str) -> RpcResult<bool> {
+    match map.get(key) {
+        Some(RpcValue::Bool(flag)) => Ok(*flag),
+        _ => Err(Error::Wire("a live-config report boolean is invalid")),
+    }
+}
+
+fn exchange(
+    agent: &crate::kernel::Agent,
+    cap: &crate::cap::CapHandle,
+    method: &str,
+    map: std::collections::BTreeMap<String, RpcValue>,
+    payload: Vec<u8>,
+    read_only: bool,
+    transport: &mut dyn crate::transport::Transport,
+) -> RpcResult<RpcValue> {
+    static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let request_id = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut request =
+        crate::wire::Envelope::request(request_id, method, vec![Arg::Value(RpcValue::Map(map))]);
+    request.payload = payload;
+    request.caps = vec![agent.descriptor_for(cap, method)?];
+    request.read_only = read_only;
+    request.redact = false;
+    transport.send(&request)?;
+    let response = loop {
+        match transport.recv()? {
+            Some(response) if response.answers(request_id) => break response,
+            Some(_) => continue,
+            None => return Err(Error::Timeout),
+        }
+    };
+    if response.kind == crate::wire::Kind::Error {
+        return Err(Error::Provider {
+            code: response.method,
+        });
+    }
+    match response.args.as_slice() {
+        [Arg::Value(value)] => Ok(value.clone()),
+        _ => Err(Error::Wire(
+            "a live-config response must carry exactly one value",
+        )),
+    }
+}
+
+fn status_request_map() -> std::collections::BTreeMap<String, RpcValue> {
+    std::collections::BTreeMap::new()
+}
+
+fn propose_request_map(
+    request: &ProposeRequest,
+) -> RpcResult<std::collections::BTreeMap<String, RpcValue>> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        "expected_generation".to_string(),
+        int_value(request.expected_generation)?,
+    );
+    map.insert(
+        "expected_result_hash".to_string(),
+        optional_text_value(request.expected_result_hash.as_deref()),
+    );
+    map.insert(
+        "idempotency_key".to_string(),
+        RpcValue::Text(request.idempotency_key.clone()),
+    );
+    map.insert("at_ms".to_string(), int_value(request.at_ms)?);
+    map.insert(
+        "reason".to_string(),
+        RpcValue::Text(request.reason.as_str().to_string()),
+    );
+    map.insert("force".to_string(), RpcValue::Bool(request.force));
+    Ok(map)
+}
+
+fn rollback_request_map(
+    request: &RollbackRequest,
+) -> RpcResult<std::collections::BTreeMap<String, RpcValue>> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        "expected_generation".to_string(),
+        int_value(request.expected_generation)?,
+    );
+    map.insert(
+        "expected_result_hash".to_string(),
+        optional_text_value(request.expected_result_hash.as_deref()),
+    );
+    map.insert(
+        "target_generation".to_string(),
+        match request.target_generation {
+            Some(generation) => int_value(generation)?,
+            None => RpcValue::Null,
+        },
+    );
+    map.insert(
+        "idempotency_key".to_string(),
+        RpcValue::Text(request.idempotency_key.clone()),
+    );
+    map.insert("at_ms".to_string(), int_value(request.at_ms)?);
+    map.insert(
+        "reason".to_string(),
+        RpcValue::Text(request.reason.as_str().to_string()),
+    );
+    Ok(map)
+}
+
+/// Read the live-config status over a transport.
+pub fn config_status(
+    agent: &crate::kernel::Agent,
+    _lane: crate::lane::LaneId,
+    cap: &crate::cap::CapHandle,
+    transport: &mut dyn crate::transport::Transport,
+) -> RpcResult<LiveStatus> {
+    let value = exchange(
+        agent,
+        cap,
+        CONFIG_STATUS,
+        status_request_map(),
+        Vec::new(),
+        true,
+        transport,
+    )?;
+    parse_status_value(&value)
+}
+
+/// Propose a candidate generation over a transport.
+pub fn propose_config(
+    agent: &crate::kernel::Agent,
+    _lane: crate::lane::LaneId,
+    cap: &crate::cap::CapHandle,
+    request: &ProposeRequest,
+    transport: &mut dyn crate::transport::Transport,
+) -> RpcResult<LiveReceipt> {
+    let value = exchange(
+        agent,
+        cap,
+        CONFIG_PROPOSE,
+        propose_request_map(request)?,
+        request.envelope_bytes.clone(),
+        false,
+        transport,
+    )?;
+    parse_receipt_value(&value)
+}
+
+/// Roll back to a retained generation over a transport.
+pub fn rollback_config(
+    agent: &crate::kernel::Agent,
+    _lane: crate::lane::LaneId,
+    cap: &crate::cap::CapHandle,
+    request: &RollbackRequest,
+    transport: &mut dyn crate::transport::Transport,
+) -> RpcResult<LiveReceipt> {
+    let value = exchange(
+        agent,
+        cap,
+        CONFIG_ROLLBACK,
+        rollback_request_map(request)?,
+        Vec::new(),
+        false,
+        transport,
+    )?;
+    parse_receipt_value(&value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cap::{CapAttrs, CapHandle};
+    use crate::kernel::Agent;
+    use crate::lane::LaneId;
+    use crate::value::{Arg, Value as RpcValue};
     use active_core::envelope::DocumentEnvelope;
+    use std::collections::BTreeMap;
 
     fn actor() -> ActorId {
         ActorId {
@@ -2537,6 +3237,130 @@ mod tests {
             result: None,
         };
         crate::document::to_canonical_bytes(&envelope).expect("encode envelope")
+    }
+
+    fn envelope_with_sender(source: &str, sender_id: &str) -> Vec<u8> {
+        let envelope = DocumentEnvelope {
+            version: "2.0.0".into(),
+            profile: "strict".into(),
+            capabilities: Some(vec!["evaluate".into()]),
+            tainted: false,
+            payload: Value::String(source.to_string()),
+            budget: None,
+            diagnostics: Vec::new(),
+            repair: None,
+            receipt: None,
+            sender: Some(active_core::envelope::DocumentSender {
+                id: sender_id.to_string(),
+                key: None,
+                signature: None,
+            }),
+            result: None,
+        };
+        crate::document::to_canonical_bytes(&envelope).expect("encode envelope")
+    }
+
+    fn live_agent() -> (
+        Agent,
+        crate::ProviderId,
+        CapHandle,
+        CapHandle,
+        CapHandle,
+        LaneId,
+        std::sync::Arc<LiveConfig<MemoryJournal>>,
+    ) {
+        let config = std::sync::Arc::new(LiveConfig::open(MemoryJournal::new()).expect("open"));
+        let provider = LiveConfigProvider::new(config.clone(), "local-actor");
+        let agent = Agent::with_secret([9u8; 32]);
+        let provider_id = agent.register(Box::new(provider)).expect("register");
+        let status = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_STATUS]).read_only(),
+            )
+            .expect("status cap");
+        let propose = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_PROPOSE]),
+            )
+            .expect("propose cap");
+        let rollback = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_ROLLBACK]),
+            )
+            .expect("rollback cap");
+        let lane = agent
+            .create_lane("live", crate::budget::Budget::default())
+            .expect("lane");
+        (agent, provider_id, status, propose, rollback, lane, config)
+    }
+
+    fn status_args() -> Vec<Arg> {
+        vec![Arg::Value(RpcValue::Map(BTreeMap::new()))]
+    }
+
+    fn propose_args(request: &ProposeRequest) -> Vec<Arg> {
+        vec![Arg::Value(RpcValue::Map(
+            propose_request_map(request).expect("propose map"),
+        ))]
+    }
+
+    fn rollback_args(request: &RollbackRequest) -> Vec<Arg> {
+        vec![Arg::Value(RpcValue::Map(
+            rollback_request_map(request).expect("rollback map"),
+        ))]
+    }
+
+    fn kernel_propose(
+        agent: &Agent,
+        lane: LaneId,
+        cap: &CapHandle,
+        request: &ProposeRequest,
+    ) -> LiveReceipt {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "kernel-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let promise = agent
+            .call_idempotent_as_with_body(
+                None,
+                lane,
+                cap,
+                CONFIG_PROPOSE,
+                propose_args(request),
+                &request.envelope_bytes,
+                &key,
+            )
+            .expect("queue propose");
+        let value = promise.value().expect("propose settles");
+        parse_receipt_value(&value).expect("receipt shape")
+    }
+
+    fn kernel_rollback(
+        agent: &Agent,
+        lane: LaneId,
+        cap: &CapHandle,
+        request: &RollbackRequest,
+    ) -> LiveReceipt {
+        let promise = agent
+            .call(lane, cap, CONFIG_ROLLBACK, rollback_args(request))
+            .expect("queue rollback");
+        let value = promise.value().expect("rollback settles");
+        parse_receipt_value(&value).expect("receipt shape")
+    }
+
+    fn kernel_status(agent: &Agent, lane: LaneId, cap: &CapHandle) -> LiveStatus {
+        let promise = agent
+            .call(lane, cap, CONFIG_STATUS, status_args())
+            .expect("queue status");
+        let value = promise.value().expect("status settles");
+        parse_status_value(&value).expect("status shape")
     }
 
     fn propose(source: &str, generation: u64, key: &str) -> ProposeRequest {
@@ -3692,5 +4516,501 @@ mod tests {
         assert_eq!(config.receipt_count(), 3);
         drop(config);
         drop_dir(&path);
+    }
+
+    #[test]
+    fn the_provider_status_is_read_only_and_reports_genesis() {
+        let (agent, provider_id, status_cap, _propose, _rollback, lane, _config) = live_agent();
+        let reported = kernel_status(&agent, lane, &status_cap);
+        assert_eq!(reported.generation, 0);
+        assert_eq!(reported.chain_head_hash, GENESIS_RECEIPT_HASH);
+        assert_eq!(reported.receipt_count, 0);
+        assert!(!reported.degraded);
+
+        let writable = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_STATUS]),
+            )
+            .expect("writable status");
+        let error = agent
+            .call(lane, &writable, CONFIG_STATUS, status_args())
+            .expect("queue")
+            .value()
+            .expect_err("writable status is refused");
+        assert_eq!(error.provider_code(), Some("live/read-only"));
+
+        let mut envelope = crate::wire::Envelope::request(1, CONFIG_STATUS, status_args());
+        envelope.payload = b"x".to_vec();
+        let error = agent
+            .call_from_envelope(None, lane, &status_cap, &envelope)
+            .expect("queue")
+            .value()
+            .expect_err("payload on status");
+        assert_eq!(error.provider_code(), Some("live/shape"));
+    }
+
+    #[test]
+    fn the_provider_applies_replays_and_rolls_back_through_the_kernel() {
+        let (agent, _provider_id, status_cap, propose_cap, rollback_cap, lane, config) =
+            live_agent();
+        let apply = kernel_propose(
+            &agent,
+            lane,
+            &propose_cap,
+            &propose("port = 8080\n", 0, "k1"),
+        );
+        assert_eq!(apply.outcome, LiveOutcome::Applied);
+        assert_eq!(apply.sequence, 1);
+        assert_eq!(apply.actor.stable, "local-actor");
+        let reported = kernel_status(&agent, lane, &status_cap);
+        assert_eq!(reported.generation, 1);
+        assert_eq!(reported.receipt_count, 1);
+        verify_chain(config.journal().records()).expect("chain verifies");
+
+        // A re-minted capability for the same local actor replays the receipt.
+        let reminted = agent
+            .mint(
+                agent
+                    .register(Box::new(LiveConfigProvider::new(
+                        config.clone(),
+                        "local-actor",
+                    )))
+                    .expect("second provider"),
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_PROPOSE]),
+            )
+            .expect("reminted");
+        let replay = kernel_propose(&agent, lane, &reminted, &propose("port = 8080\n", 0, "k1"));
+        assert_eq!(replay.receipt_hash, apply.receipt_hash);
+        assert_eq!(config.receipt_count(), 1);
+
+        let unknown = kernel_rollback(&agent, lane, &rollback_cap, &rollback(1, None, "r1"));
+        assert_eq!(unknown.outcome, LiveOutcome::Rejected);
+        assert!(unknown.codes.contains(&CODE_UNKNOWN_TARGET.to_string()));
+    }
+
+    #[test]
+    fn the_provider_refuses_shape_read_only_path_and_redaction_violations() {
+        let (agent, provider_id, _status, propose_cap, _rollback, lane, _config) = live_agent();
+        let request = propose("port = 8080\n", 0, "k1");
+
+        let mut extra = propose_request_map(&request).expect("map");
+        extra.insert("extra".to_string(), RpcValue::Null);
+        let error = agent
+            .call_idempotent_as_with_body(
+                None,
+                lane,
+                &propose_cap,
+                CONFIG_PROPOSE,
+                vec![Arg::Value(RpcValue::Map(extra))],
+                &request.envelope_bytes,
+                "shape-probe",
+            )
+            .expect("queue")
+            .value()
+            .expect_err("extra key");
+        assert_eq!(error.provider_code(), Some("live/shape"));
+
+        let mut bad_reason = propose_request_map(&request).expect("map");
+        bad_reason.insert("reason".to_string(), RpcValue::Text("because".to_string()));
+        let error = agent
+            .call(
+                lane,
+                &propose_cap,
+                CONFIG_PROPOSE,
+                vec![Arg::Value(RpcValue::Map(bad_reason))],
+            )
+            .expect("queue")
+            .value()
+            .expect_err("bad reason");
+        assert_eq!(error.provider_code(), Some("live/shape"));
+
+        let read_only = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_PROPOSE]).read_only(),
+            )
+            .expect("read-only cap");
+        let error = agent
+            .call(lane, &read_only, CONFIG_PROPOSE, propose_args(&request))
+            .expect_err("kernel refuses a read-only mutation");
+        assert_eq!(error.code(), "rpc/read-only");
+
+        let scoped = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_STATUS])
+                    .read_only()
+                    .with_path("somewhere"),
+            )
+            .expect("scoped cap");
+        let error = agent
+            .call(lane, &scoped, CONFIG_STATUS, status_args())
+            .expect("queue")
+            .value()
+            .expect_err("path scope");
+        assert_eq!(error.provider_code(), Some("live/path-scope"));
+
+        let redacted = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_PROPOSE]).redacted(),
+            )
+            .expect("redacted cap");
+        let error = kernel_propose_error(&agent, lane, &redacted, &request);
+        assert_eq!(error.provider_code(), Some("live/redact"));
+    }
+
+    fn kernel_propose_error(
+        agent: &Agent,
+        lane: LaneId,
+        cap: &CapHandle,
+        request: &ProposeRequest,
+    ) -> crate::Error {
+        let promise = agent
+            .call_idempotent_as_with_body(
+                None,
+                lane,
+                cap,
+                CONFIG_PROPOSE,
+                propose_args(request),
+                &request.envelope_bytes,
+                "error-probe",
+            )
+            .expect("queue");
+        promise.value().expect_err("proposal is refused")
+    }
+
+    #[test]
+    fn a_remote_call_without_identity_has_no_actor_and_no_receipt() {
+        let (agent, _provider_id, _status, propose_cap, _rollback, lane, config) = live_agent();
+        let request = propose("port = 8080\n", 0, "k1");
+        let mut envelope =
+            crate::wire::Envelope::request(9, CONFIG_PROPOSE, propose_args(&request));
+        envelope.payload = request.envelope_bytes.clone();
+        let error = agent
+            .call_from_envelope(None, lane, &propose_cap, &envelope)
+            .expect("queue")
+            .value()
+            .expect_err("no stable actor");
+        assert_eq!(error.provider_code(), Some("live/no-actor"));
+        assert_eq!(config.receipt_count(), 0);
+    }
+
+    #[test]
+    fn a_sender_claim_is_recorded_but_never_becomes_the_actor() {
+        let (agent, _provider_id, _status, propose_cap, _rollback, lane, _config) = live_agent();
+        let mut request = propose("port = 8080\n", 0, "k1");
+        request.envelope_bytes = envelope_with_sender("port = 8080\n", "victim");
+        let receipt = kernel_propose(&agent, lane, &propose_cap, &request);
+        assert_eq!(receipt.actor.stable, "local-actor");
+        assert_eq!(receipt.actor.correlation.len(), 32);
+        assert_eq!(receipt.sender_claim.as_deref(), Some("victim"));
+    }
+
+    struct CannedTransport {
+        value: RpcValue,
+        request: Option<crate::wire::Envelope>,
+        queued: Option<crate::wire::Envelope>,
+    }
+
+    impl crate::transport::Transport for CannedTransport {
+        fn name(&self) -> &'static str {
+            "canned"
+        }
+
+        fn send(&mut self, envelope: &crate::wire::Envelope) -> crate::Result<()> {
+            self.request = Some(envelope.clone());
+            self.queued = Some(crate::wire::Envelope::response(
+                envelope.request_id,
+                self.value.clone(),
+            ));
+            Ok(())
+        }
+
+        fn recv(&mut self) -> crate::Result<Option<crate::wire::Envelope>> {
+            Ok(self.queued.take())
+        }
+    }
+
+    #[test]
+    fn the_client_helpers_encode_and_decode_the_wire() {
+        let (agent, _provider_id, status_cap, propose_cap, rollback_cap, lane, _config) =
+            live_agent();
+        let reported = kernel_status(&agent, lane, &status_cap);
+        let mut transport = CannedTransport {
+            value: status_value(&reported).expect("status value"),
+            request: None,
+            queued: None,
+        };
+        let decoded = config_status(&agent, lane, &status_cap, &mut transport).expect("status");
+        assert_eq!(decoded, reported);
+        let request = transport.request.expect("request captured");
+        assert_eq!(request.method, CONFIG_STATUS);
+        assert!(request.read_only);
+        assert!(request.payload.is_empty());
+        assert_eq!(request.caps.len(), 1);
+        match request.args.as_slice() {
+            [Arg::Value(RpcValue::Map(map))] => assert!(map.is_empty()),
+            other => panic!("status args: {other:?}"),
+        }
+
+        let apply_request = propose("port = 8080\n", 0, "k1");
+        let applied = kernel_propose(&agent, lane, &propose_cap, &apply_request);
+        let mut transport = CannedTransport {
+            value: receipt_value(&applied).expect("receipt value"),
+            request: None,
+            queued: None,
+        };
+        let decoded = propose_config(&agent, lane, &propose_cap, &apply_request, &mut transport)
+            .expect("propose");
+        assert_eq!(decoded, applied);
+        let request = transport.request.expect("request captured");
+        assert_eq!(request.method, CONFIG_PROPOSE);
+        assert!(!request.read_only);
+        assert_eq!(request.payload, apply_request.envelope_bytes);
+
+        kernel_propose(
+            &agent,
+            lane,
+            &propose_cap,
+            &propose("port = 9090\n", 1, "k2"),
+        );
+        let rollback_request = rollback(2, None, "r1");
+        let rolled = kernel_rollback(&agent, lane, &rollback_cap, &rollback_request);
+        let mut transport = CannedTransport {
+            value: receipt_value(&rolled).expect("receipt value"),
+            request: None,
+            queued: None,
+        };
+        let decoded = rollback_config(
+            &agent,
+            lane,
+            &rollback_cap,
+            &rollback_request,
+            &mut transport,
+        )
+        .expect("rollback");
+        assert_eq!(decoded, rolled);
+        assert!(transport.request.expect("request").payload.is_empty());
+    }
+
+    #[test]
+    fn a_tcp_loopback_round_trip_proposes_statuses_and_rolls_back() {
+        use crate::transport::{TcpTransport, Transport};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let (descriptor_tx, descriptor_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let config = std::sync::Arc::new(LiveConfig::open(MemoryJournal::new()).expect("open"));
+            let provider = LiveConfigProvider::new(config.clone(), "local-actor");
+            let agent = Agent::with_secret([11u8; 32]);
+            let provider_id = agent.register(Box::new(provider)).expect("register");
+            let status_cap = agent
+                .mint(
+                    provider_id,
+                    LIVE_CONFIG_OBJECT,
+                    CapAttrs::new(&[CONFIG_STATUS]).read_only(),
+                )
+                .expect("status cap");
+            let propose_cap = agent
+                .mint(
+                    provider_id,
+                    LIVE_CONFIG_OBJECT,
+                    CapAttrs::new(&[CONFIG_PROPOSE]),
+                )
+                .expect("propose cap");
+            let rollback_cap = agent
+                .mint(
+                    provider_id,
+                    LIVE_CONFIG_OBJECT,
+                    CapAttrs::new(&[CONFIG_ROLLBACK]),
+                )
+                .expect("rollback cap");
+            let lane = agent
+                .create_lane("live", crate::budget::Budget::default())
+                .expect("lane");
+            descriptor_tx
+                .send((
+                    agent
+                        .descriptor_for(&status_cap, CONFIG_STATUS)
+                        .expect("status descriptor"),
+                    agent
+                        .descriptor_for(&propose_cap, CONFIG_PROPOSE)
+                        .expect("propose descriptor"),
+                    agent
+                        .descriptor_for(&rollback_cap, CONFIG_ROLLBACK)
+                        .expect("rollback descriptor"),
+                ))
+                .expect("send descriptor");
+            let (stream, _) = listener.accept().expect("accept");
+            let mut transport = TcpTransport::new(stream).expect("transport");
+            for _ in 0..6 {
+                let Some(envelope) = transport.recv().expect("recv") else {
+                    break;
+                };
+                let reply = match envelope.method.as_str() {
+                    CONFIG_STATUS => {
+                        let promise = agent
+                            .call(lane, &status_cap, CONFIG_STATUS, envelope.args.clone())
+                            .expect("queue status");
+                        respond(promise, envelope.request_id)
+                    }
+                    CONFIG_PROPOSE => {
+                        let key = format!("tcp-{}", envelope.request_id);
+                        let promise = agent
+                            .call_idempotent_as_with_body(
+                                None,
+                                lane,
+                                &propose_cap,
+                                CONFIG_PROPOSE,
+                                envelope.args.clone(),
+                                &envelope.payload,
+                                &key,
+                            )
+                            .expect("queue propose");
+                        respond(promise, envelope.request_id)
+                    }
+                    CONFIG_ROLLBACK => {
+                        let promise = agent
+                            .call(lane, &rollback_cap, CONFIG_ROLLBACK, envelope.args.clone())
+                            .expect("queue rollback");
+                        respond(promise, envelope.request_id)
+                    }
+                    other => crate::wire::Envelope::error(
+                        envelope.request_id,
+                        &Error::MethodNotGranted {
+                            method: other.to_string(),
+                        },
+                    ),
+                };
+                transport.send(&reply).expect("send reply");
+            }
+            config
+        });
+
+        let (status_descriptor, propose_descriptor, rollback_descriptor) =
+            descriptor_rx.recv().expect("descriptor");
+        let mut transport = TcpTransport::connect(&address).expect("connect");
+        let status = parse_status_value(&tcp_call(
+            &mut transport,
+            &status_descriptor,
+            CONFIG_STATUS,
+            1,
+            status_args(),
+            Vec::new(),
+            true,
+        ))
+        .expect("status");
+        assert_eq!(status.generation, 0);
+
+        let first = parse_receipt_value(&tcp_call(
+            &mut transport,
+            &propose_descriptor,
+            CONFIG_PROPOSE,
+            2,
+            propose_args(&propose("port = 8080\n", 0, "k1")),
+            propose("port = 8080\n", 0, "k1").envelope_bytes,
+            false,
+        ))
+        .expect("first");
+        assert_eq!(first.outcome, LiveOutcome::Applied);
+
+        let status = parse_status_value(&tcp_call(
+            &mut transport,
+            &status_descriptor,
+            CONFIG_STATUS,
+            3,
+            status_args(),
+            Vec::new(),
+            true,
+        ))
+        .expect("status");
+        assert_eq!(status.generation, 1);
+
+        let second = parse_receipt_value(&tcp_call(
+            &mut transport,
+            &propose_descriptor,
+            CONFIG_PROPOSE,
+            4,
+            propose_args(&propose("port = 9090\n", 1, "k2")),
+            propose("port = 9090\n", 1, "k2").envelope_bytes,
+            false,
+        ))
+        .expect("second");
+        assert_eq!(second.generation_after, 2);
+
+        let rolled = parse_receipt_value(&tcp_call(
+            &mut transport,
+            &rollback_descriptor,
+            CONFIG_ROLLBACK,
+            5,
+            rollback_args(&rollback(2, None, "r1")),
+            Vec::new(),
+            false,
+        ))
+        .expect("rollback");
+        assert_eq!(rolled.outcome, LiveOutcome::RolledBack);
+        assert_eq!(rolled.generation_after, 3);
+
+        let replay = parse_receipt_value(&tcp_call(
+            &mut transport,
+            &propose_descriptor,
+            CONFIG_PROPOSE,
+            6,
+            propose_args(&propose("port = 8080\n", 0, "k1")),
+            propose("port = 8080\n", 0, "k1").envelope_bytes,
+            false,
+        ))
+        .expect("replay");
+        assert_eq!(replay.receipt_hash, first.receipt_hash);
+        drop(transport);
+
+        let config = server.join().expect("server thread");
+        assert_eq!(config.status().generation, 3);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    fn respond(promise: crate::PromiseHandle, request_id: u64) -> crate::wire::Envelope {
+        match promise.value() {
+            Ok(value) => crate::wire::Envelope::response(request_id, value),
+            Err(error) => crate::wire::Envelope::error(request_id, &error),
+        }
+    }
+
+    fn tcp_call(
+        transport: &mut crate::transport::TcpTransport,
+        descriptor: &crate::wire::CapDescriptor,
+        method: &str,
+        request_id: u64,
+        args: Vec<Arg>,
+        payload: Vec<u8>,
+        read_only: bool,
+    ) -> RpcValue {
+        use crate::transport::Transport;
+        let mut request = crate::wire::Envelope::request(request_id, method, args);
+        request.payload = payload;
+        request.caps = vec![descriptor.clone()];
+        request.read_only = read_only;
+        transport.send(&request).expect("send");
+        let response = loop {
+            match transport.recv().expect("recv") {
+                Some(response) if response.answers(request_id) => break response,
+                Some(_) => continue,
+                None => panic!("connection closed"),
+            }
+        };
+        assert_eq!(response.kind, crate::wire::Kind::Response, "{response:?}");
+        match response.args.as_slice() {
+            [Arg::Value(value)] => value.clone(),
+            other => panic!("response args: {other:?}"),
+        }
     }
 }

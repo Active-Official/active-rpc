@@ -20,7 +20,22 @@ truncating only a torn final record, and keeps a complete final record.
 Tests cover restart replay, schema retention across restart, rollback
 across restart, torn-tail repair, mid-chain corruption refusal, second
 opener refusal, symlink/mode refusal, swapped-path detection, and the
-journal canary. The provider/wire surface lands in phase E/F.
+journal canary.
+
+L-P59 provider and wire surface (relay 8 phase E): `LiveConfigProvider`
+registers `live-config` with `config_status`, `config_propose`, and
+`config_rollback`; it enforces the exact argument shapes, the per-method
+`read_only`/path/redaction rules, and maps state-machine refusals to
+receipt maps. `Call` gains a kernel-derived `CallActor` (a
+domain-separated hash of the verified peer fingerprint plus the capability
+id as correlation; local calls use a reserved marker). Client helpers
+`config_status`, `propose_config`, and `rollback_config` mint their own
+method descriptor, carry the envelope bytes as the propose payload, and
+decode the exact response maps. Provider refusals keep the transport class
+`rpc/provider` with the inner `live/*` code. Tests cover all three grants,
+read-only/path/redaction refusals, exact shapes, no-actor remote
+mutations, forged sender claims, re-minted replay, canned-transport client
+round trips, and a six-exchange TCP loopback run.
 
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,

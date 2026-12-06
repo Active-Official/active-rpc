@@ -539,6 +539,42 @@ impl Arg {
     }
 }
 
+/// The reserved stable-actor marker for local/in-process dispatch.
+///
+/// The kernel replaces it with a domain-separated hash of the verified peer
+/// fingerprint for peer calls. A host that constructs a [`Call`] directly
+/// without kernel dispatch keeps this marker; a live-config provider maps it
+/// to its configured local actor id. A remote call with no verified identity
+/// carries `stable = None` instead and is refused for mutations.
+pub const LOCAL_ACTOR: &str = "active-rpc/local";
+
+/// Domain separator for the stable actor derived from a peer fingerprint.
+pub(crate) const ACTOR_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/actor/v1\0";
+
+/// The caller identity the kernel derives for a dispatched call.
+///
+/// `stable` survives capability re-mint and attenuation for the same verified
+/// peer; `correlation` names the presented capability and is for correlation
+/// with the authorization log only. Neither is caller-supplied text: wire
+/// decoding never reads them, [`Call::new`] uses [`LOCAL_ACTOR`], and only
+/// kernel dispatch overwrites them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallActor {
+    /// Stable identity; `None` when a remote caller presented no identity.
+    pub stable: Option<String>,
+    /// Per-capability correlation id (the capability id in hex).
+    pub correlation: String,
+}
+
+impl Default for CallActor {
+    fn default() -> Self {
+        Self {
+            stable: Some(LOCAL_ACTOR.to_string()),
+            correlation: String::new(),
+        }
+    }
+}
+
 /// A request as a provider sees it.
 ///
 /// `Debug` is written by hand: the payload is opaque bytes and a derived
@@ -558,6 +594,8 @@ pub struct Call {
     pub read_only: bool,
     /// Whether the capability's tool policy grants process execution.
     pub tool_allows_process: bool,
+    /// The caller identity the kernel derived at dispatch.
+    pub actor: CallActor,
     /// Effective budget (capability ∩ lane) for this call.
     pub budget: crate::budget::Budget,
     /// The envelope payload this call carried, if any.
@@ -614,6 +652,7 @@ impl Call {
             redact: false,
             read_only: false,
             tool_allows_process: false,
+            actor: CallActor::default(),
             budget: crate::budget::Budget::default(),
             payload: Vec::new(),
             now_ms: 0,

@@ -32,6 +32,56 @@ the receipt. A journal append/fsync error is ambiguous and fail-stop:
 nothing publishes, the service enters degraded state, and no further
 append is attempted until recovery verifies the chain.
 
+## Wire shapes
+
+All operations take exactly one argument, a map with exactly the listed
+keys (unknown or missing keys are `rpc/provider` with `live/shape`), and
+answer exactly one map in `args` with an empty payload.
+
+`config_status` requires an empty argument map and an empty payload. Its
+response has exactly `generation`, `result_hash`, `schema_version`,
+`schema_hash`, `tainted`, `chain_head_hash`, `receipt_count`, and
+`degraded`.
+
+`config_propose` takes `expected_generation`, `expected_result_hash`,
+`idempotency_key`, `at_ms`, `reason`, and `force`; its payload is the
+canonical `DocumentEnvelope` bytes. `config_rollback` takes
+`expected_generation`, `expected_result_hash`, `target_generation`,
+`idempotency_key`, `at_ms`, and `reason`, and requires an empty payload.
+
+Both mutations answer the receipt map: `sequence`, `prev_receipt_hash`,
+`receipt_hash`, `outcome`, `operation`, `generation_before`,
+`generation_after`, `result_hash_before`, `result_hash_after`,
+`candidate_hash`, `target_generation`, `codes`, `actor`, `correlation`,
+`sender_claim`, `idempotency_key`, `request_hash`, `at_ms`, and `reason`.
+
+Provider refusals travel as the transport class `rpc/provider`; the
+inner code is available as `Error::provider_code()` and on the wire error
+envelope. The live-config codes are `live/shape`, `live/object`,
+`live/read-only`, `live/redact`, `live/path-scope`, `live/no-actor`,
+`live/degraded`, `live/journal`, `live/chain-broken`, and
+`live/idempotency-misuse`.
+
+The client helpers `config_status`, `propose_config`, and
+`rollback_config` mint a descriptor for their own method name
+(`descriptor_for`), set `read_only` correctly, carry the envelope bytes
+as the propose payload, and decode the exact response map.
+
+## Provider
+
+`LiveConfigProvider` registers name `live-config`, object id `1`, and
+methods `config_status`, `config_propose`, and `config_rollback`.
+`mutating` is a pure function of the method (status false, the others
+true), as the kernel requires at registration.
+
+The kernel derives `Call.actor`: a verified peer fingerprint becomes a
+domain-separated hash (stable across re-mint and attenuation), and the
+capability id in hex becomes the correlation id. Local/in-process calls
+carry the reserved local marker, which the provider maps to its
+configured local actor id. A remote call with no verified identity has no
+stable actor: status may still be served under its grant, and every
+mutation is refused with `live/no-actor` before a receipt.
+
 ## Journal
 
 `FileJournal` is the durable journal: one append-only file, one framed

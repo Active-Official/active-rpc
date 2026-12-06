@@ -6311,6 +6311,7 @@ impl Agent {
                 .as_ref()
                 .map(|policy| policy.allow_process)
                 .unwrap_or(false),
+            actor: derived_call_actor(peer, peer.is_some() || from_peer, record.id),
             budget: effective,
             payload,
             // The queue time is only a placeholder; dispatch stamps the clock it
@@ -11384,6 +11385,34 @@ fn cap_token(id: CapId) -> crate::cap::CapToken {
     crate::cap::CapToken(u128::from_be_bytes(pad128(id)))
 }
 
+/// The caller identity dispatch records on a call.
+///
+/// A verified peer fingerprint becomes a domain-separated hash (stable across
+/// capability re-mint and attenuation). A local/in-process call keeps the
+/// reserved local marker. A peer call with no verified identity has no stable
+/// actor; a provider that needs one refuses the mutation.
+fn derived_call_actor(
+    peer: Option<&PeerIdentity>,
+    from_peer: bool,
+    cap: CapId,
+) -> crate::value::CallActor {
+    let stable = match crate::identity::presented_fingerprint(peer) {
+        Some(fingerprint) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(crate::value::ACTOR_HASH_DOMAIN);
+            hasher.update(&fingerprint);
+            Some(hasher.finalize().to_hex().to_string())
+        }
+        None if from_peer => None,
+        None => Some(crate::value::LOCAL_ACTOR.to_string()),
+    };
+    let correlation = cap.0.iter().map(|byte| format!("{byte:02x}")).collect();
+    crate::value::CallActor {
+        stable,
+        correlation,
+    }
+}
+
 /// Correlation token for a durable record id.
 ///
 /// A revoked record is reported with the same `rpc/revoked` code as a revoked
@@ -12245,5 +12274,24 @@ mod restore_recheck_tests {
                 "the refusal names the already-restored record: {error}"
             );
         }
+    }
+
+    #[test]
+    fn dispatch_derives_a_stable_actor_from_the_verified_fingerprint() {
+        let local = derived_call_actor(None, false, CapId([1; 16]));
+        assert_eq!(local.stable.as_deref(), Some(crate::value::LOCAL_ACTOR));
+        assert_eq!(local.correlation.len(), 32);
+        let remote = derived_call_actor(None, true, CapId([1; 16]));
+        assert_eq!(remote.stable, None);
+
+        let one = PeerIdentity::from_verified_certificate(b"cert-one");
+        let two = PeerIdentity::from_verified_certificate(b"cert-two");
+        let first = derived_call_actor(Some(&one), true, CapId([1; 16]));
+        let same_peer = derived_call_actor(Some(&one), true, CapId([2; 16]));
+        let other_peer = derived_call_actor(Some(&two), true, CapId([1; 16]));
+        assert_eq!(first.stable, same_peer.stable);
+        assert_ne!(first.stable, other_peer.stable);
+        assert_eq!(first.stable.as_ref().map(String::len), Some(64));
+        assert_ne!(first.correlation, same_peer.correlation);
     }
 }
