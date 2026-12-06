@@ -105,6 +105,10 @@ record per receipt.
   integrity failure with bytes after it, an invalid header, or an
   undecodable record is chain corruption; mutations are refused. Torn-tail
   repair reports the truncated byte count.
+- A chain that fails verification opens the service in the fail-stop
+  degraded state rather than aborting the start: status reports
+  `degraded = true`, generation 0, and the genesis head, and every mutation
+  returns `live/degraded`. The unverified prefix is not republished.
 - The journal carries redacted snapshot payloads only: the canonical
   redacted value plus the schema-only extraction. Source text, comments,
   and secret literals never reach the file. A refused secret-bearing

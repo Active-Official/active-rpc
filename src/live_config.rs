@@ -538,6 +538,8 @@ struct Meta {
     chain_head: String,
     receipt_count: u64,
     degraded: bool,
+    /// The first broken chain position, when the service opened degraded.
+    broken_at: Option<u64>,
     idempotency: HashMap<(String, String), (String, LiveReceipt)>,
 }
 
@@ -584,7 +586,32 @@ impl<J: LiveJournal> LiveConfig<J> {
         retention: usize,
     ) -> Result<Self, LiveError> {
         let retention = retention.max(2);
-        let recovered = journal.recover()?;
+        let recovered = match journal.recover() {
+            Ok(recovered) => recovered,
+            // A broken chain is reported as degraded, not as a failed start:
+            // status is still queryable and every mutation is refused until
+            // an operator resolves the chain. The unverified prefix is not
+            // republished; the service reports generation 0 and degraded.
+            Err(LiveError::ChainBroken { sequence, .. }) => {
+                return Ok(Self {
+                    current: RwLock::new(None),
+                    meta: Mutex::new(Meta {
+                        history: Vec::new(),
+                        forms: HashMap::new(),
+                        chain_head: GENESIS_RECEIPT_HASH.to_string(),
+                        receipt_count: 0,
+                        degraded: true,
+                        broken_at: Some(sequence),
+                        idempotency: HashMap::new(),
+                    }),
+                    writer: Mutex::new(()),
+                    journal: Mutex::new(journal),
+                    policy,
+                    retention,
+                });
+            }
+            Err(other) => return Err(other),
+        };
         let mut history: Vec<std::sync::Arc<ConfigSnapshot>> = Vec::new();
         let mut forms = HashMap::new();
         let mut idempotency = HashMap::new();
@@ -621,6 +648,7 @@ impl<J: LiveJournal> LiveConfig<J> {
                 chain_head,
                 receipt_count: recovered.records.len() as u64,
                 degraded: false,
+                broken_at: None,
                 idempotency,
             }),
             writer: Mutex::new(()),
@@ -711,6 +739,12 @@ impl<J: LiveJournal> LiveConfig<J> {
     /// into the fail-stop state where mutations are refused.
     pub fn is_degraded(&self) -> bool {
         self.meta.lock().map(|meta| meta.degraded).unwrap_or(true)
+    }
+
+    /// The first broken chain position, when the service opened degraded.
+    /// This is host-facing; the wire status map stays fixed at eight keys.
+    pub fn broken_at(&self) -> Option<u64> {
+        self.meta.lock().map(|meta| meta.broken_at).unwrap_or(None)
     }
 
     /// Validate and install a candidate generation.
@@ -1927,6 +1961,11 @@ pub enum LiveError {
     },
 }
 
+/// The largest number of receipt codes one record may carry. The state
+/// machine's diagnostic set is budget-bounded far below this; the cap keeps a
+/// hostile record from allocating an unbounded string vector.
+const MAX_JOURNAL_CODES: usize = 65_536;
+
 /// The largest single journal record accepted. A record carries the redacted
 /// value (32 MiB ceiling) plus the schema form (32 MiB ceiling); the frame
 /// checks this before allocating or writing.
@@ -2172,6 +2211,7 @@ fn read_up_to(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<usize, Live
         match file.read(&mut buffer[filled..]) {
             Ok(0) => break,
             Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(LiveError::Journal),
         }
     }
@@ -2483,7 +2523,7 @@ impl<'a> RecordReader<'a> {
 
     fn count(&mut self) -> Result<usize, LiveError> {
         let count = self.u32()? as usize;
-        if count > self.bytes.len().saturating_sub(self.position) {
+        if count > self.bytes.len().saturating_sub(self.position) || count > MAX_JOURNAL_CODES {
             return Err(LiveError::Journal);
         }
         Ok(count)
@@ -3501,6 +3541,31 @@ mod tests {
         two.idempotency_key = "a".to_string();
         two.request_hash = "bc".to_string();
         assert_ne!(one.computed_hash(), two.computed_hash());
+    }
+
+    #[test]
+    fn a_broken_chain_opens_degraded_and_refuses_mutations() {
+        let mut journal = MemoryJournal::new();
+        let mut bad = receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::Applied, 0);
+        bad.codes = vec!["E999".to_string()];
+        journal
+            .append_receipt(&JournalRecord {
+                receipt: bad,
+                snapshot: None,
+            })
+            .expect("append raw");
+        let config = LiveConfig::open(journal).expect("degraded open");
+        assert!(config.is_degraded());
+        assert_eq!(config.broken_at(), Some(1));
+        assert!(config.current().is_none());
+        let status = config.status();
+        assert!(status.degraded);
+        assert_eq!(status.generation, 0);
+        assert_eq!(status.chain_head_hash, GENESIS_RECEIPT_HASH);
+        assert_eq!(
+            config.propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget()),
+            Err(LiveError::Degraded)
+        );
     }
 
     #[test]
