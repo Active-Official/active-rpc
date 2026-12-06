@@ -3970,6 +3970,29 @@ impl Agent {
     /// budget, read-only/redaction flags, and path scope. The descriptor
     /// grants nothing on the peer; the registry remains the authority.
     pub fn descriptor(&self, cap: &CapHandle) -> Result<crate::wire::CapDescriptor> {
+        self.descriptor_inner(cap, None)
+    }
+
+    /// The descriptor for a specific method, with the method grant and the
+    /// provider surface checked at issue time.
+    ///
+    /// A caller that builds a transport envelope itself must not put a
+    /// capability on the wire for a method it does not grant. Lane byte and
+    /// call accounting stays the host's responsibility on that path; the
+    /// normal queued call is still the preferred route.
+    pub fn descriptor_for(
+        &self,
+        cap: &CapHandle,
+        method: &str,
+    ) -> Result<crate::wire::CapDescriptor> {
+        self.descriptor_inner(cap, Some(method))
+    }
+
+    fn descriptor_inner(
+        &self,
+        cap: &CapHandle,
+        method: Option<&str>,
+    ) -> Result<crate::wire::CapDescriptor> {
         let mut kernel = self.cell.borrow_mut();
         refresh_clock(&mut kernel);
         let record = kernel
@@ -3986,6 +4009,24 @@ impl Agent {
         if let Some(expires_at) = record.expires_at {
             if record.wall_clock != kernel.wall_clock || kernel.now_ms >= expires_at {
                 return Err(Error::Revoked(cap_token(cap.id())));
+            }
+        }
+        if let Some(method) = method {
+            if !record.attrs.grants(method) {
+                return Err(Error::MethodNotGranted {
+                    method: method.to_string(),
+                });
+            }
+            let facts = kernel.facts.get(&record.provider).ok_or(Error::Provider {
+                code: "rpc/provider".to_string(),
+            })?;
+            if !facts.has_method(method) {
+                return Err(Error::MethodNotGranted {
+                    method: method.to_string(),
+                });
+            }
+            if record.attrs.read_only && facts.mutates(method) {
+                return Err(Error::ReadOnly);
             }
         }
         Ok(crate::wire::CapDescriptor::from_attrs(

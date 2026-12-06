@@ -432,7 +432,7 @@ pub fn send_document(
         vec![Arg::text(DOCUMENT_ENVELOPE_ARG)],
     );
     request.payload = bytes;
-    request.caps = vec![agent.descriptor(cap)?];
+    request.caps = vec![agent.descriptor_for(cap, "evaluate")?];
     request.read_only = true;
     request.redact = envelope.tainted;
     transport.send(&request)?;
@@ -972,6 +972,25 @@ mod tests {
             ..wire::Envelope::response(1, Value::Null)
         };
         assert!(matches!(result_value(&hello), Err(Error::Wire(_))));
+    }
+
+    #[test]
+    fn a_descriptor_for_evaluate_requires_the_method_grant() {
+        let agent = crate::kernel::Agent::with_secret([0x45; 32]);
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Str("evaluate-target".to_string()));
+        module.set_root(Some(root));
+        let mut provider = crate::domain::ModuleProvider::new();
+        let object = provider.install(module).expect("install");
+        let provider_id = agent.register(Box::new(provider)).expect("register");
+        let cap = agent
+            .mint(provider_id, object, crate::cap::CapAttrs::new(&["why"]))
+            .expect("cap");
+        assert!(agent.descriptor(&cap).is_ok());
+        assert!(matches!(
+            agent.descriptor_for(&cap, "evaluate"),
+            Err(Error::MethodNotGranted { .. })
+        ));
     }
 
     #[test]
