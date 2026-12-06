@@ -27,10 +27,16 @@ would require `read-secrets` is refused rather than granted it.
 
 ## Transaction order
 
-Validate → journal the receipt and fsync → publish the pointer → return
-the receipt. A journal append/fsync error is ambiguous and fail-stop:
-nothing publishes, the service enters degraded state, and no further
-append is attempted until recovery verifies the chain.
+A candidate is evaluated **strictly**: a schema, blob-bound, or
+closed-table violation is a receipted rejection, never a diagnostic on an
+applied value. Validate → journal the receipt and fsync → publish the
+pointer → return the receipt. A journal append/fsync error is ambiguous
+and fail-stop: nothing publishes, the service enters degraded state, and
+no further append is attempted until recovery verifies the chain. A
+deterministic byte-ceiling refusal (`live/journal-full`) writes nothing
+and does not degrade the service.
+
+A degraded service refuses every mutation before parsing or evaluating.
 
 ## Wire shapes
 
@@ -67,6 +73,10 @@ The client helpers `config_status`, `propose_config`, and
 (`descriptor_for`), set `read_only` correctly, carry the envelope bytes
 as the propose payload, and decode the exact response map.
 
+A receipt's `sender_claim` is the envelope `sender.id` verbatim, capped at
+256 bytes; a longer claim is a provider shape refusal before any receipt.
+It is never an identity.
+
 ## Provider
 
 `LiveConfigProvider` registers name `live-config`, object id `1`, and
@@ -74,13 +84,14 @@ methods `config_status`, `config_propose`, and `config_rollback`.
 `mutating` is a pure function of the method (status false, the others
 true), as the kernel requires at registration.
 
-The kernel derives `Call.actor`: a verified peer fingerprint becomes a
+The kernel derives `Call.actor`: a **verified** peer fingerprint becomes a
 domain-separated hash (stable across re-mint and attenuation), and the
-capability id in hex becomes the correlation id. Local/in-process calls
-carry the reserved local marker, which the provider maps to its
-configured local actor id. A remote call with no verified identity has no
-stable actor: status may still be served under its grant, and every
-mutation is refused with `live/no-actor` before a receipt.
+capability id becomes a domain-separated correlation token (never the raw
+id). Local/in-process calls carry the reserved local marker, which the
+provider maps to its configured local actor id. A remote call with no
+verified identity — including a loopback or an unverified certificate
+claim — has no stable actor: status may still be served under its grant,
+and every mutation is refused with `live/no-actor` before a receipt.
 
 ## Journal
 
@@ -89,7 +100,9 @@ record per receipt.
 
 - Frame: `ARLC` magic, format version (u16), record length (u32), record
   bytes, and a 32-byte BLAKE3 integrity hash over the domain, header, and
-  record. A record is capped at 96 MiB before allocation or write.
+  record. A record is capped at 96 MiB before allocation or write; the
+  whole journal defaults to a 1 GiB ceiling (`with_max_bytes`), and an
+  append that would cross it returns `live/journal-full` without writing.
 - Every append seeks to the end, writes one frame, fsyncs the file, and
   asks the platform to flush the parent directory. The service holds the
   exclusive single-writer lock for its lifetime; a second opener refuses
@@ -100,15 +113,17 @@ record per receipt.
   identity is pinned at open and rechecked before every append, so a
   swapped path is detected rather than written through.
 - Recovery walks frames from the start, verifies every integrity hash and
-  the receipt chain, and truncates only a partial final record (the record
-  was never published). A complete final record is kept. A frame
-  integrity failure with bytes after it, an invalid header, or an
-  undecodable record is chain corruption; mutations are refused. Torn-tail
-  repair reports the truncated byte count.
+  the receipt chain, and truncates only a **short** final frame (header,
+  body, or hash not fully present): that record was never published. A
+  complete final frame whose integrity hash mismatches, an invalid header,
+  or an undecodable record is chain corruption and is never deleted;
+  mutations are refused. Torn-tail repair reports the truncated byte count
+  through a host-facing accessor.
 - A chain that fails verification opens the service in the fail-stop
   degraded state rather than aborting the start: status reports
-  `degraded = true`, generation 0, and the genesis head, and every mutation
-  returns `live/degraded`. The unverified prefix is not republished.
+  `degraded = true`, generation 0, and the genesis head, while
+  `broken_at()` names the first break and every mutation returns
+  `live/degraded`. The unverified prefix is not republished.
 - The journal carries redacted snapshot payloads only: the canonical
   redacted value plus the schema-only extraction. Source text, comments,
   and secret literals never reach the file. A refused secret-bearing
@@ -121,7 +136,11 @@ constructor name carries that truth.
 
 `verify_chain` recomputes every receipt hash and link, checks generation
 monotonicity and before/after continuity, binds each retained snapshot
-payload hash into its receipt hash, and rejects a second receipt for one
+payload hash into its receipt hash, requires the payload's own result hash,
+the receipt's `result_hash_after`, and `candidate_hash` to agree, requires
+a schema hash to be the hash of the retained schema form (and a
+schema-less payload to carry no form), requires a minted rollback to name
+an earlier minted generation, and rejects a second receipt for one
 `(stable actor, idempotency key)` pair. The genesis link is the all-zero
 digest.
 
@@ -142,13 +161,20 @@ budget, and compatibility codes keep their existing meanings (`E0xx`,
 | `live/pruned-target` | rejection | A rollback named a generation older than the retained window. |
 | `live/unknown-target` | rejection | A rollback named a generation that never existed, or no previous distinct generation exists. |
 | `live/policy-denied` | rejection | Host policy refused the candidate without supplying a more specific code. |
+| `live/journal-full` | provider error | The append would cross the journal byte ceiling (default 1 GiB). Nothing was written and the service is not degraded. |
 | `C048` | info | A schema block appeared where the previous generation declared none. Never blocks. |
 | `C049` | error | A schema block was removed. Breaking; refused unless policy allows breaking changes. |
 
 Idempotency misuse (same actor and key, different request identity) is a
 provider error and is never receipted: the original receipt remains the
 only live record for that key, so the chain keeps its one-receipt-per-key
-invariant.
+invariant. A refusal that happens before evaluation (authority excess,
+parse, gate, evaluation, budget) has no redacted candidate identity; its
+request hash covers the request metadata and an explicit `unvalidated`
+marker, never the source or envelope bytes (a hash of low-entropy material
+would be an oracle). Two different malformed candidates under one key
+therefore replay the same refusal, and the key is burned: a later valid
+candidate must use a new key.
 
 ## Rollback re-validation
 

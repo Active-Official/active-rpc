@@ -27,8 +27,9 @@ registers `live-config` with `config_status`, `config_propose`, and
 `config_rollback`; it enforces the exact argument shapes, the per-method
 `read_only`/path/redaction rules, and maps state-machine refusals to
 receipt maps. `Call` gains a kernel-derived `CallActor` (a
-domain-separated hash of the verified peer fingerprint plus the capability
-id as correlation; local calls use a reserved marker). Client helpers
+domain-separated hash of the **verified** peer fingerprint plus a
+domain-separated correlation token for the capability id; local calls use a
+reserved marker). Client helpers
 `config_status`, `propose_config`, and `rollback_config` mint their own
 method descriptor, carry the envelope bytes as the propose payload, and
 decode the exact response maps. Provider refusals keep the transport class
@@ -36,6 +37,21 @@ decode the exact response maps. Provider refusals keep the transport class
 read-only/path/redaction refusals, exact shapes, no-actor remote
 mutations, forged sender claims, re-minted replay, canned-transport client
 round trips, and a six-exchange TCP loopback run.
+
+Review rework (Token Harbor DeepSeek, relay 8 phase F): candidates are
+evaluated strictly (a schema/blob/closed-table violation is a receipted
+rejection); a complete final frame with a bad hash is chain corruption,
+not a torn tail, and is never deleted; undecodable records open degraded;
+the record encoder and decoder share the code-count ceiling; the chain
+binds the payload result hash, candidate hash, schema form hash, and
+rollback target; a rollback whose value matches but whose schema form
+differs mints instead of reporting no-op; `FileJournal` has a 1 GiB byte
+ceiling with a non-degrading `live/journal-full`; the stable actor uses
+only a **verified** fingerprint; the correlation field is an opaque hash
+of the capability id; sender claims are capped at 256 bytes; degraded
+services refuse before evaluating; status publishes atomically; torn-tail
+bytes and the first break are host-facing; and the new decoders have fuzz
+targets.
 
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,

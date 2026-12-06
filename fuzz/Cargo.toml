@@ -157,3 +157,16 @@ path = "fuzz_targets/fuzz_identity_binding.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_live_config_record"
+path = "fuzz_targets/fuzz_live_config_record.rs"
+test = false
+doc = false
+bench = false
+
+# The fuzz workspace is separate, so the root's development patch does not
+# reach it. Resolve the same local sibling trees the library uses.
+[patch.crates-io]
+active-core = { path = "../../../SOLID/active-core" }
+active-infinity = { path = "../../Active-Infinity" }

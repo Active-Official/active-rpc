@@ -551,6 +551,10 @@ pub const LOCAL_ACTOR: &str = "active-rpc/local";
 /// Domain separator for the stable actor derived from a peer fingerprint.
 pub(crate) const ACTOR_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/actor/v1\0";
 
+/// Domain separator for the opaque correlation token derived from a
+/// presented capability id. Receipts carry this token, never the raw id.
+pub(crate) const CORRELATION_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/correlation/v1\0";
+
 /// The caller identity the kernel derives for a dispatched call.
 ///
 /// `stable` survives capability re-mint and attenuation for the same verified
@@ -562,7 +566,7 @@ pub(crate) const ACTOR_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/actor/v1\0"
 pub struct CallActor {
     /// Stable identity; `None` when a remote caller presented no identity.
     pub stable: Option<String>,
-    /// Per-capability correlation id (the capability id in hex).
+    /// Per-capability correlation id (an opaque hash of the capability id).
     pub correlation: String,
 }
 

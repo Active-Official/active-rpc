@@ -11396,7 +11396,16 @@ fn derived_call_actor(
     from_peer: bool,
     cap: CapId,
 ) -> crate::value::CallActor {
-    let stable = match crate::identity::presented_fingerprint(peer) {
+    // Only a certificate chain the transport verified may name an actor.
+    // `presented_fingerprint` also admits an unverified certificate claim,
+    // which any caller can mint from public bytes; using it here would let a
+    // peer choose its own stable actor, idempotency scope, and receipt
+    // attribution. Loopback is policy-admitted but unverified, so it has no
+    // stable actor either; a local/in-process call uses the marker below.
+    let fingerprint = peer
+        .filter(|identity| identity.is_verified())
+        .map(|identity| identity.fingerprint());
+    let stable = match fingerprint {
         Some(fingerprint) => {
             let mut hasher = blake3::Hasher::new();
             hasher.update(crate::value::ACTOR_HASH_DOMAIN);
@@ -11406,7 +11415,10 @@ fn derived_call_actor(
         None if from_peer => None,
         None => Some(crate::value::LOCAL_ACTOR.to_string()),
     };
-    let correlation = cap.0.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(crate::value::CORRELATION_HASH_DOMAIN);
+    hasher.update(&cap.0);
+    let correlation = hasher.finalize().to_hex().to_string();
     crate::value::CallActor {
         stable,
         correlation,
@@ -12280,7 +12292,7 @@ mod restore_recheck_tests {
     fn dispatch_derives_a_stable_actor_from_the_verified_fingerprint() {
         let local = derived_call_actor(None, false, CapId([1; 16]));
         assert_eq!(local.stable.as_deref(), Some(crate::value::LOCAL_ACTOR));
-        assert_eq!(local.correlation.len(), 32);
+        assert_eq!(local.correlation.len(), 64);
         let remote = derived_call_actor(None, true, CapId([1; 16]));
         assert_eq!(remote.stable, None);
 
@@ -12293,5 +12305,18 @@ mod restore_recheck_tests {
         assert_ne!(first.stable, other_peer.stable);
         assert_eq!(first.stable.as_ref().map(String::len), Some(64));
         assert_ne!(first.correlation, same_peer.correlation);
+
+        // An unverified certificate claim and a loopback identity are
+        // admissible by some policies but never name a stable actor.
+        let claimed = PeerIdentity::from_certificate(b"cert-claim");
+        assert_eq!(
+            derived_call_actor(Some(&claimed), true, CapId([1; 16])).stable,
+            None
+        );
+        let loopback = PeerIdentity::loopback();
+        assert_eq!(
+            derived_call_actor(Some(&loopback), true, CapId([1; 16])).stable,
+            None
+        );
     }
 }

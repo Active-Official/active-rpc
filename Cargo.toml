@@ -189,11 +189,12 @@ path = "tests/observability_tests.rs"
 
 # RELAY-7: development-only resolution override. The document adapter needs
 # the local active-core tree (envelope gate, gas model, effects, secret.rs)
-# and the local active-infinity tree, which are not in the published 1.4.0 /
-# 2.4.2 releases. This is not a version bump and not a publish; it is removed
-# at the 2.0.0/3.0.0 release alignment. Paths are relative so the same
-# manifest works on the coder's machine and in CI, which checks both sibling
-# trees out at the matching relative paths.
+# and the live-config API (convert::schema_extract, compat C048/C049) that
+# are not in the published 1.4.0 release, plus the local active-infinity
+# tree, which is not in the published 2.4.2 release. This is not a version
+# bump and not a publish; it is removed at the next release alignment.
+# Paths are relative so the same manifest works on the coder's machine and
+# in CI, which checks both sibling trees out at the matching relative paths.
 [patch.crates-io]
 active-core = { path = "../../SOLID/active-core" }
 active-infinity = { path = "../Active-Infinity" }
