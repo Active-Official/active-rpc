@@ -3963,6 +3963,37 @@ impl Agent {
         Ok(CapHandle::new(Rc::clone(&self.control), id))
     }
 
+    /// The wire view of a capability this kernel minted.
+    ///
+    /// A caller that builds a transport envelope itself (RELAY-7's document
+    /// adapter) needs the descriptor the kernel would send: id, methods,
+    /// budget, read-only/redaction flags, and path scope. The descriptor
+    /// grants nothing on the peer; the registry remains the authority.
+    pub fn descriptor(&self, cap: &CapHandle) -> Result<crate::wire::CapDescriptor> {
+        let mut kernel = self.cell.borrow_mut();
+        refresh_clock(&mut kernel);
+        let record = kernel
+            .caps
+            .get(&cap.id())
+            .ok_or(Error::UnknownCapability(cap_token(cap.id())))?;
+        // A descriptor is permission to put this capability on the wire, so
+        // liveness is re-checked at issue time, not only at dispatch:
+        // revoked, expired, or clock-mode-mismatched capabilities get no
+        // descriptor at all.
+        if record.revoked {
+            return Err(Error::Revoked(cap_token(cap.id())));
+        }
+        if let Some(expires_at) = record.expires_at {
+            if record.wall_clock != kernel.wall_clock || kernel.now_ms >= expires_at {
+                return Err(Error::Revoked(cap_token(cap.id())));
+            }
+        }
+        Ok(crate::wire::CapDescriptor::from_attrs(
+            record.id,
+            &record.attrs,
+        ))
+    }
+
     /// Introduce an existing capability to an admitted peer.
     ///
     /// Binds the capability to that peer's authenticated fingerprint and returns

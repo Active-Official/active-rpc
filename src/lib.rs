@@ -52,6 +52,7 @@ pub mod budget;
 pub mod bulk;
 pub mod cap;
 pub mod channel;
+pub mod document;
 pub mod domain;
 pub mod error;
 pub mod identity;

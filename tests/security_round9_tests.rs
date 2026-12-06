@@ -77,9 +77,8 @@ fn both_egress_gates_classify_a_module_the_same_way() {
         encode_with(
             &plain_module(),
             EncodeOpts {
-                write_hash: true,
                 mark_canonical: false,
-                streamed: false,
+                drop_unreachable: false,
             },
         )
         .expect("encode"),

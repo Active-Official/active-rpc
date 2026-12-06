@@ -75,15 +75,7 @@ fn a_secret_free_image_keeps_its_bytes_under_redaction() {
     let root = module.push(Inode::Str("plain".to_string()));
     module.set_root(Some(root));
     module.set_provenance(Some(provenance()));
-    let streamed = encode_with(
-        &module,
-        EncodeOpts {
-            write_hash: true,
-            mark_canonical: true,
-            streamed: true,
-        },
-    )
-    .expect("encode");
+    let streamed = encode_with(&module, EncodeOpts::default()).expect("encode");
     check_module_payload(&streamed).expect("a streamed canonical image is accepted");
     assert_eq!(
         redact_value(Value::Module(streamed.clone())),
@@ -103,9 +95,8 @@ fn a_non_canonical_image_is_refused_by_the_egress() {
     let non_canonical = encode_with(
         &module,
         EncodeOpts {
-            write_hash: true,
             mark_canonical: false,
-            streamed: false,
+            drop_unreachable: false,
         },
     )
     .expect("encode");

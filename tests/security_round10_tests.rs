@@ -185,15 +185,7 @@ fn a_streamed_secret_free_image_keeps_its_address() {
     let mut module = InfinityModule::new();
     let root = module.push(Inode::Str("plain".to_string()));
     module.set_root(Some(root));
-    let streamed = encode_with(
-        &module,
-        EncodeOpts {
-            write_hash: true,
-            mark_canonical: true,
-            streamed: true,
-        },
-    )
-    .expect("encode");
+    let streamed = encode_with(&module, EncodeOpts::default()).expect("encode");
     let expected = active_infinity::content_hash(&streamed).expect("hash");
 
     let mut provider = ModuleProvider::new();

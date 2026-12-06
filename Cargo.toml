@@ -2,7 +2,7 @@
 name = "active-rpc"
 version = "2.3.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["Active Language Team"]
 license = "MIT OR Apache-2.0"
 description = "Active RPC — capability-based, promise-pipelined, multi-lane RPC for Active Infinity payloads and multi-agent systems"
@@ -55,6 +55,8 @@ active-rpc-process-tree = { path = "process-tree", version = "0.1.0" }
 active-rpc-dir-sync = { path = "dir-sync", version = "0.1.0" }
 thiserror = "1.0"
 blake3 = "1.5"
+zeroize = "1"
+indexmap = "2"
 getrandom = "0.3"
 # `preserve_order` is what the durable record's canonical text depends on: the
 # writer emits its fields in a fixed order and the parser re-renders that exact
@@ -184,3 +186,15 @@ path = "tests/bulk_tests.rs"
 [[test]]
 name = "observability_tests"
 path = "tests/observability_tests.rs"
+
+# RELAY-7: development-only resolution override. The document adapter needs
+# the local active-core tree (envelope gate, gas model, effects, secret.rs)
+# and the local active-infinity tree, which are not in the published 1.4.0 /
+# 2.4.2 releases. This is not a version bump and not a publish; it is removed
+# at the 2.0.0/3.0.0 release alignment. Paths are relative so the same
+# manifest works on the coder's machine and in CI, which checks both sibling
+# trees out at the matching relative paths.
+[patch.crates-io]
+active-core = { path = "../../SOLID/active-core" }
+active-infinity = { path = "../Active-Infinity" }
+

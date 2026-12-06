@@ -598,9 +598,8 @@ fn a_send_refuses_a_non_canonical_module() {
         encode_with(
             &plain_module(),
             EncodeOpts {
-                write_hash: true,
                 mark_canonical: false,
-                streamed: false,
+                drop_unreachable: false,
             },
         )
         .expect("encode"),

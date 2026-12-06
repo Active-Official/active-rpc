@@ -376,6 +376,26 @@ impl ModuleProvider {
         let started = std::time::Instant::now();
         match call.method.as_str() {
             "evaluate" => {
+                // RELAY-7: the document call reuses the evaluate method with
+                // the sentinel as its only argument. It carries the canonical
+                // envelope bytes in the payload, so it must not be parsed as a
+                // module path.
+                let document_call = matches!(
+                    call.args.as_slice(),
+                    [crate::value::Arg::Value(crate::value::Value::Text(text))]
+                        if text == crate::document::DOCUMENT_ENVELOPE_ARG
+                );
+                if document_call {
+                    let mut provider = ModuleProvider::new();
+                    let mut request =
+                        crate::wire::Envelope::request(0, "evaluate", call.args.clone());
+                    request.payload = call.payload.clone();
+                    let result =
+                        crate::document::receive_document(&request, &mut provider, &call.budget)?;
+                    let value = crate::document::to_response_value(&result)?;
+                    check_wall_budget(started, call)?;
+                    return Ok(Response::Value(value));
+                }
                 check_node_budget(slot, call)?;
                 let budget = call.budget.to_active_budget();
                 let (value, _diagnostics) = match Self::path_arg(call) {
@@ -2067,7 +2087,7 @@ fn tainted_nodes(module: &InfinityModule) -> BTreeSet<NodeId> {
 /// and anything else is a payload fault (round 39, L-2; round 40, R-07-5).
 fn evaluator_fault(error: &active_infinity::Error) -> Error {
     match error {
-        active_infinity::Error::Evaluation(code) if code.starts_with("active/X00") => {
+        active_infinity::Error::Evaluation { code, .. } if code.starts_with("active/X00") => {
             // The engine reports its ceilings as evaluation codes (X001 nodes
             // .. X006 value size); a caller branches on them and must not be
             // told this is a domain fault (round 19, #1).
@@ -2086,7 +2106,7 @@ fn evaluator_fault(error: &active_infinity::Error) -> Error {
             };
             Error::BudgetExceeded(kind)
         }
-        active_infinity::Error::Evaluation(code) => Error::Domain(code),
+        active_infinity::Error::Evaluation { code, .. } => Error::Domain(code),
         // A resource ceiling the evaluator hit is this provider's budget
         // refusal, not a payload fault: a caller branches on the two
         // differently (round 16, #1).
@@ -2231,7 +2251,9 @@ fn mark_secret_texts(
                 .iter()
                 .any(|(key, _)| placeholders.contains(key.as_str())) =>
         {
-            CoreValue::Secret(active_infinity::interop::SECRET_MARKER.to_string())
+            CoreValue::Secret(zeroize::Zeroizing::new(
+                active_infinity::interop::SECRET_MARKER.to_string(),
+            ))
         }
         CoreValue::Table(entries) => CoreValue::Table(
             entries
@@ -2239,13 +2261,15 @@ fn mark_secret_texts(
                 .map(|(key, value)| (key, mark_secret_texts(value, placeholders)))
                 .collect(),
         ),
-        CoreValue::String(text) if placeholders.contains(text.as_str()) => {
-            CoreValue::Secret(active_infinity::interop::SECRET_MARKER.to_string())
-        }
+        CoreValue::String(text) if placeholders.contains(text.as_str()) => CoreValue::Secret(
+            zeroize::Zeroizing::new(active_infinity::interop::SECRET_MARKER.to_string()),
+        ),
         // A unit is text too: one that matches a placeholder means the value's
         // shape came from a secret, as with a table key (round 13, L1).
         CoreValue::Quantity(_, unit) if placeholders.iter().any(|text| *text == unit.suffix()) => {
-            CoreValue::Secret(active_infinity::interop::SECRET_MARKER.to_string())
+            CoreValue::Secret(zeroize::Zeroizing::new(
+                active_infinity::interop::SECRET_MARKER.to_string(),
+            ))
         }
         CoreValue::Array(items) => CoreValue::Array(
             items
@@ -2540,13 +2564,21 @@ mod evaluator_fault_tests {
 
     #[test]
     fn the_evaluator_ceiling_classes_keep_their_caller_branch() {
-        let nodes = evaluator_fault(&active_infinity::Error::Evaluation("active/X001 nodes"));
+        let nodes = evaluator_fault(&active_infinity::Error::Evaluation {
+            code: "active/X001 nodes",
+            line: 0,
+            column: 0,
+            message: String::new(),
+        });
         assert_eq!(nodes.code(), "rpc/budget-exceeded");
         assert!(nodes.to_string().contains("nodes"), "{nodes}");
 
-        let array = evaluator_fault(&active_infinity::Error::Evaluation(
-            "active/X004 array length",
-        ));
+        let array = evaluator_fault(&active_infinity::Error::Evaluation {
+            code: "active/X004 array length",
+            line: 0,
+            column: 0,
+            message: String::new(),
+        });
         assert!(array.to_string().contains("array_len"), "{array}");
 
         let keys = evaluator_fault(&active_infinity::Error::Limit {
@@ -2583,7 +2615,12 @@ mod evaluator_fault_tests {
 
     #[test]
     fn an_evaluator_diagnostic_and_a_framing_fault_stay_distinct() {
-        let diagnostic = evaluator_fault(&active_infinity::Error::Evaluation("active/T001"));
+        let diagnostic = evaluator_fault(&active_infinity::Error::Evaluation {
+            code: "active/T001",
+            line: 0,
+            column: 0,
+            message: String::new(),
+        });
         assert_eq!(diagnostic.code(), "rpc/domain", "{diagnostic}");
         let framing = evaluator_fault(&active_infinity::Error::Magic);
         assert_eq!(framing.code(), "rpc/payload", "{framing}");

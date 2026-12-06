@@ -166,6 +166,44 @@ fn scalar_value(value: &active_core::Value) -> Value {
         // that walk, and `Null` is the safe answer for it.
         ActiveValue::Array(_) | ActiveValue::Table(_) => Value::Null,
         ActiveValue::Secret(_) => Value::Secret,
+        // A blob is an identity, not content. The generic converter keeps the
+        // wire identity (hash/size/media type) so a caller can resolve it; a
+        // tainted blob collapses to the marker like a secret. A retained
+        // payload never crosses here (the RPC Value has no binary variant;
+        // documents travel as canonical Infinity bytes, not provider results).
+        ActiveValue::Blob {
+            hash,
+            size,
+            tainted,
+            media_type,
+            ..
+        } => {
+            if *tainted {
+                Value::Secret
+            } else {
+                let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+                Value::Map(
+                    [(
+                        "$active.blob".to_string(),
+                        Value::Map(
+                            [
+                                ("hash".to_string(), Value::Text(format!("blake3:{hex}"))),
+                                (
+                                    "size".to_string(),
+                                    Value::Int(i64::try_from(*size).unwrap_or(i64::MAX)),
+                                ),
+                                ("media_type".to_string(), Value::Text(media_type.clone())),
+                                ("tainted".to_string(), Value::Bool(false)),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        ),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+            }
+        }
     }
 }
 
