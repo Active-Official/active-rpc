@@ -4747,6 +4747,46 @@ mod tests {
     }
 
     #[test]
+    fn the_record_codec_never_writes_secret_or_tainted_blob_material() {
+        let value = Value::Table(indexmap::IndexMap::from([
+            (
+                "pw".to_string(),
+                Value::Secret(zeroize::Zeroizing::new("hunter2".to_string())),
+            ),
+            (
+                "blob".to_string(),
+                Value::Blob {
+                    hash: [7u8; 32],
+                    size: 7,
+                    tainted: true,
+                    media_type: "text/plain".to_string(),
+                    payload: Some(b"hunter2".to_vec()),
+                },
+            ),
+            ("plain".to_string(), Value::Int(1)),
+        ]));
+        let payload = SnapshotPayload {
+            result_hash: "sha256:canary".to_string(),
+            value,
+            tainted: true,
+            schema_version: None,
+            schema_form: Vec::new(),
+            schema_hash: None,
+        };
+        let record = JournalRecord {
+            receipt: receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::Applied, 0),
+            snapshot: Some(payload),
+        };
+        let encoded = encode_record(&record).expect("encode");
+        let text = String::from_utf8_lossy(&encoded);
+        assert!(!text.contains("hunter2"), "{text}");
+        let decoded = decode_record(&encoded).expect("decode");
+        let rendered = format!("{:?}", decoded.snapshot.expect("snapshot").value);
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(rendered.contains("Secret(***)"), "{rendered}");
+    }
+
+    #[test]
     fn a_journal_byte_ceiling_refuses_without_degrading() {
         let path = temp_journal_path("ceiling");
         let journal = FileJournal::open(&path)
