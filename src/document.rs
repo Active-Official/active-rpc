@@ -994,6 +994,71 @@ mod tests {
     }
 
     #[test]
+    fn send_document_round_trips_over_a_loopback_transport() {
+        use std::collections::VecDeque;
+
+        struct Loopback {
+            provider: crate::domain::ModuleProvider,
+            queued: VecDeque<wire::Envelope>,
+        }
+        impl crate::transport::Transport for Loopback {
+            fn name(&self) -> &'static str {
+                "loopback-document"
+            }
+            fn send(&mut self, envelope: &wire::Envelope) -> Result<(), crate::error::Error> {
+                let budget = crate::budget::Budget::default();
+                let result = receive_document(envelope, &mut self.provider, &budget)?;
+                let value = to_response_value(&result)?;
+                self.queued
+                    .push_back(wire::Envelope::response(envelope.request_id, value));
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Option<wire::Envelope>, crate::error::Error> {
+                Ok(self.queued.pop_front())
+            }
+        }
+
+        let agent = crate::kernel::Agent::with_secret([0x46; 32]);
+        let mut provider = crate::domain::ModuleProvider::new();
+        let mut target = InfinityModule::new();
+        let root = target.push(Inode::Str("evaluate-target".to_string()));
+        target.set_root(Some(root));
+        let object = provider.install(target).expect("install");
+        let provider_id = agent.register(Box::new(provider)).expect("register");
+        let cap = agent
+            .mint(
+                provider_id,
+                object,
+                crate::cap::CapAttrs::new(&["evaluate"]),
+            )
+            .expect("cap");
+        let lane = agent
+            .create_lane("document", crate::budget::Budget::default())
+            .expect("lane");
+        let request = DocumentEnvelope {
+            version: "2.0.0".into(),
+            profile: "strict".into(),
+            capabilities: Some(vec!["evaluate".into()]),
+            tainted: false,
+            payload: CoreValue::String("port = 8080\n".into()),
+            budget: None,
+            diagnostics: Vec::new(),
+            repair: None,
+            receipt: None,
+            sender: None,
+            result: None,
+        };
+        let mut transport = Loopback {
+            provider: crate::domain::ModuleProvider::new(),
+            queued: VecDeque::new(),
+        };
+        let result = send_document(&agent, lane, &cap, &request, &mut transport).expect("send");
+        let receipt = result.receipt.as_ref().expect("receipt");
+        assert_eq!(receipt.outcome, ReceiptOutcome::Clean);
+        assert!(matches!(result.payload, CoreValue::Table(_)));
+    }
+
+    #[test]
     fn a_revoked_capability_gets_no_descriptor() {
         let agent = crate::kernel::Agent::with_secret([0x44; 32]);
         let mut module = InfinityModule::new();
