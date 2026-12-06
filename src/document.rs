@@ -93,6 +93,15 @@ pub fn from_response_value(value: &Value) -> Result<DocumentEnvelope, Error> {
         .map_err(|_| Error::Payload("invalid document envelope".into()))
 }
 
+/// Canonical Infinity bytes for a bare Active value (live-config snapshot
+/// payloads need the same canonical form for their hash).
+pub fn value_to_canonical_bytes(value: &CoreValue) -> Result<Vec<u8>, Error> {
+    let mut module = InfinityModule::new();
+    let root = push_value(value, &mut module, 0)?;
+    module.set_root(Some(root));
+    active_infinity::encode(&module).map_err(|_| Error::Payload("invalid document envelope".into()))
+}
+
 /// Push one Active value as an Infinity node tree.
 fn push_value(
     value: &CoreValue,

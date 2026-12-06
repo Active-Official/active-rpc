@@ -59,6 +59,7 @@ pub mod identity;
 pub mod intro;
 pub mod kernel;
 pub mod lane;
+pub mod live_config;
 pub mod observability;
 pub mod persistence;
 pub mod promise;
