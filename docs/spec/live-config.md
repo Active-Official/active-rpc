@@ -32,6 +32,37 @@ the receipt. A journal append/fsync error is ambiguous and fail-stop:
 nothing publishes, the service enters degraded state, and no further
 append is attempted until recovery verifies the chain.
 
+## Journal
+
+`FileJournal` is the durable journal: one append-only file, one framed
+record per receipt.
+
+- Frame: `ARLC` magic, format version (u16), record length (u32), record
+  bytes, and a 32-byte BLAKE3 integrity hash over the domain, header, and
+  record. A record is capped at 96 MiB before allocation or write.
+- Every append seeks to the end, writes one frame, fsyncs the file, and
+  asks the platform to flush the parent directory. The service holds the
+  exclusive single-writer lock for its lifetime; a second opener refuses
+  (`File::try_lock`).
+- Open refuses a symlink or reparse point, a non-regular file, a unix file
+  with group/other permission bits, and a unix parent directory that is
+  world-writable. New unix files are created with mode 0600. The file
+  identity is pinned at open and rechecked before every append, so a
+  swapped path is detected rather than written through.
+- Recovery walks frames from the start, verifies every integrity hash and
+  the receipt chain, and truncates only a partial final record (the record
+  was never published). A complete final record is kept. A frame
+  integrity failure with bytes after it, an invalid header, or an
+  undecodable record is chain corruption; mutations are refused. Torn-tail
+  repair reports the truncated byte count.
+- The journal carries redacted snapshot payloads only: the canonical
+  redacted value plus the schema-only extraction. Source text, comments,
+  and secret literals never reach the file. A refused secret-bearing
+  candidate leaves only its code receipt.
+
+`MemoryJournal` remains for tests and for explicitly non-durable use; its
+constructor name carries that truth.
+
 ## Receipt chain
 
 `verify_chain` recomputes every receipt hash and link, checks generation

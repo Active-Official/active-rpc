@@ -102,6 +102,22 @@ pub fn value_to_canonical_bytes(value: &CoreValue) -> Result<Vec<u8>, Error> {
     active_infinity::encode(&module).map_err(|_| Error::Payload("invalid document envelope".into()))
 }
 
+/// Decode canonical Infinity bytes back into a bare Active value. Used by
+/// the live-config journal, whose snapshot payloads reuse this encoding.
+pub fn value_from_canonical_bytes(bytes: &[u8]) -> Result<CoreValue, Error> {
+    if bytes.is_empty() || bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(Error::Payload("invalid document envelope".into()));
+    }
+    active_infinity::validate_canonical(bytes, active_infinity::Limits::default())
+        .map_err(|_| Error::Payload("invalid document envelope".into()))?;
+    let module = active_infinity::decode(bytes)
+        .map_err(|_| Error::Payload("invalid document envelope".into()))?;
+    let root = module
+        .root()
+        .ok_or(Error::Payload("invalid document envelope".into()))?;
+    pull_value(&module, root, 0)
+}
+
 /// Push one Active value as an Infinity node tree.
 fn push_value(
     value: &CoreValue,

@@ -10,8 +10,17 @@ stable-actor idempotency, mints a new generation on rollback, and fails
 stop on an ambiguous journal append. New refusal codes
 `live/expectation-conflict`, `live/pruned-target`, `live/unknown-target`,
 and `live/policy-denied`; compatibility gains `C048` (schema appeared) and
-`C049` (schema removed, breaking). The provider/wire surface, file journal,
-and recovery fault injection land in later phases.
+`C049` (schema removed, breaking).
+
+L-P59 file journal (relay 8 phase D): `FileJournal` writes framed,
+domain-hashed receipts with fsync and parent-directory flush, takes an
+exclusive single-writer lock, refuses symlink/reparse/FIFO/device paths and
+loose unix modes, pins the file identity before every append, recovers by
+truncating only a torn final record, and keeps a complete final record.
+Tests cover restart replay, schema retention across restart, rollback
+across restart, torn-tail repair, mid-chain corruption refusal, second
+opener refusal, symlink/mode refusal, swapped-path detection, and the
+journal canary. The provider/wire surface lands in phase E/F.
 
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,

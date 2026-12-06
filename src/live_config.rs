@@ -1924,6 +1924,585 @@ pub enum LiveError {
     },
 }
 
+/// The largest single journal record accepted. A record carries the redacted
+/// value (32 MiB ceiling) plus the schema form (32 MiB ceiling); the frame
+/// checks this before allocating or writing.
+pub const MAX_JOURNAL_RECORD_BYTES: usize = 96 * 1024 * 1024;
+
+/// Frame magic: `ARLC` (Active RPC live config).
+const FRAME_MAGIC: &[u8; 4] = b"ARLC";
+/// Frame format version. A bump is a format change.
+const FRAME_VERSION: u16 = 1;
+/// Magic + version + record length.
+const FRAME_HEADER_BYTES: usize = 4 + 2 + 4;
+/// The trailing frame integrity hash width.
+const FRAME_HASH_BYTES: usize = 32;
+/// Domain separator for the per-frame integrity hash.
+const FRAME_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/frame/v1\0";
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// A durable journal: one append-only file, one frame per receipt.
+///
+/// The file is opened with a symlink/reparse refusal, a regular-file check,
+/// an owner-only mode on unix, and an exclusive single-writer lock held for
+/// the service lifetime. The file identity is pinned at open and re-checked
+/// before every append, so a swapped path is detected rather than written
+/// through. Every append writes one framed record and fsyncs the file and its
+/// parent directory before returning.
+#[derive(Debug)]
+pub struct FileJournal {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    identity: Option<(u64, u64)>,
+}
+
+impl FileJournal {
+    /// Open or create the journal at `path` and take its single-writer lock.
+    ///
+    /// A second opener of the same path refuses while the first handle lives.
+    pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, LiveError> {
+        let path = path.into();
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        if !parent.is_dir() {
+            return Err(LiveError::Journal);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(parent).map_err(|_| LiveError::Journal)?;
+            if meta.permissions().mode() & 0o002 != 0 {
+                return Err(LiveError::Journal);
+            }
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(LiveError::Journal);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(LiveError::Journal),
+        }
+        let existed = path.exists();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(&path).map_err(|_| LiveError::Journal)?;
+        let meta = file.metadata().map_err(|_| LiveError::Journal)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(LiveError::Journal);
+            }
+        }
+        if !meta.file_type().is_file() {
+            return Err(LiveError::Journal);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(LiveError::Journal);
+            }
+        }
+        file.try_lock().map_err(|_| LiveError::Journal)?;
+        let identity = journal_file_identity(&file);
+        if !existed {
+            let _ = active_rpc_dir_sync::sync_parent_dir(&path);
+        }
+        Ok(Self {
+            path,
+            file,
+            identity,
+        })
+    }
+
+    /// The journal path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn check_identity(&self) -> Result<(), LiveError> {
+        let current = journal_path_identity(&self.path);
+        match (self.identity, current) {
+            (Some(pinned), Some(current)) if pinned != current => Err(LiveError::Journal),
+            (Some(_), None) => Err(LiveError::Journal),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl LiveJournal for FileJournal {
+    fn append_receipt(&mut self, record: &JournalRecord) -> Result<(), LiveError> {
+        self.check_identity()?;
+        let body = encode_record(record)?;
+        if body.len() > MAX_JOURNAL_RECORD_BYTES {
+            return Err(LiveError::Journal);
+        }
+        let mut header = [0u8; FRAME_HEADER_BYTES];
+        header[..4].copy_from_slice(FRAME_MAGIC);
+        header[4..6].copy_from_slice(&FRAME_VERSION.to_le_bytes());
+        header[6..10].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(FRAME_HASH_DOMAIN);
+        hasher.update(&header);
+        hasher.update(&body);
+        let hash = hasher.finalize();
+        use std::io::{Seek, SeekFrom, Write};
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(|_| LiveError::Journal)?;
+        self.file
+            .write_all(&header)
+            .and_then(|_| self.file.write_all(&body))
+            .and_then(|_| self.file.write_all(hash.as_bytes()))
+            .map_err(|_| LiveError::Journal)?;
+        self.file.sync_all().map_err(|_| LiveError::Journal)?;
+        let _ = active_rpc_dir_sync::sync_parent_dir(&self.path);
+        Ok(())
+    }
+
+    fn recover(&mut self) -> Result<RecoveredState, LiveError> {
+        use std::io::{Seek, SeekFrom};
+        let total = self.file.metadata().map_err(|_| LiveError::Journal)?.len();
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| LiveError::Journal)?;
+        let mut records = Vec::new();
+        let mut offset = 0u64;
+        let mut torn_at: Option<u64> = None;
+        loop {
+            let mut header = [0u8; FRAME_HEADER_BYTES];
+            let read = read_up_to(&mut self.file, &mut header)?;
+            if read == 0 {
+                break;
+            }
+            if read < FRAME_HEADER_BYTES {
+                torn_at = Some(offset);
+                break;
+            }
+            if &header[..4] != FRAME_MAGIC
+                || u16::from_le_bytes([header[4], header[5]]) != FRAME_VERSION
+            {
+                return Err(LiveError::ChainBroken {
+                    sequence: records.len() as u64 + 1,
+                    reason: "frame header is invalid",
+                });
+            }
+            let length = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
+            if length > MAX_JOURNAL_RECORD_BYTES {
+                return Err(LiveError::ChainBroken {
+                    sequence: records.len() as u64 + 1,
+                    reason: "frame length exceeds the record ceiling",
+                });
+            }
+            let mut body = vec![0u8; length];
+            if read_up_to(&mut self.file, &mut body)? < length {
+                torn_at = Some(offset);
+                break;
+            }
+            let mut hash = [0u8; FRAME_HASH_BYTES];
+            if read_up_to(&mut self.file, &mut hash)? < FRAME_HASH_BYTES {
+                torn_at = Some(offset);
+                break;
+            }
+            let frame_end =
+                offset + FRAME_HEADER_BYTES as u64 + length as u64 + FRAME_HASH_BYTES as u64;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(FRAME_HASH_DOMAIN);
+            hasher.update(&header);
+            hasher.update(&body);
+            if hasher.finalize().as_bytes() != &hash {
+                if frame_end >= total {
+                    torn_at = Some(offset);
+                    break;
+                }
+                return Err(LiveError::ChainBroken {
+                    sequence: records.len() as u64 + 1,
+                    reason: "frame integrity hash mismatch",
+                });
+            }
+            records.push(decode_record(&body)?);
+            offset = frame_end;
+        }
+        let truncated_bytes = match torn_at {
+            Some(at) => {
+                if false {
+                    return Err(LiveError::Journal);
+                }
+                self.file.set_len(at).map_err(|_| LiveError::Journal)?;
+                self.file.sync_all().map_err(|_| LiveError::Journal)?;
+                let _ = active_rpc_dir_sync::sync_parent_dir(&self.path);
+                total - at
+            }
+            None => 0,
+        };
+        verify_chain(&records)?;
+        Ok(RecoveredState {
+            current: republish(&records),
+            records,
+            truncated_bytes,
+        })
+    }
+}
+
+/// Read until `buffer` is full or the file ends; returns the byte count. An
+/// I/O error is fail-stop: it never masquerades as a torn tail.
+fn read_up_to(file: &mut std::fs::File, buffer: &mut [u8]) -> Result<usize, LiveError> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(_) => return Err(LiveError::Journal),
+        }
+    }
+    Ok(filled)
+}
+
+#[cfg(unix)]
+fn journal_file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn journal_path_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn journal_file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    active_rpc_file_identity::file_identity(file)
+}
+
+#[cfg(windows)]
+fn journal_path_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    let file = std::fs::File::open(path).ok()?;
+    active_rpc_file_identity::file_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn journal_file_identity(_file: &std::fs::File) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn journal_path_identity(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn encode_record(record: &JournalRecord) -> Result<Vec<u8>, LiveError> {
+    let mut writer = RecordWriter::new();
+    let receipt = &record.receipt;
+    writer.u64(receipt.sequence);
+    writer.text(&receipt.prev_receipt_hash);
+    writer.text(&receipt.receipt_hash);
+    writer.u8(match receipt.outcome {
+        LiveOutcome::Applied => 0,
+        LiveOutcome::Rejected => 1,
+        LiveOutcome::RolledBack => 2,
+        LiveOutcome::NoOp => 3,
+    });
+    writer.u8(match receipt.operation {
+        LiveOperation::Propose => 0,
+        LiveOperation::Rollback => 1,
+    });
+    writer.u64(receipt.generation_before);
+    writer.u64(receipt.generation_after);
+    writer.optional_text(receipt.result_hash_before.as_deref());
+    writer.optional_text(receipt.result_hash_after.as_deref());
+    writer.optional_text(receipt.candidate_hash.as_deref());
+    writer.optional_u64(receipt.target_generation);
+    writer.u32(u32::try_from(receipt.codes.len()).map_err(|_| LiveError::Journal)?);
+    for code in &receipt.codes {
+        writer.text(code);
+    }
+    writer.text(&receipt.actor.stable);
+    writer.text(&receipt.actor.correlation);
+    writer.optional_text(receipt.sender_claim.as_deref());
+    writer.text(&receipt.idempotency_key);
+    writer.text(&receipt.request_hash);
+    writer.u64(receipt.at_ms);
+    writer.u8(reason_tag(receipt.reason));
+    match &record.snapshot {
+        Some(payload) => {
+            writer.u8(1);
+            let value = crate::document::value_to_canonical_bytes(&payload.value)
+                .map_err(|_| LiveError::Journal)?;
+            writer.bytes(&value);
+            writer.u8(u8::from(payload.tainted));
+            writer.optional_text(payload.schema_version.as_deref());
+            writer.bytes(&payload.schema_form);
+            writer.optional_text(payload.schema_hash.as_deref());
+        }
+        None => writer.u8(0),
+    }
+    Ok(writer.finish())
+}
+
+fn decode_record(bytes: &[u8]) -> Result<JournalRecord, LiveError> {
+    let mut reader = RecordReader::new(bytes);
+    let sequence = reader.u64()?;
+    let prev_receipt_hash = reader.text()?;
+    let receipt_hash = reader.text()?;
+    let outcome = match reader.u8()? {
+        0 => LiveOutcome::Applied,
+        1 => LiveOutcome::Rejected,
+        2 => LiveOutcome::RolledBack,
+        3 => LiveOutcome::NoOp,
+        _ => return Err(LiveError::Journal),
+    };
+    let operation = match reader.u8()? {
+        0 => LiveOperation::Propose,
+        1 => LiveOperation::Rollback,
+        _ => return Err(LiveError::Journal),
+    };
+    let generation_before = reader.u64()?;
+    let generation_after = reader.u64()?;
+    let result_hash_before = reader.optional_text()?;
+    let result_hash_after = reader.optional_text()?;
+    let candidate_hash = reader.optional_text()?;
+    let target_generation = reader.optional_u64()?;
+    let code_count = reader.count()?;
+    let mut codes = Vec::with_capacity(code_count);
+    for _ in 0..code_count {
+        codes.push(reader.text()?);
+    }
+    let stable = reader.text()?;
+    let correlation = reader.text()?;
+    let sender_claim = reader.optional_text()?;
+    let idempotency_key = reader.text()?;
+    let request_hash = reader.text()?;
+    let at_ms = reader.u64()?;
+    let reason = reason_from_tag(reader.u8()?).ok_or(LiveError::Journal)?;
+    let receipt = LiveReceipt {
+        sequence,
+        prev_receipt_hash,
+        receipt_hash,
+        outcome,
+        operation,
+        generation_before,
+        generation_after,
+        result_hash_before,
+        result_hash_after,
+        candidate_hash,
+        target_generation,
+        codes,
+        actor: ActorId {
+            stable,
+            correlation,
+        },
+        sender_claim,
+        idempotency_key,
+        request_hash,
+        at_ms,
+        reason,
+    };
+    let snapshot = match reader.u8()? {
+        0 => None,
+        1 => {
+            let value = reader.bytes()?;
+            let value = crate::document::value_from_canonical_bytes(value)
+                .map_err(|_| LiveError::Journal)?;
+            let tainted = reader.u8()? != 0;
+            let schema_version = reader.optional_text()?;
+            let schema_form = reader.bytes()?.to_vec();
+            let schema_hash = reader.optional_text()?;
+            Some(SnapshotPayload {
+                value,
+                tainted,
+                schema_version,
+                schema_form,
+                schema_hash,
+            })
+        }
+        _ => return Err(LiveError::Journal),
+    };
+    if !reader.is_empty() {
+        return Err(LiveError::Journal);
+    }
+    Ok(JournalRecord { receipt, snapshot })
+}
+
+fn reason_tag(reason: ReasonCode) -> u8 {
+    match reason {
+        ReasonCode::InitialInstall => 0,
+        ReasonCode::PlannedChange => 1,
+        ReasonCode::EmergencyChange => 2,
+        ReasonCode::RollbackToKnownGood => 3,
+        ReasonCode::RollbackAfterIncident => 4,
+        ReasonCode::TestOrDrill => 5,
+        ReasonCode::Unspecified => 6,
+    }
+}
+
+fn reason_from_tag(tag: u8) -> Option<ReasonCode> {
+    Some(match tag {
+        0 => ReasonCode::InitialInstall,
+        1 => ReasonCode::PlannedChange,
+        2 => ReasonCode::EmergencyChange,
+        3 => ReasonCode::RollbackToKnownGood,
+        4 => ReasonCode::RollbackAfterIncident,
+        5 => ReasonCode::TestOrDrill,
+        6 => ReasonCode::Unspecified,
+        _ => return None,
+    })
+}
+
+struct RecordWriter {
+    bytes: Vec<u8>,
+}
+
+impl RecordWriter {
+    fn new() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.bytes.push(value);
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn text(&mut self, text: &str) {
+        self.u32(text.len() as u32);
+        self.bytes.extend_from_slice(text.as_bytes());
+    }
+
+    fn bytes(&mut self, value: &[u8]) {
+        self.u32(value.len() as u32);
+        self.bytes.extend_from_slice(value);
+    }
+
+    fn optional_text(&mut self, value: Option<&str>) {
+        match value {
+            Some(text) => {
+                self.u8(1);
+                self.text(text);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn optional_u64(&mut self, value: Option<u64>) {
+        match value {
+            Some(number) => {
+                self.u8(1);
+                self.u64(number);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+struct RecordReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> RecordReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.position == self.bytes.len()
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], LiveError> {
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or(LiveError::Journal)?;
+        let slice = self
+            .bytes
+            .get(self.position..end)
+            .ok_or(LiveError::Journal)?;
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, LiveError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, LiveError> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().map_err(|_| LiveError::Journal)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn u64(&mut self) -> Result<u64, LiveError> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| LiveError::Journal)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn text(&mut self) -> Result<String, LiveError> {
+        let length = self.u32()? as usize;
+        let bytes = self.take(length)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| LiveError::Journal)
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], LiveError> {
+        let length = self.u32()? as usize;
+        self.take(length)
+    }
+
+    fn count(&mut self) -> Result<usize, LiveError> {
+        let count = self.u32()? as usize;
+        if count > self.bytes.len().saturating_sub(self.position) {
+            return Err(LiveError::Journal);
+        }
+        Ok(count)
+    }
+
+    fn optional_text(&mut self) -> Result<Option<String>, LiveError> {
+        Ok(match self.u8()? {
+            0 => None,
+            1 => Some(self.text()?),
+            _ => return Err(LiveError::Journal),
+        })
+    }
+
+    fn optional_u64(&mut self) -> Result<Option<u64>, LiveError> {
+        Ok(match self.u8()? {
+            0 => None,
+            1 => Some(self.u64()?),
+            _ => return Err(LiveError::Journal),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1985,6 +2564,26 @@ mod tests {
 
     fn budget() -> crate::budget::Budget {
         crate::budget::Budget::default()
+    }
+
+    fn temp_journal_path(tag: &str) -> std::path::PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("active-live-journal-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+                .expect("private temp dir");
+        }
+        base.join("journal")
+    }
+
+    fn drop_dir(path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 
     fn receipt(
@@ -2800,5 +3399,298 @@ mod tests {
             config.propose(&actor(), &propose("port = 8080\n", 0, "k2"), &budget()),
             Err(LiveError::Degraded)
         );
+    }
+
+    #[test]
+    fn a_file_journal_survives_restart_and_replays_idempotently() {
+        let path = temp_journal_path("restart");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        let first = config
+            .propose(
+                &actor(),
+                &propose(
+                    "schema = { version = \"1.0.0\", port = Int }\nport = 8080\n",
+                    0,
+                    "k1",
+                ),
+                &budget(),
+            )
+            .expect("apply");
+        assert_eq!(first.outcome, LiveOutcome::Applied);
+        drop(config);
+
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        let config = LiveConfig::open(journal).expect("reopen service");
+        assert_eq!(config.status().generation, 1);
+        assert_eq!(config.status().schema_version, Some("1.0.0".into()));
+        let replay = config
+            .propose(
+                &actor(),
+                &propose(
+                    "schema = { version = \"1.0.0\", port = Int }\nport = 8080\n",
+                    0,
+                    "k1",
+                ),
+                &budget(),
+            )
+            .expect("replay");
+        assert_eq!(replay.receipt_hash, first.receipt_hash);
+        assert_eq!(config.receipt_count(), 1);
+        let refused = config
+            .propose(
+                &actor(),
+                &propose(
+                    "schema = { version = \"1.1.0\", port = String }\nport = \"8080\"\n",
+                    1,
+                    "k2",
+                ),
+                &budget(),
+            )
+            .expect("receipt");
+        assert_eq!(refused.outcome, LiveOutcome::Rejected);
+        assert!(refused.codes.iter().any(|code| code == "C042"));
+        drop(config);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_torn_final_record_is_truncated_and_the_chain_is_kept() {
+        let path = temp_journal_path("torn");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply");
+        drop(config);
+        let length = std::fs::metadata(&path).expect("metadata").len();
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open")
+            .write_all(&[0u8; 5])
+            .expect("partial frame");
+
+        let mut journal = FileJournal::open(&path).expect("reopen journal");
+        let recovered = journal.recover().expect("recover");
+        assert_eq!(
+            recovered.truncated_bytes,
+            5,
+            "records={} len={length}",
+            recovered.records.len()
+        );
+        assert_eq!(recovered.records.len(), 1);
+        assert_eq!(std::fs::metadata(&path).expect("metadata").len(), length);
+        drop(journal);
+
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        let config = LiveConfig::open(journal).expect("reopen service");
+        assert_eq!(config.status().generation, 1);
+        assert_eq!(config.receipt_count(), 1);
+        drop(config);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_final_frame_hash_mismatch_is_confined_to_the_tail() {
+        let path = temp_journal_path("tail-hash");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply");
+        drop(config);
+        let length = std::fs::metadata(&path).expect("metadata").len();
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.seek(SeekFrom::Start(length - 1)).expect("seek");
+        file.write_all(&[0xFF]).expect("damage hash");
+        drop(file);
+
+        let mut journal = FileJournal::open(&path).expect("reopen journal");
+        let recovered = journal.recover().expect("recover");
+        assert_eq!(recovered.records.len(), 0);
+        assert_eq!(recovered.truncated_bytes, length);
+        drop(journal);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn mid_chain_frame_corruption_is_refused() {
+        let path = temp_journal_path("corrupt");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("first");
+        config
+            .propose(&actor(), &propose("port = 9090\n", 1, "k2"), &budget())
+            .expect("second");
+        drop(config);
+
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.seek(SeekFrom::Start(FRAME_HEADER_BYTES as u64 + 1))
+            .expect("seek");
+        let mut byte = [0u8; 1];
+        {
+            use std::io::Read;
+            file.read_exact(&mut byte).expect("read byte");
+        }
+        file.seek(SeekFrom::Start(FRAME_HEADER_BYTES as u64 + 1))
+            .expect("seek");
+        file.write_all(&[byte[0] ^ 0xFF]).expect("flip");
+        drop(file);
+
+        let mut journal = FileJournal::open(&path).expect("reopen journal");
+        assert!(matches!(
+            journal.recover(),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+        drop(journal);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_second_opener_is_refused_until_the_first_releases() {
+        let path = temp_journal_path("exclusive");
+        let first = FileJournal::open(&path).expect("first opener");
+        assert!(matches!(FileJournal::open(&path), Err(LiveError::Journal)));
+        drop(first);
+        let second = FileJournal::open(&path).expect("second opener");
+        drop(second);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_directory_journal_path_is_refused() {
+        let path = temp_journal_path("directory");
+        std::fs::create_dir_all(&path).expect("directory");
+        assert!(matches!(FileJournal::open(&path), Err(LiveError::Journal)));
+        drop_dir(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_journal_path_is_refused() {
+        use std::os::unix::fs::symlink;
+        let path = temp_journal_path("symlink");
+        let target = path.with_extension("target");
+        std::fs::write(&target, b"").expect("target");
+        symlink(&target, &path).expect("symlink");
+        assert!(matches!(FileJournal::open(&path), Err(LiveError::Journal)));
+        drop_dir(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_mode_journal_is_refused_and_a_new_one_is_owner_only() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = temp_journal_path("mode");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&path)
+            .expect("create loose");
+        assert!(matches!(FileJournal::open(&path), Err(LiveError::Journal)));
+        std::fs::remove_file(&path).expect("remove");
+        let journal = FileJournal::open(&path).expect("create strict");
+        drop(journal);
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop_dir(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_journal_path_is_detected_before_append() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = temp_journal_path("swap");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        let moved = path.with_extension("moved");
+        std::fs::rename(&path, &moved).expect("rename");
+        let mode = std::fs::metadata(&moved)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode & 0o777)
+            .open(&path)
+            .expect("replacement");
+        assert_eq!(
+            config.propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget()),
+            Err(LiveError::Journal)
+        );
+        assert!(config.is_degraded());
+        drop(config);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_refused_secret_candidate_leaves_no_material_in_journal_bytes() {
+        let path = temp_journal_path("canary");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        let source = "let pw = secret(\"hunter2\")\n# CANARY-COMMENT\n[out]\npass = pw\n";
+        let receipt = config
+            .propose(&actor(), &propose(source, 0, "k1"), &budget())
+            .expect("receipt");
+        assert_eq!(receipt.outcome, LiveOutcome::Rejected);
+        assert!(receipt.codes.contains(&"E049".to_string()));
+        drop(config);
+        let bytes = std::fs::read(&path).expect("read journal");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("CANARY-COMMENT"), "{text}");
+        assert!(!text.contains("secret("), "{text}");
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_rollback_works_across_a_file_restart() {
+        let path = temp_journal_path("rollback");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("first");
+        config
+            .propose(&actor(), &propose("port = 9090\n", 1, "k2"), &budget())
+            .expect("second");
+        drop(config);
+
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        let config = LiveConfig::open(journal).expect("reopen service");
+        let rolled = config
+            .rollback(&actor(), &rollback(2, None, "r1"))
+            .expect("rollback");
+        assert_eq!(rolled.outcome, LiveOutcome::RolledBack);
+        assert_eq!(rolled.generation_after, 3);
+        assert_eq!(rolled.target_generation, Some(1));
+        drop(config);
+
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        let config = LiveConfig::open(journal).expect("reopen service");
+        assert_eq!(config.status().generation, 3);
+        assert_eq!(config.receipt_count(), 3);
+        drop(config);
+        drop_dir(&path);
     }
 }
