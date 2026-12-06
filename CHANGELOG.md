@@ -2,6 +2,17 @@
 
 ## Unreleased - 2.3.0
 
+L-P59 live config, core state machine (relay 8 phase C): `live_config`
+now validates and commits propose/rollback generations, journals
+hash-chained receipts, verifies the chain, retains redacted snapshots and
+their schema-only forms, enforces compare-and-swap expectations and
+stable-actor idempotency, mints a new generation on rollback, and fails
+stop on an ambiguous journal append. New refusal codes
+`live/expectation-conflict`, `live/pruned-target`, `live/unknown-target`,
+and `live/policy-denied`; compatibility gains `C048` (schema appeared) and
+`C049` (schema removed, breaking). The provider/wire surface, file journal,
+and recovery fault injection land in later phases.
+
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,
 `Event::IntroSkipped`, `Value::memory_bytes`, `Channel::capacity`,

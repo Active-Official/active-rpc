@@ -19,6 +19,15 @@
 //! degraded state, and no further append is attempted until recovery
 //! re-establishes the true chain head.
 //!
+//! # Locking
+//!
+//! Readers clone the current `Arc` behind a short read lock and are never
+//! blocked by validation, policy, journal append, or fsync. Validation runs
+//! with no lock held. The writer lock serialises mutation; the journal
+//! append happens while it is held, and the pointer swaps only after the
+//! append returns. Expectation, idempotency, and predecessor identity are
+//! rechecked inside the writer lock.
+//!
 //! # What a receipt never contains
 //!
 //! Config values (outside the journal-only redacted snapshot payload),
@@ -33,7 +42,8 @@
 //! consensus, secret provisioning, receipt-history reads, and pruning are
 //! explicitly out of scope (see the relay design §14).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use active_core::Value;
 
@@ -41,10 +51,29 @@ use active_core::Value;
 const RECEIPT_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/receipt/v1\0";
 /// Domain separator for the retained snapshot payload hash.
 const SNAPSHOT_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/snapshot/v1\0";
+/// Domain separator for the field-defined request identity.
+const REQUEST_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/request/v1\0";
 
 /// The chain's genesis link: an all-zero digest of the hash width.
 pub const GENESIS_RECEIPT_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Retained generations: snapshots and their schema forms. Receipts are
+/// retained forever. The minimum is two; changing the default is a policy
+/// decision, not a wire change.
+pub const DEFAULT_RETENTION: usize = 8;
+
+/// The idempotency-key ceiling, in bytes.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+/// Stable live-config refusal code: the compare-and-swap expectation failed.
+pub const CODE_EXPECTATION_CONFLICT: &str = "live/expectation-conflict";
+/// Stable live-config refusal code: the rollback target is not retained.
+pub const CODE_PRUNED_TARGET: &str = "live/pruned-target";
+/// Stable live-config refusal code: the rollback target never existed.
+pub const CODE_UNKNOWN_TARGET: &str = "live/unknown-target";
+/// Stable live-config refusal code: host policy refused the candidate.
+pub const CODE_POLICY_DENIED: &str = "live/policy-denied";
 
 /// A stable authenticated actor.
 ///
@@ -200,6 +229,59 @@ pub struct ConfigSnapshot {
     pub rolled_back_from: Option<u64>,
 }
 
+/// The redacted candidate a host policy inspects. Never secret material.
+pub struct CandidateView<'a> {
+    /// The redacted evaluated value.
+    pub value: &'a Value,
+    /// `bound_content_hash` of the redacted value.
+    pub result_hash: &'a str,
+    /// The declared schema version, if any.
+    pub schema_version: Option<&'a str>,
+    /// The retained schema form's identity, if any.
+    pub schema_hash: Option<&'a str>,
+    /// Whether the value carries taint.
+    pub tainted: bool,
+    /// Stable codes produced so far (evaluation diagnostics and
+    /// compatibility findings), sorted and deduplicated.
+    pub codes: &'a [String],
+}
+
+/// A propose request. The envelope carries the candidate source.
+#[derive(Debug, Clone)]
+pub struct ProposeRequest {
+    /// The generation the caller expects to replace.
+    pub expected_generation: u64,
+    /// The result hash the caller expects, when it pins content.
+    pub expected_result_hash: Option<String>,
+    /// Caller key, scoped to the stable actor.
+    pub idempotency_key: String,
+    /// Caller-supplied time claim; ordering authority is sequence.
+    pub at_ms: u64,
+    /// The closed reason code.
+    pub reason: ReasonCode,
+    /// Re-apply identical content as a new generation.
+    pub force: bool,
+    /// Canonical `DocumentEnvelope` bytes.
+    pub envelope_bytes: Vec<u8>,
+}
+
+/// A rollback request.
+#[derive(Debug, Clone)]
+pub struct RollbackRequest {
+    /// The generation the caller expects to replace.
+    pub expected_generation: u64,
+    /// The result hash the caller expects, when it pins content.
+    pub expected_result_hash: Option<String>,
+    /// An explicit target generation; `None` chooses the previous distinct.
+    pub target_generation: Option<u64>,
+    /// Caller key, scoped to the stable actor.
+    pub idempotency_key: String,
+    /// Caller-supplied time claim; ordering authority is sequence.
+    pub at_ms: u64,
+    /// The closed reason code.
+    pub reason: ReasonCode,
+}
+
 /// One journal record: the receipt, plus the retained snapshot for
 /// applied/rolled-back generations.
 #[derive(Debug, Clone)]
@@ -269,8 +351,16 @@ pub struct LiveReceipt {
 
 impl LiveReceipt {
     /// The receipt hash over the field-defined, length-prefixed encoding.
-    /// The stored `receipt_hash` is not an input.
+    /// The stored `receipt_hash` is not an input. A journal record binds its
+    /// snapshot payload hash; this form is for the payload-free view.
     pub fn computed_hash(&self) -> String {
+        self.computed_hash_with_snapshot_hash(None)
+    }
+
+    /// The receipt hash with the journal record's snapshot payload hash (or
+    /// its absent marker) appended after the receipt fields. The record's
+    /// stored `receipt_hash` is this value.
+    pub fn computed_hash_with_snapshot_hash(&self, snapshot_hash: Option<&str>) -> String {
         let mut hasher = FieldHasher::new(RECEIPT_HASH_DOMAIN);
         hasher.u64(self.sequence);
         hasher.text(&self.prev_receipt_hash);
@@ -293,6 +383,7 @@ impl LiveReceipt {
         hasher.text(&self.request_hash);
         hasher.u64(self.at_ms);
         hasher.text(self.reason.as_str());
+        hasher.optional_text(snapshot_hash);
         hasher.finish()
     }
 }
@@ -369,69 +460,1081 @@ impl LiveJournal for MemoryJournal {
     }
 }
 
+/// The host policy hook. It sees redacted values only, runs synchronously
+/// outside the writer lock, and must not call back into the service.
+pub trait LivePolicy {
+    /// Check host invariants on a redacted candidate. `Err` carries stable
+    /// refusal codes.
+    fn check_candidate(
+        &self,
+        current: Option<&ConfigSnapshot>,
+        candidate: &CandidateView<'_>,
+    ) -> Result<(), Vec<String>>;
+    /// Whether this actor may install a breaking schema change.
+    fn allow_breaking(&self, actor: &ActorId) -> bool {
+        let _ = actor;
+        false
+    }
+    /// Whether this actor may roll back past host invariants.
+    fn allow_emergency_rollback(&self, actor: &ActorId) -> bool {
+        let _ = actor;
+        false
+    }
+}
+
+/// The default policy: evaluation/compat/budget-clean candidates pass;
+/// breaking changes and emergency rollbacks are denied.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultPolicy;
+
+impl LivePolicy for DefaultPolicy {
+    fn check_candidate(
+        &self,
+        current: Option<&ConfigSnapshot>,
+        candidate: &CandidateView<'_>,
+    ) -> Result<(), Vec<String>> {
+        let _ = (current, candidate);
+        Ok(())
+    }
+}
+
+/// The current state, as status exposes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveStatus {
+    /// The current generation; 0 before the first install.
+    pub generation: u64,
+    /// The current result hash, if any.
+    pub result_hash: Option<String>,
+    /// The current schema version, if any.
+    pub schema_version: Option<String>,
+    /// The current schema form identity, if any.
+    pub schema_hash: Option<String>,
+    /// Whether the current value carries taint.
+    pub tainted: bool,
+    /// The chain head hash; the genesis constant when empty.
+    pub chain_head_hash: String,
+    /// The number of receipts in the chain.
+    pub receipt_count: u64,
+    /// Whether mutations are refused until recovery verifies the chain.
+    pub degraded: bool,
+}
+
 /// The service state machine over a journal.
-#[derive(Debug)]
 pub struct LiveConfig<J: LiveJournal> {
-    current: Option<Arc<ConfigSnapshot>>,
-    history: Vec<Arc<ConfigSnapshot>>,
-    journal: J,
+    current: RwLock<Option<std::sync::Arc<ConfigSnapshot>>>,
+    meta: Mutex<Meta>,
+    writer: Mutex<()>,
+    journal: Mutex<J>,
+    policy: std::sync::Arc<dyn LivePolicy + Send + Sync>,
+    retention: usize,
+}
+
+struct Meta {
+    history: Vec<std::sync::Arc<ConfigSnapshot>>,
+    forms: HashMap<u64, Vec<u8>>,
     chain_head: String,
     receipt_count: u64,
     degraded: bool,
+    idempotency: HashMap<(String, String), (String, LiveReceipt)>,
+}
+
+impl<J: LiveJournal> std::fmt::Debug for LiveConfig<J> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let meta = self.meta.lock();
+        match meta {
+            Ok(meta) => f
+                .debug_struct("LiveConfig")
+                .field("receipt_count", &meta.receipt_count)
+                .field("chain_head", &meta.chain_head)
+                .field("degraded", &meta.degraded)
+                .field("retention", &self.retention)
+                .finish(),
+            Err(_) => f
+                .debug_struct("LiveConfig")
+                .field("receipt_count", &"<poisoned>")
+                .finish(),
+        }
+    }
 }
 
 impl<J: LiveJournal> LiveConfig<J> {
-    /// Open over a journal after verifying its chain. A broken chain leaves
-    /// the service degraded; it never truncates history.
-    pub fn open(mut journal: J) -> Result<Self, LiveError> {
+    /// Open over a journal after verifying its chain, with the default
+    /// policy and retention. A broken chain refuses to open; the caller
+    /// reports the first break.
+    pub fn open(journal: J) -> Result<Self, LiveError> {
+        Self::with_policy(journal, std::sync::Arc::new(DefaultPolicy))
+    }
+
+    /// Open over a journal with a host policy and default retention.
+    pub fn with_policy(
+        journal: J,
+        policy: std::sync::Arc<dyn LivePolicy + Send + Sync>,
+    ) -> Result<Self, LiveError> {
+        Self::with_options(journal, policy, DEFAULT_RETENTION)
+    }
+
+    /// Open over a journal with a host policy and a retention window. The
+    /// window is clamped to at least two generations.
+    pub fn with_options(
+        mut journal: J,
+        policy: std::sync::Arc<dyn LivePolicy + Send + Sync>,
+        retention: usize,
+    ) -> Result<Self, LiveError> {
+        let retention = retention.max(2);
         let recovered = journal.recover()?;
+        let mut history: Vec<std::sync::Arc<ConfigSnapshot>> = Vec::new();
+        let mut forms = HashMap::new();
+        let mut idempotency = HashMap::new();
+        for record in &recovered.records {
+            if record.receipt.outcome.mints_generation() {
+                if let Some(snapshot) = snapshot_from_record(record) {
+                    if let Some(payload) = &record.snapshot {
+                        if snapshot.schema_hash.is_some() {
+                            forms.insert(snapshot.generation, payload.schema_form.clone());
+                        }
+                    }
+                    history.push(std::sync::Arc::new(snapshot));
+                }
+            }
+            idempotency.insert(
+                (
+                    record.receipt.actor.stable.clone(),
+                    record.receipt.idempotency_key.clone(),
+                ),
+                (record.receipt.request_hash.clone(), record.receipt.clone()),
+            );
+        }
+        prune(&mut history, &mut forms, retention);
         let chain_head = recovered
             .records
             .last()
             .map(|record| record.receipt.receipt_hash.clone())
             .unwrap_or_else(|| GENESIS_RECEIPT_HASH.to_string());
-        let history = snapshot_history(&recovered.records);
         Ok(Self {
-            current: recovered.current.map(Arc::new),
-            history,
-            journal,
-            chain_head,
-            receipt_count: recovered.records.len() as u64,
-            degraded: false,
+            current: RwLock::new(recovered.current.map(std::sync::Arc::new)),
+            meta: Mutex::new(Meta {
+                history,
+                forms,
+                chain_head,
+                receipt_count: recovered.records.len() as u64,
+                degraded: false,
+                idempotency,
+            }),
+            writer: Mutex::new(()),
+            journal: Mutex::new(journal),
+            policy,
+            retention,
         })
     }
 
     /// The current generation, if any. Readers clone the `Arc` and never
     /// observe a mixture.
-    pub fn current(&self) -> Option<Arc<ConfigSnapshot>> {
-        self.current.clone()
+    pub fn current(&self) -> Option<std::sync::Arc<ConfigSnapshot>> {
+        self.current.read().ok().and_then(|guard| guard.clone())
     }
 
-    /// The journal this service appends to.
-    pub fn journal(&self) -> &J {
-        &self.journal
+    /// The retained generation history, oldest first.
+    pub fn history(&self) -> Vec<std::sync::Arc<ConfigSnapshot>> {
+        self.meta
+            .lock()
+            .map(|meta| meta.history.clone())
+            .unwrap_or_default()
+    }
+
+    /// The current status view.
+    pub fn status(&self) -> LiveStatus {
+        let meta = self.meta.lock().ok();
+        let current = self.current();
+        let (chain_head_hash, receipt_count, degraded) = match meta {
+            Some(meta) => (meta.chain_head.clone(), meta.receipt_count, meta.degraded),
+            None => (GENESIS_RECEIPT_HASH.to_string(), 0, true),
+        };
+        match current {
+            Some(snapshot) => LiveStatus {
+                generation: snapshot.generation,
+                result_hash: Some(snapshot.result_hash.clone()),
+                schema_version: snapshot.schema_version.clone(),
+                schema_hash: snapshot.schema_hash.clone(),
+                tainted: snapshot.tainted,
+                chain_head_hash,
+                receipt_count,
+                degraded,
+            },
+            None => LiveStatus {
+                generation: 0,
+                result_hash: None,
+                schema_version: None,
+                schema_hash: None,
+                tainted: false,
+                chain_head_hash,
+                receipt_count,
+                degraded,
+            },
+        }
+    }
+
+    /// The journal this service appends to. Do not hold the guard across a
+    /// mutation: the writer needs the same lock to append.
+    pub fn journal(&self) -> MutexGuard<'_, J> {
+        self.journal
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Consume the service and return its journal, for reopening or tests.
+    pub fn into_journal(self) -> J {
+        self.journal
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// The current chain head (the genesis constant when empty).
-    pub fn chain_head(&self) -> &str {
-        &self.chain_head
+    pub fn chain_head(&self) -> String {
+        self.meta
+            .lock()
+            .map(|meta| meta.chain_head.clone())
+            .unwrap_or_else(|_| GENESIS_RECEIPT_HASH.to_string())
     }
 
     /// The number of receipts in the chain.
     pub fn receipt_count(&self) -> u64 {
-        self.receipt_count
+        self.meta
+            .lock()
+            .map(|meta| meta.receipt_count)
+            .unwrap_or_default()
     }
 
     /// Whether an ambiguous journal failure or chain break put the service
     /// into the fail-stop state where mutations are refused.
     pub fn is_degraded(&self) -> bool {
-        self.degraded
+        self.meta.lock().map(|meta| meta.degraded).unwrap_or(true)
     }
 
-    /// The retained generation history, oldest first.
-    pub fn history(&self) -> &[Arc<ConfigSnapshot>] {
-        &self.history
+    /// Validate and install a candidate generation.
+    ///
+    /// `Ok` returns a receipt whose outcome is `Applied`, `Rejected`, or
+    /// `NoOp`; a state-machine refusal is a receipt, not an error. `Err`
+    /// covers transport/shape/idempotency misuse, journal failure, degraded
+    /// state, and chain break — none of which is receipted.
+    pub fn propose(
+        &self,
+        actor: &ActorId,
+        request: &ProposeRequest,
+        budget: &crate::budget::Budget,
+    ) -> Result<LiveReceipt, LiveError> {
+        validate_key(&request.idempotency_key)?;
+        let envelope = crate::document::from_canonical_bytes(&request.envelope_bytes)
+            .map_err(|_| LiveError::Shape("envelope bytes"))?;
+        envelope
+            .validate()
+            .map_err(|_| LiveError::Shape("envelope shape"))?;
+        let sender_claim = envelope.sender.as_ref().map(|sender| sender.id.clone());
+        let unvalidated =
+            |codes: Vec<String>, candidate_hash: Option<String>, check_expectation: bool| Refusal {
+                actor,
+                operation: LiveOperation::Propose,
+                expected_generation: request.expected_generation,
+                expected_result_hash: request.expected_result_hash.as_deref(),
+                idempotency_key: &request.idempotency_key,
+                request_hash: unvalidated_request_hash(
+                    LiveOperation::Propose,
+                    request.expected_generation,
+                    request.expected_result_hash.as_deref(),
+                    request.force,
+                    None,
+                    request.reason,
+                ),
+                at_ms: request.at_ms,
+                reason: request.reason,
+                sender_claim: sender_claim.clone(),
+                codes,
+                candidate_hash,
+                check_expectation,
+            };
+
+        // §8.3: a live-config candidate declares exactly `evaluate`.
+        if !declares_only_evaluate(&envelope) {
+            return self.refuse(unvalidated(vec!["E049".to_string()], None, false));
+        }
+
+        let source = match &envelope.payload {
+            Value::String(source) => source.clone(),
+            _ => return Err(LiveError::Shape("envelope payload")),
+        };
+
+        let module = match active_core::parse(&source, "live-config") {
+            Ok(module) => module,
+            Err(diagnostics) => {
+                let codes = diagnostics.iter().map(|d| d.code.clone()).collect();
+                return self.refuse(unvalidated(codes, None, false));
+            }
+        };
+
+        // §8.3: held authorities are exactly `{evaluate}`, overriding the
+        // hermetic engine's all-authorities default.
+        let active_budget = budget.to_active_budget();
+        let mut engine = active_core::Engine::hermetic();
+        engine.budget = active_budget;
+        engine.capabilities = active_core::authority::CapabilitySet::parse_list(["evaluate"])
+            .expect("evaluate is a known capability");
+        engine.envelope_gate =
+            Some(active_core::envelope::EnvelopeGate::shipped().with_required_capabilities());
+        let profile = active_core::secret::SecretProfile::analyze(&module);
+        let (value, diagnostics) = match engine.evaluate(&module) {
+            Ok(evaluated) => evaluated,
+            Err(error) => {
+                return self.refuse(unvalidated(eval_codes(&error), None, false));
+            }
+        };
+        let payload_value = active_core::convert::redact_value(&profile, &value).into_value();
+        let tainted = active_core::envelope::payload_tainted(&payload_value);
+        let schema_version = active_core::envelope::document_schema_version(&module);
+        let schema_form =
+            match active_core::convert::schema_extract::extract_schema_form(&module, &profile) {
+                Ok(form) => form,
+                Err(_) => return Err(LiveError::Shape("schema extraction")),
+            };
+        let schema_hash = schema_form
+            .as_deref()
+            .map(active_core::convert::schema_extract::schema_form_hash);
+        let result_hash = active_core::envelope::bound_content_hash(
+            &payload_value,
+            schema_version.as_deref(),
+            None,
+            &active_budget,
+            module.mode,
+            Some("strict"),
+            tainted,
+        );
+        let payload = SnapshotPayload {
+            value: payload_value.clone(),
+            tainted,
+            schema_version: schema_version.clone(),
+            schema_form: schema_form.clone().unwrap_or_default(),
+            schema_hash: schema_hash.clone(),
+        };
+
+        let (current, current_form) = {
+            let meta = self.lock_meta();
+            let current = self.current();
+            let form = current.as_ref().and_then(|snapshot| {
+                snapshot
+                    .schema_hash
+                    .as_ref()
+                    .and_then(|_| meta.forms.get(&snapshot.generation).cloned())
+            });
+            if current
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.schema_hash.is_some() && form.is_none())
+            {
+                return Err(LiveError::Shape("retained schema form"));
+            }
+            (current, form)
+        };
+        let mut codes: Vec<String> = diagnostics.iter().map(|d| d.code.clone()).collect();
+        let (compat_codes, breaking) = compatibility(
+            current.as_deref(),
+            current_form.as_deref(),
+            schema_form.as_deref(),
+        )?;
+        codes.extend(compat_codes);
+        let mut normalized = normalize_codes(codes);
+        let validated_refusal = |codes: Vec<String>, candidate_hash: Option<String>| Refusal {
+            actor,
+            operation: LiveOperation::Propose,
+            expected_generation: request.expected_generation,
+            expected_result_hash: request.expected_result_hash.as_deref(),
+            idempotency_key: &request.idempotency_key,
+            request_hash: propose_request_hash(
+                request,
+                &result_hash,
+                schema_hash.as_deref(),
+                schema_version.as_deref(),
+                tainted,
+            ),
+            at_ms: request.at_ms,
+            reason: request.reason,
+            sender_claim: sender_claim.clone(),
+            codes,
+            candidate_hash,
+            check_expectation: true,
+        };
+        let view = CandidateView {
+            value: &payload.value,
+            result_hash: &result_hash,
+            schema_version: schema_version.as_deref(),
+            schema_hash: schema_hash.as_deref(),
+            tainted,
+            codes: &normalized,
+        };
+        if breaking && !self.policy.allow_breaking(actor) {
+            return self.refuse(validated_refusal(normalized, Some(result_hash.clone())));
+        }
+        if let Err(policy_codes) = self.policy.check_candidate(current.as_deref(), &view) {
+            normalized.extend(policy_codes);
+            let mut refused = normalize_codes(normalized);
+            if refused.is_empty() {
+                refused.push(CODE_POLICY_DENIED.to_string());
+            }
+            return self.refuse(validated_refusal(refused, Some(result_hash.clone())));
+        }
+
+        let request_hash = propose_request_hash(
+            request,
+            &result_hash,
+            schema_hash.as_deref(),
+            schema_version.as_deref(),
+            tainted,
+        );
+        let no_op = !request.force
+            && current_form.as_deref() == schema_form.as_deref()
+            && current
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.result_hash == result_hash);
+
+        self.commit_propose(
+            actor,
+            request,
+            ProposalCommit {
+                payload,
+                result_hash,
+                request_hash,
+                codes: normalized,
+                no_op,
+                sender_claim,
+            },
+        )
     }
+
+    /// Validate and install a prior generation as a new generation.
+    ///
+    /// Re-validation compares the current schema to the target (the
+    /// direction consumers experience) and runs host invariants against the
+    /// target value. Breaking rollback needs `allow_breaking`; an
+    /// invariant-violating rollback needs `allow_emergency_rollback`.
+    pub fn rollback(
+        &self,
+        actor: &ActorId,
+        request: &RollbackRequest,
+    ) -> Result<LiveReceipt, LiveError> {
+        validate_key(&request.idempotency_key)?;
+        let request_hash = rollback_request_hash(request);
+        let refuse_rollback =
+            |codes: Vec<String>, candidate_hash: Option<String>, check_expectation: bool| Refusal {
+                actor,
+                operation: LiveOperation::Rollback,
+                expected_generation: request.expected_generation,
+                expected_result_hash: request.expected_result_hash.as_deref(),
+                idempotency_key: &request.idempotency_key,
+                request_hash: request_hash.clone(),
+                at_ms: request.at_ms,
+                reason: request.reason,
+                sender_claim: None,
+                codes,
+                candidate_hash,
+                check_expectation,
+            };
+        let (current, history, forms) = {
+            let meta = self.lock_meta();
+            (self.current(), meta.history.clone(), meta.forms.clone())
+        };
+        let Some(current) = current else {
+            return self.refuse(refuse_rollback(
+                vec![CODE_UNKNOWN_TARGET.to_string()],
+                None,
+                true,
+            ));
+        };
+        let (target, target_form) = match resolve_target(
+            &history,
+            &forms,
+            current.generation,
+            request.target_generation,
+        ) {
+            Ok(target) => target,
+            Err(code) => {
+                return self.refuse(refuse_rollback(vec![code.to_string()], None, true));
+            }
+        };
+        let current_form = current
+            .schema_hash
+            .as_ref()
+            .and_then(|_| forms.get(&current.generation).cloned());
+        let (compat_codes, breaking) = compatibility(
+            Some(current.as_ref()),
+            current_form.as_deref(),
+            target_form.as_deref(),
+        )?;
+        let mut normalized = normalize_codes(compat_codes);
+        let view = CandidateView {
+            value: &target.value,
+            result_hash: &target.result_hash,
+            schema_version: target.schema_version.as_deref(),
+            schema_hash: target.schema_hash.as_deref(),
+            tainted: target.tainted,
+            codes: &normalized,
+        };
+        if breaking && !self.policy.allow_breaking(actor) {
+            return self.refuse(refuse_rollback(
+                normalized,
+                Some(target.result_hash.clone()),
+                true,
+            ));
+        }
+        if let Err(policy_codes) = self.policy.check_candidate(Some(current.as_ref()), &view) {
+            normalized.extend(policy_codes);
+            normalized = normalize_codes(normalized);
+            if !self.policy.allow_emergency_rollback(actor) {
+                let mut refused = normalized;
+                if refused.is_empty() {
+                    refused.push(CODE_POLICY_DENIED.to_string());
+                }
+                return self.refuse(refuse_rollback(
+                    refused,
+                    Some(target.result_hash.clone()),
+                    true,
+                ));
+            }
+        }
+        let no_op = target.result_hash == current.result_hash;
+        self.commit_rollback(
+            actor,
+            request,
+            request_hash,
+            target,
+            target_form,
+            normalized,
+            no_op,
+        )
+    }
+}
+
+/// Everything one refusal receipt needs. A struct keeps the call sites
+/// readable and the function signature lint-clean.
+struct Refusal<'a> {
+    actor: &'a ActorId,
+    operation: LiveOperation,
+    expected_generation: u64,
+    expected_result_hash: Option<&'a str>,
+    idempotency_key: &'a str,
+    request_hash: String,
+    at_ms: u64,
+    reason: ReasonCode,
+    sender_claim: Option<String>,
+    codes: Vec<String>,
+    candidate_hash: Option<String>,
+    check_expectation: bool,
+}
+
+/// The validated parts of a propose request, ready for the commit section.
+struct ProposalCommit {
+    payload: SnapshotPayload,
+    result_hash: String,
+    request_hash: String,
+    codes: Vec<String>,
+    no_op: bool,
+    sender_claim: Option<String>,
+}
+
+impl<J: LiveJournal> LiveConfig<J> {
+    fn lock_meta(&self) -> MutexGuard<'_, Meta> {
+        self.meta
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn lock_writer(&self) -> MutexGuard<'_, ()> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Journal a refusal receipt. `check_expectation` selects whether the
+    /// refusal happened before the commit section (authority/parse/eval:
+    /// expectation is not consulted) or after candidate validation
+    /// (compatibility/policy/target: an expectation mismatch is reported
+    /// as the conflict it is).
+    fn refuse(&self, refusal: Refusal<'_>) -> Result<LiveReceipt, LiveError> {
+        let Refusal {
+            actor,
+            operation,
+            expected_generation,
+            expected_result_hash,
+            idempotency_key,
+            request_hash,
+            at_ms,
+            reason,
+            sender_claim,
+            codes,
+            candidate_hash,
+            check_expectation,
+        } = refusal;
+        let _writer = self.lock_writer();
+        let (generation_before, result_hash_before, chain_head, sequence, conflict) = {
+            let meta = self.lock_meta();
+            if meta.degraded {
+                return Err(LiveError::Degraded);
+            }
+            if let Some((stored_hash, receipt)) = meta
+                .idempotency
+                .get(&(actor.stable.clone(), idempotency_key.to_string()))
+            {
+                if stored_hash == &request_hash {
+                    return Ok(receipt.clone());
+                }
+                return Err(LiveError::Misuse);
+            }
+            let current = self.current();
+            let generation = current.as_ref().map_or(0, |snapshot| snapshot.generation);
+            let result_hash = current
+                .as_ref()
+                .map(|snapshot| snapshot.result_hash.clone());
+            let conflict = check_expectation
+                && (generation != expected_generation
+                    || expected_result_hash
+                        .is_some_and(|expected| result_hash.as_deref() != Some(expected)));
+            (
+                generation,
+                result_hash,
+                meta.chain_head.clone(),
+                meta.receipt_count + 1,
+                conflict,
+            )
+        };
+        let (codes, candidate_hash) = if conflict {
+            (vec![CODE_EXPECTATION_CONFLICT.to_string()], None)
+        } else {
+            (normalize_codes(codes), candidate_hash)
+        };
+        let mut receipt = LiveReceipt {
+            sequence,
+            prev_receipt_hash: chain_head,
+            receipt_hash: String::new(),
+            outcome: LiveOutcome::Rejected,
+            operation,
+            generation_before,
+            generation_after: generation_before,
+            result_hash_before,
+            result_hash_after: None,
+            candidate_hash,
+            target_generation: None,
+            codes,
+            actor: actor.clone(),
+            sender_claim,
+            idempotency_key: idempotency_key.to_string(),
+            request_hash,
+            at_ms,
+            reason,
+        };
+        receipt.result_hash_after = receipt.result_hash_before.clone();
+        receipt.receipt_hash = receipt.computed_hash_with_snapshot_hash(None);
+        self.append_and_record(receipt, None)
+    }
+
+    fn commit_propose(
+        &self,
+        actor: &ActorId,
+        request: &ProposeRequest,
+        commit: ProposalCommit,
+    ) -> Result<LiveReceipt, LiveError> {
+        let ProposalCommit {
+            payload,
+            result_hash,
+            request_hash,
+            codes,
+            no_op,
+            sender_claim,
+        } = commit;
+        let _writer = self.lock_writer();
+        let (generation_before, result_hash_before, chain_head, sequence) = {
+            let meta = self.lock_meta();
+            if meta.degraded {
+                return Err(LiveError::Degraded);
+            }
+            if let Some((stored_hash, receipt)) = meta
+                .idempotency
+                .get(&(actor.stable.clone(), request.idempotency_key.clone()))
+            {
+                if stored_hash == &request_hash {
+                    return Ok(receipt.clone());
+                }
+                return Err(LiveError::Misuse);
+            }
+            let current = self.current();
+            let generation = current.as_ref().map_or(0, |snapshot| snapshot.generation);
+            let current_hash = current
+                .as_ref()
+                .map(|snapshot| snapshot.result_hash.clone());
+            if generation != request.expected_generation
+                || request
+                    .expected_result_hash
+                    .as_deref()
+                    .is_some_and(|expected| current_hash.as_deref() != Some(expected))
+            {
+                let mut receipt = rejection_receipt(Rejection {
+                    actor,
+                    operation: LiveOperation::Propose,
+                    sequence: meta.receipt_count + 1,
+                    chain_head: &meta.chain_head,
+                    generation,
+                    result_hash: current_hash,
+                    request_hash: &request_hash,
+                    idempotency_key: &request.idempotency_key,
+                    at_ms: request.at_ms,
+                    reason: request.reason,
+                    sender_claim,
+                    codes: vec![CODE_EXPECTATION_CONFLICT.to_string()],
+                    candidate_hash: None,
+                });
+                receipt.receipt_hash = receipt.computed_hash_with_snapshot_hash(None);
+                drop(meta);
+                return self.append_and_record(receipt, None);
+            }
+            let chain_head = meta.chain_head.clone();
+            let sequence = meta.receipt_count + 1;
+            (generation, current_hash, chain_head, sequence)
+        };
+        let outcome = if no_op {
+            LiveOutcome::NoOp
+        } else {
+            LiveOutcome::Applied
+        };
+        let generation_after = if no_op {
+            generation_before
+        } else {
+            generation_before + 1
+        };
+        let result_hash_after = if no_op {
+            result_hash_before.clone()
+        } else {
+            Some(result_hash.clone())
+        };
+        let snapshot = if no_op { None } else { Some(payload) };
+        let mut receipt = LiveReceipt {
+            sequence,
+            prev_receipt_hash: chain_head,
+            receipt_hash: String::new(),
+            outcome,
+            operation: LiveOperation::Propose,
+            generation_before,
+            generation_after,
+            result_hash_before,
+            result_hash_after,
+            candidate_hash: Some(result_hash),
+            target_generation: None,
+            codes,
+            actor: actor.clone(),
+            sender_claim,
+            idempotency_key: request.idempotency_key.clone(),
+            request_hash,
+            at_ms: request.at_ms,
+            reason: request.reason,
+        };
+        let snapshot_payload = snapshot
+            .as_ref()
+            .map(|payload| payload.computed_hash())
+            .transpose()?;
+        receipt.receipt_hash =
+            receipt.computed_hash_with_snapshot_hash(snapshot_payload.as_deref());
+        if let Some(payload) = snapshot {
+            let built = snapshot_from_payload(receipt.generation_after, payload, &receipt);
+            self.append_and_record_with_snapshot(receipt, Some(built.0), Some(built.1))
+        } else {
+            self.append_and_record(receipt, None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_rollback(
+        &self,
+        actor: &ActorId,
+        request: &RollbackRequest,
+        request_hash: String,
+        target: std::sync::Arc<ConfigSnapshot>,
+        target_form: Option<Vec<u8>>,
+        codes: Vec<String>,
+        no_op: bool,
+    ) -> Result<LiveReceipt, LiveError> {
+        let _writer = self.lock_writer();
+        let (generation_before, result_hash_before, chain_head, sequence) = {
+            let meta = self.lock_meta();
+            if meta.degraded {
+                return Err(LiveError::Degraded);
+            }
+            if let Some((stored_hash, receipt)) = meta
+                .idempotency
+                .get(&(actor.stable.clone(), request.idempotency_key.clone()))
+            {
+                if stored_hash == &request_hash {
+                    return Ok(receipt.clone());
+                }
+                return Err(LiveError::Misuse);
+            }
+            let current = self.current();
+            let generation = current.as_ref().map_or(0, |snapshot| snapshot.generation);
+            let result_hash = current
+                .as_ref()
+                .map(|snapshot| snapshot.result_hash.clone());
+            if generation != request.expected_generation
+                || request
+                    .expected_result_hash
+                    .as_deref()
+                    .is_some_and(|expected| result_hash.as_deref() != Some(expected))
+            {
+                let mut receipt = rejection_receipt(Rejection {
+                    actor,
+                    operation: LiveOperation::Rollback,
+                    sequence: meta.receipt_count + 1,
+                    chain_head: &meta.chain_head,
+                    generation,
+                    result_hash,
+                    request_hash: &request_hash,
+                    idempotency_key: &request.idempotency_key,
+                    at_ms: request.at_ms,
+                    reason: request.reason,
+                    sender_claim: None,
+                    codes: vec![CODE_EXPECTATION_CONFLICT.to_string()],
+                    candidate_hash: None,
+                });
+                receipt.receipt_hash = receipt.computed_hash_with_snapshot_hash(None);
+                drop(meta);
+                return self.append_and_record(receipt, None);
+            }
+            let target_still_retained = meta
+                .history
+                .iter()
+                .any(|snapshot| snapshot.generation == target.generation);
+            if !target_still_retained {
+                let earliest = meta
+                    .history
+                    .iter()
+                    .map(|snapshot| snapshot.generation)
+                    .min()
+                    .unwrap_or(0);
+                let code = if request
+                    .target_generation
+                    .is_some_and(|requested| requested < earliest)
+                {
+                    CODE_PRUNED_TARGET
+                } else {
+                    CODE_UNKNOWN_TARGET
+                };
+                let mut receipt = rejection_receipt(Rejection {
+                    actor,
+                    operation: LiveOperation::Rollback,
+                    sequence: meta.receipt_count + 1,
+                    chain_head: &meta.chain_head,
+                    generation,
+                    result_hash,
+                    request_hash: &request_hash,
+                    idempotency_key: &request.idempotency_key,
+                    at_ms: request.at_ms,
+                    reason: request.reason,
+                    sender_claim: None,
+                    codes: vec![code.to_string()],
+                    candidate_hash: None,
+                });
+                receipt.receipt_hash = receipt.computed_hash_with_snapshot_hash(None);
+                drop(meta);
+                return self.append_and_record(receipt, None);
+            }
+            let chain_head = meta.chain_head.clone();
+            let sequence = meta.receipt_count + 1;
+            (generation, result_hash, chain_head, sequence)
+        };
+        let outcome = if no_op {
+            LiveOutcome::NoOp
+        } else {
+            LiveOutcome::RolledBack
+        };
+        let generation_after = if no_op {
+            generation_before
+        } else {
+            generation_before + 1
+        };
+        let result_hash_after = if no_op {
+            result_hash_before.clone()
+        } else {
+            Some(target.result_hash.clone())
+        };
+        let payload = if no_op {
+            None
+        } else {
+            Some(SnapshotPayload {
+                value: target.value.clone(),
+                tainted: target.tainted,
+                schema_version: target.schema_version.clone(),
+                schema_form: target_form.unwrap_or_default(),
+                schema_hash: target.schema_hash.clone(),
+            })
+        };
+        let snapshot_hash = payload
+            .as_ref()
+            .map(|payload| payload.computed_hash())
+            .transpose()?;
+        let mut receipt = LiveReceipt {
+            sequence,
+            prev_receipt_hash: chain_head,
+            receipt_hash: String::new(),
+            outcome,
+            operation: LiveOperation::Rollback,
+            generation_before,
+            generation_after,
+            result_hash_before,
+            result_hash_after,
+            candidate_hash: Some(target.result_hash.clone()),
+            target_generation: Some(target.generation),
+            codes,
+            actor: actor.clone(),
+            sender_claim: None,
+            idempotency_key: request.idempotency_key.clone(),
+            request_hash,
+            at_ms: request.at_ms,
+            reason: request.reason,
+        };
+        receipt.receipt_hash = receipt.computed_hash_with_snapshot_hash(snapshot_hash.as_deref());
+        if let Some(payload) = payload {
+            let built = snapshot_from_payload(receipt.generation_after, payload, &receipt);
+            self.append_and_record_with_snapshot(receipt, Some(built.0), Some(built.1))
+        } else {
+            self.append_and_record(receipt, None)
+        }
+    }
+
+    fn append_and_record(
+        &self,
+        receipt: LiveReceipt,
+        snapshot: Option<SnapshotPayload>,
+    ) -> Result<LiveReceipt, LiveError> {
+        self.append_and_record_with_snapshot(receipt, snapshot, None)
+    }
+
+    fn append_and_record_with_snapshot(
+        &self,
+        receipt: LiveReceipt,
+        snapshot: Option<SnapshotPayload>,
+        built: Option<std::sync::Arc<ConfigSnapshot>>,
+    ) -> Result<LiveReceipt, LiveError> {
+        let record = JournalRecord {
+            receipt: receipt.clone(),
+            snapshot: snapshot.clone(),
+        };
+        if self
+            .journal
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .append_receipt(&record)
+            .is_err()
+        {
+            self.lock_meta().degraded = true;
+            return Err(LiveError::Journal);
+        }
+        {
+            let mut meta = self.lock_meta();
+            meta.chain_head = receipt.receipt_hash.clone();
+            meta.receipt_count = receipt.sequence;
+            meta.idempotency.insert(
+                (
+                    receipt.actor.stable.clone(),
+                    receipt.idempotency_key.clone(),
+                ),
+                (receipt.request_hash.clone(), receipt.clone()),
+            );
+            if let Some(built) = &built {
+                meta.history.push(built.clone());
+                if let Some(snapshot) = &snapshot {
+                    if snapshot.schema_hash.is_some() {
+                        meta.forms
+                            .insert(built.generation, snapshot.schema_form.clone());
+                    } else {
+                        meta.forms.remove(&built.generation);
+                    }
+                }
+                let Meta { history, forms, .. } = &mut *meta;
+                prune(history, forms, self.retention);
+            }
+        }
+        if let Some(built) = built {
+            if let Ok(mut current) = self.current.write() {
+                *current = Some(built);
+            }
+        }
+        Ok(receipt)
+    }
+}
+
+/// Everything a rejection receipt needs. A struct keeps the constructor
+/// readable and lint-clean.
+struct Rejection<'a> {
+    actor: &'a ActorId,
+    operation: LiveOperation,
+    sequence: u64,
+    chain_head: &'a str,
+    generation: u64,
+    result_hash: Option<String>,
+    request_hash: &'a str,
+    idempotency_key: &'a str,
+    at_ms: u64,
+    reason: ReasonCode,
+    sender_claim: Option<String>,
+    codes: Vec<String>,
+    candidate_hash: Option<String>,
+}
+
+fn rejection_receipt(rejection: Rejection<'_>) -> LiveReceipt {
+    let Rejection {
+        actor,
+        operation,
+        sequence,
+        chain_head,
+        generation,
+        result_hash,
+        request_hash,
+        idempotency_key,
+        at_ms,
+        reason,
+        sender_claim,
+        codes,
+        candidate_hash,
+    } = rejection;
+    LiveReceipt {
+        sequence,
+        prev_receipt_hash: chain_head.to_string(),
+        receipt_hash: String::new(),
+        outcome: LiveOutcome::Rejected,
+        operation,
+        generation_before: generation,
+        generation_after: generation,
+        result_hash_before: result_hash.clone(),
+        result_hash_after: result_hash,
+        candidate_hash,
+        target_generation: None,
+        codes: normalize_codes(codes),
+        actor: actor.clone(),
+        sender_claim,
+        idempotency_key: idempotency_key.to_string(),
+        request_hash: request_hash.to_string(),
+        at_ms,
+        reason,
+    }
+}
+
+fn snapshot_from_payload(
+    generation: u64,
+    payload: SnapshotPayload,
+    receipt: &LiveReceipt,
+) -> (SnapshotPayload, std::sync::Arc<ConfigSnapshot>) {
+    let snapshot = std::sync::Arc::new(ConfigSnapshot {
+        generation,
+        result_hash: receipt.result_hash_after.clone().unwrap_or_default(),
+        schema_version: payload.schema_version.clone(),
+        schema_hash: payload.schema_hash.clone(),
+        value: payload.value.clone(),
+        tainted: payload.tainted,
+        installed_by: receipt.receipt_hash.clone(),
+        rolled_back_from: receipt.target_generation,
+    });
+    (payload, snapshot)
 }
 
 /// The last applied/rolled-back generation, rebuilt from verified records.
@@ -440,34 +1543,12 @@ fn republish(records: &[JournalRecord]) -> Option<ConfigSnapshot> {
     for record in records {
         match record.receipt.outcome {
             LiveOutcome::Applied | LiveOutcome::RolledBack => {
-                let payload = record.snapshot.as_ref()?;
-                current = Some(ConfigSnapshot {
-                    generation: record.receipt.generation_after,
-                    result_hash: record.receipt.result_hash_after.clone().unwrap_or_default(),
-                    schema_version: payload.schema_version.clone(),
-                    schema_hash: payload.schema_hash.clone(),
-                    value: payload.value.clone(),
-                    tainted: payload.tainted,
-                    installed_by: record.receipt.receipt_hash.clone(),
-                    rolled_back_from: record.receipt.target_generation,
-                });
+                current = snapshot_from_record(record);
             }
             LiveOutcome::Rejected | LiveOutcome::NoOp => {}
         }
     }
     current
-}
-
-fn snapshot_history(records: &[JournalRecord]) -> Vec<Arc<ConfigSnapshot>> {
-    let mut history = Vec::new();
-    for record in records {
-        if record.receipt.outcome.mints_generation() {
-            if let Some(snapshot) = snapshot_from_record(record) {
-                history.push(Arc::new(snapshot));
-            }
-        }
-    }
-    history
 }
 
 fn snapshot_from_record(record: &JournalRecord) -> Option<ConfigSnapshot> {
@@ -504,7 +1585,16 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
         if receipt.prev_receipt_hash != previous_hash {
             return fail("previous-hash discontinuity");
         }
-        if receipt.computed_hash() != receipt.receipt_hash {
+        let snapshot_hash = match &record.snapshot {
+            Some(payload) => match payload.computed_hash() {
+                Ok(hash) => Some(hash),
+                Err(_) => return fail("snapshot payload hash failed"),
+            },
+            None => None,
+        };
+        if receipt.computed_hash_with_snapshot_hash(snapshot_hash.as_deref())
+            != receipt.receipt_hash
+        {
             return fail("receipt hash mismatch");
         }
         if receipt.generation_before != generation {
@@ -545,6 +1635,191 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
         result_hash = receipt.result_hash_after.clone();
     }
     Ok(())
+}
+
+/// Validate and normalize a caller idempotency key.
+fn validate_key(key: &str) -> Result<(), LiveError> {
+    if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.chars().any(char::is_control)
+    {
+        return Err(LiveError::Shape("idempotency key"));
+    }
+    Ok(())
+}
+
+fn declares_only_evaluate(envelope: &active_core::envelope::DocumentEnvelope) -> bool {
+    matches!(envelope.capabilities.as_deref(), Some([only]) if only == "evaluate")
+}
+
+fn eval_codes(error: &active_core::EvalError) -> Vec<String> {
+    match error {
+        active_core::EvalError::ValidationFailed { diagnostics } => {
+            diagnostics.iter().map(|d| d.code.clone()).collect()
+        }
+        other => vec![other.code().to_string()],
+    }
+}
+
+/// Stable-code validation: ASCII letters, digits, `-`, `_`, `.`, `/`, at
+/// most 64 bytes. Anything else is dropped rather than journaled.
+fn normalize_codes(codes: Vec<String>) -> Vec<String> {
+    let mut codes: Vec<String> = codes
+        .into_iter()
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/')
+                })
+        })
+        .collect();
+    codes.sort();
+    codes.dedup();
+    codes
+}
+
+fn compatibility(
+    current: Option<&ConfigSnapshot>,
+    current_form: Option<&[u8]>,
+    candidate_form: Option<&[u8]>,
+) -> Result<(Vec<String>, bool), LiveError> {
+    let _ = current;
+    match (current_form, candidate_form) {
+        (None, None) => Ok((Vec::new(), false)),
+        (None, Some(_)) => Ok((
+            vec![active_core::convert::compat::code::SCHEMA_APPEARED.to_string()],
+            false,
+        )),
+        (Some(_), None) => Ok((
+            vec![active_core::convert::compat::code::SCHEMA_REMOVED.to_string()],
+            true,
+        )),
+        (Some(old), Some(new)) => {
+            let old_module = active_core::convert::schema_extract::module_from_schema_form(old)
+                .map_err(|_| LiveError::Shape("retained schema form"))?;
+            let new_module = active_core::convert::schema_extract::module_from_schema_form(new)
+                .map_err(|_| LiveError::Shape("candidate schema form"))?;
+            let findings = active_core::convert::compat::compare(&old_module, &new_module)
+                .map_err(|_| LiveError::Shape("schema compatibility"))?;
+            let breaking = findings.iter().any(|finding| finding.is_breaking());
+            Ok((
+                findings.into_iter().map(|finding| finding.code).collect(),
+                breaking,
+            ))
+        }
+    }
+}
+
+fn resolve_target(
+    history: &[std::sync::Arc<ConfigSnapshot>],
+    forms: &HashMap<u64, Vec<u8>>,
+    current_generation: u64,
+    explicit: Option<u64>,
+) -> Result<(std::sync::Arc<ConfigSnapshot>, Option<Vec<u8>>), &'static str> {
+    let current = history
+        .iter()
+        .find(|snapshot| snapshot.generation == current_generation)
+        .cloned();
+    let Some(current) = current else {
+        return Err(CODE_UNKNOWN_TARGET);
+    };
+    let target = match explicit {
+        Some(generation) => history
+            .iter()
+            .find(|snapshot| snapshot.generation == generation)
+            .cloned()
+            .ok_or_else(|| {
+                let earliest = history.iter().map(|s| s.generation).min().unwrap_or(0);
+                if generation < earliest {
+                    CODE_PRUNED_TARGET
+                } else {
+                    CODE_UNKNOWN_TARGET
+                }
+            })?,
+        None => history
+            .iter()
+            .rev()
+            .find(|snapshot| {
+                snapshot.generation != current.generation
+                    && snapshot.result_hash != current.result_hash
+            })
+            .cloned()
+            .ok_or(CODE_UNKNOWN_TARGET)?,
+    };
+    let form = match (target.schema_hash.is_some(), forms.get(&target.generation)) {
+        (true, None) => return Err(CODE_UNKNOWN_TARGET),
+        (false, _) => None,
+        (true, form) => form.cloned(),
+    };
+    Ok((target, form))
+}
+
+fn prune(
+    history: &mut Vec<std::sync::Arc<ConfigSnapshot>>,
+    forms: &mut HashMap<u64, Vec<u8>>,
+    retention: usize,
+) {
+    while history.len() > retention {
+        let dropped = history.remove(0);
+        forms.remove(&dropped.generation);
+    }
+}
+
+fn propose_request_hash(
+    request: &ProposeRequest,
+    result_hash: &str,
+    schema_hash: Option<&str>,
+    schema_version: Option<&str>,
+    tainted: bool,
+) -> String {
+    let mut hasher = FieldHasher::new(REQUEST_HASH_DOMAIN);
+    hasher.text("propose");
+    hasher.u64(request.expected_generation);
+    hasher.optional_text(request.expected_result_hash.as_deref());
+    hasher.bool(request.force);
+    hasher.text(request.reason.as_str());
+    hasher.text(result_hash);
+    hasher.optional_text(schema_hash);
+    hasher.optional_text(schema_version);
+    hasher.bool(tainted);
+    hasher.finish()
+}
+
+/// The request identity of a refusal that happened before evaluation. The
+/// redacted candidate identity does not exist yet, so the hash covers the
+/// request metadata and an explicit `unvalidated` marker: two malformed
+/// candidates under one key replay the same refusal instead of pretending
+/// the service validated and distinguished them.
+fn unvalidated_request_hash(
+    operation: LiveOperation,
+    expected_generation: u64,
+    expected_result_hash: Option<&str>,
+    force: bool,
+    target_generation: Option<u64>,
+    reason: ReasonCode,
+) -> String {
+    let mut hasher = FieldHasher::new(REQUEST_HASH_DOMAIN);
+    hasher.text(operation.as_str());
+    hasher.u64(expected_generation);
+    hasher.optional_text(expected_result_hash);
+    match operation {
+        LiveOperation::Propose => {
+            hasher.bool(force);
+            hasher.text("unvalidated");
+        }
+        LiveOperation::Rollback => hasher.optional_u64(target_generation),
+    }
+    hasher.text(reason.as_str());
+    hasher.finish()
+}
+
+fn rollback_request_hash(request: &RollbackRequest) -> String {
+    let mut hasher = FieldHasher::new(REQUEST_HASH_DOMAIN);
+    hasher.text("rollback");
+    hasher.u64(request.expected_generation);
+    hasher.optional_text(request.expected_result_hash.as_deref());
+    hasher.optional_u64(request.target_generation);
+    hasher.text(request.reason.as_str());
+    hasher.finish()
 }
 
 /// Length-prefixed, domain-separated field hashing. Length prefixes make
@@ -622,6 +1897,10 @@ pub enum LiveError {
     /// The compare-and-swap expectation no longer matches.
     #[error("live-config expectation conflict")]
     Conflict,
+    /// The same actor and idempotency key carried a different request
+    /// identity. Never receipted; the original receipt stands.
+    #[error("live-config idempotency misuse")]
+    Misuse,
     /// A journal append or recovery failed. Ambiguous when returned by
     /// `append_receipt`.
     #[error("live-config journal failure")]
@@ -648,12 +1927,64 @@ pub enum LiveError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use active_core::envelope::DocumentEnvelope;
 
     fn actor() -> ActorId {
         ActorId {
             stable: "actor-1".to_string(),
             correlation: "cap-1".to_string(),
         }
+    }
+
+    fn actor_id(stable: &str) -> ActorId {
+        ActorId {
+            stable: stable.to_string(),
+            correlation: "cap-1".to_string(),
+        }
+    }
+
+    fn envelope(source: &str) -> Vec<u8> {
+        let envelope = DocumentEnvelope {
+            version: "2.0.0".into(),
+            profile: "strict".into(),
+            capabilities: Some(vec!["evaluate".into()]),
+            tainted: false,
+            payload: Value::String(source.to_string()),
+            budget: None,
+            diagnostics: Vec::new(),
+            repair: None,
+            receipt: None,
+            sender: None,
+            result: None,
+        };
+        crate::document::to_canonical_bytes(&envelope).expect("encode envelope")
+    }
+
+    fn propose(source: &str, generation: u64, key: &str) -> ProposeRequest {
+        ProposeRequest {
+            expected_generation: generation,
+            expected_result_hash: None,
+            idempotency_key: key.to_string(),
+            at_ms: 1,
+            reason: ReasonCode::PlannedChange,
+            force: false,
+            envelope_bytes: envelope(source),
+        }
+    }
+
+    fn rollback(generation: u64, target: Option<u64>, key: &str) -> RollbackRequest {
+        RollbackRequest {
+            expected_generation: generation,
+            expected_result_hash: None,
+            target_generation: target,
+            idempotency_key: key.to_string(),
+            at_ms: 1,
+            reason: ReasonCode::RollbackToKnownGood,
+        }
+    }
+
+    fn budget() -> crate::budget::Budget {
+        crate::budget::Budget::default()
     }
 
     fn receipt(
@@ -706,6 +2037,11 @@ mod tests {
             schema_form: Vec::new(),
             schema_hash: None,
         });
+        let snapshot_hash = snapshot
+            .as_ref()
+            .and_then(|payload| payload.computed_hash().ok());
+        let mut receipt = receipt;
+        receipt.receipt_hash = receipt.computed_hash_with_snapshot_hash(snapshot_hash.as_deref());
         JournalRecord { receipt, snapshot }
     }
 
@@ -745,12 +2081,36 @@ mod tests {
     }
 
     #[test]
+    fn a_tampered_snapshot_payload_breaks_the_chain() {
+        let mut first = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
+        if let Some(payload) = &mut first.snapshot {
+            payload.value = Value::Int(999);
+        }
+        assert!(matches!(
+            verify_chain(&[first]),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+    }
+
+    #[test]
     fn a_mixed_chain_verifies_and_each_tamper_is_reported_at_its_sequence() {
-        let first = receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::Applied, 0);
+        let first = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
         let second = record(receipt(
             2,
-            &first.receipt_hash,
-            first.result_hash_after.clone(),
+            &first.receipt.receipt_hash,
+            first.receipt.result_hash_after.clone(),
             LiveOutcome::Rejected,
             1,
         ));
@@ -761,7 +2121,7 @@ mod tests {
             LiveOutcome::NoOp,
             1,
         ));
-        let chain = vec![record(first), second, third];
+        let chain = vec![first, second, third];
         verify_chain(&chain).expect("a mixed chain verifies");
 
         let mut edited = chain.clone();
@@ -796,18 +2156,24 @@ mod tests {
 
     #[test]
     fn two_receipts_for_one_actor_and_key_are_chain_corruption() {
-        let first = receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::Applied, 0);
+        let first = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
         let mut second = receipt(
             2,
-            &first.receipt_hash,
-            first.result_hash_after.clone(),
+            &first.receipt.receipt_hash,
+            first.receipt.result_hash_after.clone(),
             LiveOutcome::Rejected,
             1,
         );
-        second.idempotency_key = first.idempotency_key.clone();
-        second.receipt_hash = second.computed_hash();
+        second.idempotency_key = first.receipt.idempotency_key.clone();
+        let second = record(second);
         assert!(matches!(
-            verify_chain(&[record(first), record(second)]),
+            verify_chain(&[first, second]),
             Err(LiveError::ChainBroken { sequence: 2, .. })
         ));
     }
@@ -841,6 +2207,10 @@ mod tests {
             schema_form: Vec::new(),
             schema_hash: None,
         });
+        let hash = rejected.snapshot.as_ref().unwrap().computed_hash().unwrap();
+        rejected.receipt.receipt_hash = rejected
+            .receipt
+            .computed_hash_with_snapshot_hash(Some(&hash));
         assert!(matches!(
             verify_chain(&[rejected]),
             Err(LiveError::ChainBroken { sequence: 1, .. })
@@ -850,15 +2220,21 @@ mod tests {
     #[test]
     fn the_memory_journal_opens_at_the_last_minted_generation() {
         let mut journal = MemoryJournal::new();
-        let first = receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::Applied, 0);
+        let first = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
         let second = record(receipt(
             2,
-            &first.receipt_hash,
-            first.result_hash_after.clone(),
+            &first.receipt.receipt_hash,
+            first.receipt.result_hash_after.clone(),
             LiveOutcome::Rejected,
             1,
         ));
-        journal.append_receipt(&record(first)).expect("append");
+        journal.append_receipt(&first).expect("append");
         journal.append_receipt(&second).expect("append");
         let config = LiveConfig::open(journal).expect("open");
         assert_eq!(config.current().expect("generation").generation, 1);
@@ -884,5 +2260,545 @@ mod tests {
         let mut changed = payload.clone();
         changed.schema_form = b"schema2".to_vec();
         assert_ne!(changed.computed_hash().expect("hash"), first);
+    }
+
+    #[test]
+    fn genesis_status_is_empty_and_the_first_apply_mints_generation_one() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let status = config.status();
+        assert_eq!(status.generation, 0);
+        assert_eq!(status.result_hash, None);
+        assert_eq!(status.chain_head_hash, GENESIS_RECEIPT_HASH);
+        assert_eq!(status.receipt_count, 0);
+
+        let applied = config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("propose");
+        assert_eq!(applied.outcome, LiveOutcome::Applied);
+        assert_eq!(applied.generation_before, 0);
+        assert_eq!(applied.generation_after, 1);
+        assert_eq!(applied.generation_before, 0);
+        assert!(applied.result_hash_after.is_some());
+        assert_eq!(applied.candidate_hash, applied.result_hash_after);
+        assert_eq!(config.receipt_count(), 1);
+        assert_eq!(config.status().generation, 1);
+        assert_eq!(config.history().len(), 1);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn the_first_apply_requires_expectation_zero() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let rejected = config
+            .propose(&actor(), &propose("port = 8080\n", 3, "k1"), &budget())
+            .expect("receipt");
+        assert_eq!(rejected.outcome, LiveOutcome::Rejected);
+        assert!(rejected
+            .codes
+            .contains(&CODE_EXPECTATION_CONFLICT.to_string()));
+        assert_eq!(config.status().generation, 0);
+        assert_eq!(config.receipt_count(), 1);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn identical_content_is_a_no_op_and_force_mints_again() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let first = config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply");
+        let again = config
+            .propose(&actor(), &propose("port = 8080\n", 1, "k2"), &budget())
+            .expect("noop");
+        assert_eq!(again.outcome, LiveOutcome::NoOp);
+        assert_eq!(again.generation_after, 1);
+        assert_eq!(again.candidate_hash, first.result_hash_after);
+        assert_eq!(config.status().generation, 1);
+
+        let mut forced = propose("port = 8080\n", 1, "k3");
+        forced.force = true;
+        let forced = config
+            .propose(&actor(), &forced, &budget())
+            .expect("forced");
+        assert_eq!(forced.outcome, LiveOutcome::Applied);
+        assert_eq!(forced.generation_after, 2);
+        assert_eq!(forced.result_hash_after, first.result_hash_after);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn a_replay_returns_the_original_receipt_and_misuse_is_not_receipted() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let first = config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply");
+        let replay = config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("replay");
+        assert_eq!(replay.sequence, first.sequence);
+        assert_eq!(replay.receipt_hash, first.receipt_hash);
+        assert_eq!(config.receipt_count(), 1);
+
+        let misuse = config.propose(&actor(), &propose("port = 9090\n", 1, "k1"), &budget());
+        assert_eq!(misuse, Err(LiveError::Misuse));
+        assert_eq!(config.receipt_count(), 1);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn the_same_key_for_another_actor_is_a_distinct_scope() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let first = config
+            .propose(
+                &actor_id("a"),
+                &propose("port = 8080\n", 0, "k1"),
+                &budget(),
+            )
+            .expect("apply");
+        let second = config
+            .propose(
+                &actor_id("b"),
+                &propose("port = 9090\n", 1, "k1"),
+                &budget(),
+            )
+            .expect("apply");
+        assert_eq!(first.sequence, 1);
+        assert_eq!(second.sequence, 2);
+        assert_eq!(second.generation_after, 2);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn two_racing_proposals_with_one_expectation_leave_one_applied_one_conflict() {
+        let config = std::sync::Arc::new(LiveConfig::open(MemoryJournal::new()).expect("open"));
+        let mut handles = Vec::new();
+        for index in 0..2 {
+            let config = config.clone();
+            handles.push(std::thread::spawn(move || {
+                let actor = actor_id(&format!("actor-{index}"));
+                let source = format!("port = {}\n", 8000 + index);
+                config
+                    .propose(&actor, &propose(&source, 0, "race"), &budget())
+                    .expect("receipt")
+            }));
+        }
+        let receipts: Vec<LiveReceipt> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+        let applied = receipts
+            .iter()
+            .filter(|receipt| receipt.outcome == LiveOutcome::Applied)
+            .count();
+        let conflicts = receipts
+            .iter()
+            .filter(|receipt| {
+                receipt.outcome == LiveOutcome::Rejected
+                    && receipt
+                        .codes
+                        .contains(&CODE_EXPECTATION_CONFLICT.to_string())
+            })
+            .count();
+        assert_eq!(applied, 1, "{receipts:?}");
+        assert_eq!(conflicts, 1, "{receipts:?}");
+        assert_eq!(config.status().generation, 1);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn a_secret_candidate_is_refused_under_the_exact_evaluate_authority() {
+        // §8.3 holds exactly `evaluate`, so a candidate that reads secrets
+        // is refused at evaluation time (E049). The refusal receipt and the
+        // journal contain no material; nothing is published.
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let source = "let pw = secret(\"hunter2\")\n[out]\npass = pw\n";
+        let receipt = config
+            .propose(&actor(), &propose(source, 0, "k1"), &budget())
+            .expect("receipt");
+        assert_eq!(receipt.outcome, LiveOutcome::Rejected);
+        assert!(receipt.codes.contains(&"E049".to_string()));
+        assert_eq!(config.status().generation, 0);
+        assert!(config.current().is_none());
+        let journal = format!("{:?}", config.journal().records());
+        assert!(!journal.contains("hunter2"), "{journal}");
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn rollback_mints_a_new_generation_and_names_its_source() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("first");
+        config
+            .propose(&actor(), &propose("port = 9090\n", 1, "k2"), &budget())
+            .expect("second");
+        let rolled = config
+            .rollback(&actor(), &rollback(2, None, "k3"))
+            .expect("rollback");
+        assert_eq!(rolled.outcome, LiveOutcome::RolledBack);
+        assert_eq!(rolled.generation_before, 2);
+        assert_eq!(rolled.generation_after, 3);
+        assert_eq!(rolled.target_generation, Some(1));
+        assert_eq!(config.status().generation, 3);
+        let snapshot = config.current().expect("current");
+        assert_eq!(snapshot.rolled_back_from, Some(1));
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn a_breaking_propose_is_refused_by_default_and_allowed_by_policy() {
+        struct AllowBreaking;
+        impl LivePolicy for AllowBreaking {
+            fn check_candidate(
+                &self,
+                _current: Option<&ConfigSnapshot>,
+                _candidate: &CandidateView<'_>,
+            ) -> Result<(), Vec<String>> {
+                Ok(())
+            }
+            fn allow_breaking(&self, _actor: &ActorId) -> bool {
+                true
+            }
+        }
+        let old = "schema = { port = Int }\nport = 8080\n";
+        let new = "schema = { port = String }\nport = \"8080\"\n";
+
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        config
+            .propose(&actor(), &propose(old, 0, "k1"), &budget())
+            .expect("first");
+        let refused = config
+            .propose(&actor(), &propose(new, 1, "k2"), &budget())
+            .expect("refusal receipt");
+        assert_eq!(refused.outcome, LiveOutcome::Rejected);
+        assert!(refused.codes.iter().any(|code| code == "C042"));
+        assert_eq!(config.status().generation, 1);
+
+        let permissive =
+            LiveConfig::with_policy(MemoryJournal::new(), std::sync::Arc::new(AllowBreaking))
+                .expect("open");
+        permissive
+            .propose(&actor(), &propose(old, 0, "k1"), &budget())
+            .expect("first");
+        let applied = permissive
+            .propose(&actor(), &propose(new, 1, "k2"), &budget())
+            .expect("apply");
+        assert_eq!(applied.outcome, LiveOutcome::Applied);
+        assert!(applied.codes.iter().any(|code| code == "C042"));
+    }
+
+    #[test]
+    fn a_schema_appearance_is_informational_and_a_removal_is_breaking() {
+        let without = "port = 8080\n";
+        let with = "schema = { port = Int }\nport = 8080\n";
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let first = config
+            .propose(&actor(), &propose(without, 0, "k1"), &budget())
+            .expect("first");
+        assert_eq!(first.outcome, LiveOutcome::Applied);
+        let appeared = config
+            .propose(&actor(), &propose(with, 1, "k2"), &budget())
+            .expect("appeared");
+        assert_eq!(appeared.outcome, LiveOutcome::Applied);
+        assert!(appeared.codes.iter().any(|code| code == "C048"));
+
+        let removed = config
+            .propose(&actor(), &propose(without, 2, "k3"), &budget())
+            .expect("removed");
+        assert_eq!(removed.outcome, LiveOutcome::Rejected);
+        assert!(removed.codes.iter().any(|code| code == "C049"));
+    }
+
+    #[test]
+    fn malformed_keys_and_authority_excess_are_refused_with_the_right_channel() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let mut bad = propose("port = 1\n", 0, "k1");
+        bad.idempotency_key = "bad\nkey".to_string();
+        assert_eq!(
+            config.propose(&actor(), &bad, &budget()),
+            Err(LiveError::Shape("idempotency key"))
+        );
+
+        let envelope = DocumentEnvelope {
+            version: "2.0.0".into(),
+            profile: "strict".into(),
+            capabilities: Some(vec!["evaluate".into(), "apply".into()]),
+            tainted: false,
+            payload: Value::String("port = 1\n".into()),
+            budget: None,
+            diagnostics: Vec::new(),
+            repair: None,
+            receipt: None,
+            sender: None,
+            result: None,
+        };
+        let mut request = propose("port = 1\n", 0, "k2");
+        request.envelope_bytes = crate::document::to_canonical_bytes(&envelope).expect("encode");
+        let refused = config
+            .propose(&actor(), &request, &budget())
+            .expect("receipt");
+        assert_eq!(refused.outcome, LiveOutcome::Rejected);
+        assert!(refused.codes.contains(&"E049".to_string()));
+        assert_eq!(config.receipt_count(), 1);
+    }
+
+    #[test]
+    fn readers_never_observe_a_mixture_during_apply() {
+        let config = std::sync::Arc::new(LiveConfig::open(MemoryJournal::new()).expect("open"));
+        config
+            .propose(
+                &actor(),
+                &propose("[out]\na = 1\nb = 1\n", 0, "k0"),
+                &budget(),
+            )
+            .expect("seed");
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..500 {
+                        if let Some(snapshot) = config.current() {
+                            if let Value::Table(table) = &snapshot.value {
+                                let a = table.get("a");
+                                let b = table.get("b");
+                                assert!(
+                                    format!("{a:?}") == format!("{b:?}"),
+                                    "torn generation {snapshot:?}"
+                                );
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for generation in 1..20 {
+            let value = generation + 1;
+            let source = format!("[out]\na = {value}\nb = {value}\n");
+            let receipt = config
+                .propose(
+                    &actor(),
+                    &propose(&source, generation, &format!("k{generation}")),
+                    &budget(),
+                )
+                .expect("apply");
+            assert_eq!(receipt.outcome, LiveOutcome::Applied);
+        }
+        for reader in readers {
+            reader.join().expect("reader");
+        }
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn a_schema_survives_restart_and_still_drives_compatibility() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let v1 = "schema = { version = \"1.0.0\", port = Int }\nport = 8080\n";
+        config
+            .propose(&actor(), &propose(v1, 0, "k1"), &budget())
+            .expect("apply");
+        let journal = config.into_journal();
+        let reopened = LiveConfig::open(journal).expect("reopen");
+        assert_eq!(reopened.status().schema_version, Some("1.0.0".to_string()));
+        let v2 = "schema = { version = \"1.1.0\", port = String }\nport = \"8080\"\n";
+        let refused = reopened
+            .propose(&actor(), &propose(v2, 1, "k2"), &budget())
+            .expect("receipt");
+        assert_eq!(refused.outcome, LiveOutcome::Rejected);
+        assert!(refused.codes.iter().any(|code| code == "C042"));
+        verify_chain(reopened.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn idempotency_replays_across_a_restart() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let first = config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply");
+        let journal = config.into_journal();
+        let reopened = LiveConfig::open(journal).expect("reopen");
+        let replay = reopened
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("replay");
+        assert_eq!(replay.receipt_hash, first.receipt_hash);
+        assert_eq!(reopened.receipt_count(), 1);
+    }
+
+    #[test]
+    fn pruned_and_unknown_rollback_targets_are_receipted_refusals() {
+        let config =
+            LiveConfig::with_options(MemoryJournal::new(), std::sync::Arc::new(DefaultPolicy), 2)
+                .expect("open");
+        for generation in 0..3 {
+            let source = format!("port = {}\n", 8080 + generation);
+            config
+                .propose(
+                    &actor(),
+                    &propose(&source, generation, &format!("k{generation}")),
+                    &budget(),
+                )
+                .expect("apply");
+        }
+        let pruned = config
+            .rollback(&actor(), &rollback(3, Some(1), "r1"))
+            .expect("receipt");
+        assert_eq!(pruned.outcome, LiveOutcome::Rejected);
+        assert!(pruned.codes.contains(&CODE_PRUNED_TARGET.to_string()));
+
+        let unknown = config
+            .rollback(&actor(), &rollback(3, Some(99), "r2"))
+            .expect("receipt");
+        assert_eq!(unknown.outcome, LiveOutcome::Rejected);
+        assert!(unknown.codes.contains(&CODE_UNKNOWN_TARGET.to_string()));
+        assert_eq!(config.status().generation, 3);
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn a_breaking_rollback_needs_the_breaking_allowance() {
+        struct AllowBreaking;
+        impl LivePolicy for AllowBreaking {
+            fn check_candidate(
+                &self,
+                _current: Option<&ConfigSnapshot>,
+                _candidate: &CandidateView<'_>,
+            ) -> Result<(), Vec<String>> {
+                Ok(())
+            }
+            fn allow_breaking(&self, _actor: &ActorId) -> bool {
+                true
+            }
+        }
+        let config =
+            LiveConfig::with_policy(MemoryJournal::new(), std::sync::Arc::new(AllowBreaking))
+                .expect("open");
+        config
+            .propose(
+                &actor(),
+                &propose("schema = { port = Int }\nport = 8080\n", 0, "k1"),
+                &budget(),
+            )
+            .expect("first");
+        config
+            .propose(
+                &actor(),
+                &propose("schema = { port = String }\nport = \"8080\"\n", 1, "k2"),
+                &budget(),
+            )
+            .expect("second");
+        let rolled = config
+            .rollback(&actor(), &rollback(2, None, "r1"))
+            .expect("rollback");
+        assert_eq!(rolled.outcome, LiveOutcome::RolledBack);
+        assert!(rolled.codes.iter().any(|code| code == "C042"));
+        assert_eq!(rolled.target_generation, Some(1));
+    }
+
+    #[test]
+    fn an_emergency_rollback_needs_its_own_allowance() {
+        struct Emergency;
+        impl LivePolicy for Emergency {
+            fn check_candidate(
+                &self,
+                current: Option<&ConfigSnapshot>,
+                candidate: &CandidateView<'_>,
+            ) -> Result<(), Vec<String>> {
+                if current.is_some_and(|snapshot| snapshot.generation >= 2)
+                    && candidate.codes.iter().any(|code| code == "C042")
+                {
+                    Err(vec!["host/invariant".to_string()])
+                } else {
+                    Ok(())
+                }
+            }
+            fn allow_breaking(&self, _actor: &ActorId) -> bool {
+                true
+            }
+            fn allow_emergency_rollback(&self, _actor: &ActorId) -> bool {
+                true
+            }
+        }
+        let config = LiveConfig::with_policy(MemoryJournal::new(), std::sync::Arc::new(Emergency))
+            .expect("open");
+        config
+            .propose(
+                &actor(),
+                &propose("schema = { port = Int }\nport = 8080\n", 0, "k1"),
+                &budget(),
+            )
+            .expect("first");
+        config
+            .propose(
+                &actor(),
+                &propose("schema = { port = String }\nport = \"8080\"\n", 1, "k2"),
+                &budget(),
+            )
+            .expect("second");
+        let rolled = config
+            .rollback(&actor(), &rollback(2, None, "r1"))
+            .expect("rollback");
+        assert_eq!(rolled.outcome, LiveOutcome::RolledBack);
+        assert!(rolled.codes.iter().any(|code| code == "host/invariant"));
+    }
+
+    #[test]
+    fn a_deprecation_change_is_informational_and_never_blocks() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        config
+            .propose(
+                &actor(),
+                &propose("schema = { x = Int }\nx = 1\n", 0, "k1"),
+                &budget(),
+            )
+            .expect("first");
+        let applied = config
+            .propose(
+                &actor(),
+                &propose("schema = { x = Int(deprecated = true) }\nx = 1\n", 1, "k2"),
+                &budget(),
+            )
+            .expect("second");
+        assert_eq!(applied.outcome, LiveOutcome::Applied);
+        assert!(applied.codes.iter().any(|code| code == "C047"));
+    }
+
+    struct FailingJournal {
+        inner: MemoryJournal,
+        fail_next: bool,
+    }
+
+    impl LiveJournal for FailingJournal {
+        fn append_receipt(&mut self, record: &JournalRecord) -> Result<(), LiveError> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(LiveError::Journal);
+            }
+            self.inner.append_receipt(record)
+        }
+
+        fn recover(&mut self) -> Result<RecoveredState, LiveError> {
+            self.inner.recover()
+        }
+    }
+
+    #[test]
+    fn an_append_failure_is_fail_stop_and_publishes_nothing() {
+        let journal = FailingJournal {
+            inner: MemoryJournal::new(),
+            fail_next: true,
+        };
+        let config = LiveConfig::open(journal).expect("open");
+        assert_eq!(
+            config.propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget()),
+            Err(LiveError::Journal)
+        );
+        assert!(config.is_degraded());
+        assert!(config.current().is_none());
+        assert_eq!(config.status().generation, 0);
+        assert_eq!(config.receipt_count(), 0);
+        assert_eq!(
+            config.propose(&actor(), &propose("port = 8080\n", 0, "k2"), &budget()),
+            Err(LiveError::Degraded)
+        );
     }
 }
