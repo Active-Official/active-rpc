@@ -690,12 +690,15 @@ impl<J: LiveJournal> LiveConfig<J> {
 
     /// The current status view.
     pub fn status(&self) -> LiveStatus {
-        let meta = self.meta.lock().ok();
+        let meta = self
+            .meta
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let current = self.current();
-        let (chain_head_hash, receipt_count, degraded) = match meta {
-            Some(meta) => (meta.chain_head.clone(), meta.receipt_count, meta.degraded),
-            None => (GENESIS_RECEIPT_HASH.to_string(), 0, true),
-        };
+        let chain_head_hash = meta.chain_head.clone();
+        let receipt_count = meta.receipt_count;
+        let degraded = meta.degraded;
+        drop(meta);
         match current {
             Some(snapshot) => LiveStatus {
                 generation: snapshot.generation,
@@ -720,9 +723,11 @@ impl<J: LiveJournal> LiveConfig<J> {
         }
     }
 
-    /// The journal this service appends to. Do not hold the guard across a
-    /// mutation: the writer needs the same lock to append.
-    pub fn journal(&self) -> MutexGuard<'_, J> {
+    /// The journal, for this module's tests only. A host that owns the
+    /// service must not bypass its sequence bookkeeping; reopen through
+    /// `into_journal`.
+    #[cfg(test)]
+    pub(crate) fn journal(&self) -> MutexGuard<'_, J> {
         self.journal
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -794,11 +799,13 @@ impl<J: LiveJournal> LiveConfig<J> {
         envelope
             .validate()
             .map_err(|_| LiveError::Shape("envelope shape"))?;
-        if envelope
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.id.len() > MAX_SENDER_CLAIM_BYTES)
-        {
+        if envelope.sender.as_ref().is_some_and(|sender| {
+            sender.id.len() > MAX_SENDER_CLAIM_BYTES
+                || sender
+                    .id
+                    .chars()
+                    .any(|c| c.is_control() || crate::security::is_invisible_or_reordering(c))
+        }) {
             return Err(LiveError::Shape("sender claim"));
         }
         let sender_claim = envelope.sender.as_ref().map(|sender| sender.id.clone());
@@ -810,11 +817,9 @@ impl<J: LiveJournal> LiveConfig<J> {
                 expected_result_hash: request.expected_result_hash.as_deref(),
                 idempotency_key: &request.idempotency_key,
                 request_hash: unvalidated_request_hash(
-                    LiveOperation::Propose,
                     request.expected_generation,
                     request.expected_result_hash.as_deref(),
                     request.force,
-                    None,
                     request.reason,
                 ),
                 at_ms: request.at_ms,
@@ -851,11 +856,21 @@ impl<J: LiveJournal> LiveConfig<J> {
         // result: a schema, blob-bound, or closed-table violation must refuse
         // the candidate instead of becoming a diagnostic on an applied value.
         engine.resilient = false;
-        engine.budget = active_budget;
+        // The snapshot must be representable by the journal codec and the
+        // document bridge; a caller's wider budget must not let a candidate
+        // evaluate into a value the journal cannot decode or re-hash.
+        let bridge_depth = crate::wire::MAX_VALUE_DEPTH as u64;
+        let bridge_size = crate::document::MAX_DOCUMENT_BYTES as u64;
+        let mut engine_budget = active_budget;
+        engine_budget.max_depth = active_budget.max_depth.min(bridge_depth);
+        engine_budget.max_value_size = active_budget.max_value_size.min(bridge_size);
+        engine_budget.max_total_value_size = active_budget.max_total_value_size.min(bridge_size);
+        engine.budget = engine_budget;
         engine.capabilities = active_core::authority::CapabilitySet::parse_list(["evaluate"])
             .expect("evaluate is a known capability");
-        engine.envelope_gate =
-            Some(active_core::envelope::EnvelopeGate::shipped().with_required_capabilities());
+        // Content authority is enforced twice: the envelope must declare
+        // exactly `evaluate` above, and the engine holds exactly that set, so
+        // its own E049 gate refuses a candidate that reads secrets/env.
         let profile = active_core::secret::SecretProfile::analyze(&module);
         let (value, diagnostics) = match engine.evaluate(&module) {
             Ok(evaluated) => evaluated,
@@ -878,7 +893,12 @@ impl<J: LiveJournal> LiveConfig<J> {
             &payload_value,
             schema_version.as_deref(),
             None,
-            &active_budget,
+            // Content identity must not depend on the caller's capability or
+            // lane budget: the same configuration proposed through a re-minted
+            // or attenuated capability must stay a no-op and replay under the
+            // same key. The call budget gates evaluation above; this fixed
+            // component identifies the content.
+            &crate::budget::Budget::default().to_active_budget(),
             module.mode,
             Some("strict"),
             tainted,
@@ -1015,9 +1035,9 @@ impl<J: LiveJournal> LiveConfig<J> {
                 candidate_hash,
                 check_expectation,
             };
-        let (current, history, forms) = {
+        let (current, history) = {
             let meta = self.lock_meta();
-            (self.current(), meta.history.clone(), meta.forms.clone())
+            (self.current(), meta.history.clone())
         };
         let Some(current) = current else {
             return self.refuse(refuse_rollback(
@@ -1026,21 +1046,32 @@ impl<J: LiveJournal> LiveConfig<J> {
                 true,
             ));
         };
-        let (target, target_form) = match resolve_target(
-            &history,
-            &forms,
-            current.generation,
-            request.target_generation,
-        ) {
+        let target = match resolve_target(&history, current.generation, request.target_generation) {
             Ok(target) => target,
             Err(code) => {
                 return self.refuse(refuse_rollback(vec![code.to_string()], None, true));
             }
         };
-        let current_form = current
-            .schema_hash
-            .as_ref()
-            .and_then(|_| forms.get(&current.generation).cloned());
+        // Fetch only the two forms this call needs, under one short lock;
+        // cloning the whole retained form map before a no-op decision could
+        // allocate retention * 32 MiB per call.
+        let (current_form, target_form) = {
+            let meta = self.lock_meta();
+            let form = |snapshot: &std::sync::Arc<ConfigSnapshot>| {
+                snapshot
+                    .schema_hash
+                    .as_ref()
+                    .and_then(|_| meta.forms.get(&snapshot.generation).cloned())
+            };
+            let current_form = form(&current);
+            let target_form = form(&target);
+            if (current.schema_hash.is_some() && current_form.is_none())
+                || (target.schema_hash.is_some() && target_form.is_none())
+            {
+                return Err(LiveError::Shape("retained schema form"));
+            }
+            (current_form, target_form)
+        };
         let (compat_codes, breaking) = compatibility(
             Some(current.as_ref()),
             current_form.as_deref(),
@@ -1528,6 +1559,7 @@ impl<J: LiveJournal> LiveConfig<J> {
             // A byte-ceiling refusal is deterministic and writes nothing:
             // the journal is intact, so the service stays usable.
             Err(LiveError::Full) => return Err(LiveError::Full),
+            Err(LiveError::RecordTooLarge) => return Err(LiveError::RecordTooLarge),
             Err(_) => {
                 self.lock_meta().degraded = true;
                 return Err(LiveError::Journal);
@@ -1767,6 +1799,29 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
         )) {
             return fail("two receipts for one actor and idempotency key");
         }
+        if normalize_codes(receipt.codes.clone()) != receipt.codes {
+            return fail("receipt codes are not normalized");
+        }
+        if validate_key(&receipt.idempotency_key).is_err() {
+            return fail("receipt idempotency key is invalid");
+        }
+        if receipt.actor.stable.is_empty() || receipt.actor.correlation.is_empty() {
+            return fail("receipt actor identity is empty");
+        }
+        if let Some(claim) = &receipt.sender_claim {
+            if claim.len() > MAX_SENDER_CLAIM_BYTES
+                || claim
+                    .chars()
+                    .any(|c| c.is_control() || crate::security::is_invisible_or_reordering(c))
+            {
+                return fail("receipt sender claim is invalid");
+            }
+        }
+        if !receipt.outcome.mints_generation()
+            && receipt.result_hash_after != receipt.result_hash_before
+        {
+            return fail("a non-minted receipt changed the result hash");
+        }
         previous_hash = receipt.receipt_hash.clone();
         generation = receipt.generation_after;
         result_hash = receipt.result_hash_after.clone();
@@ -1776,7 +1831,11 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
 
 /// Validate and normalize a caller idempotency key.
 fn validate_key(key: &str) -> Result<(), LiveError> {
-    if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES || key.chars().any(char::is_control)
+    if key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || key
+            .chars()
+            .any(|c| c.is_control() || crate::security::is_invisible_or_reordering(c))
     {
         return Err(LiveError::Shape("idempotency key"));
     }
@@ -1848,10 +1907,9 @@ fn compatibility(
 
 fn resolve_target(
     history: &[std::sync::Arc<ConfigSnapshot>],
-    forms: &HashMap<u64, Vec<u8>>,
     current_generation: u64,
     explicit: Option<u64>,
-) -> Result<(std::sync::Arc<ConfigSnapshot>, Option<Vec<u8>>), &'static str> {
+) -> Result<std::sync::Arc<ConfigSnapshot>, &'static str> {
     let current = history
         .iter()
         .find(|snapshot| snapshot.generation == current_generation)
@@ -1877,17 +1935,13 @@ fn resolve_target(
             .rev()
             .find(|snapshot| {
                 snapshot.generation != current.generation
-                    && snapshot.result_hash != current.result_hash
+                    && (snapshot.result_hash != current.result_hash
+                        || snapshot.schema_hash != current.schema_hash)
             })
             .cloned()
             .ok_or(CODE_UNKNOWN_TARGET)?,
     };
-    let form = match (target.schema_hash.is_some(), forms.get(&target.generation)) {
-        (true, None) => return Err(CODE_UNKNOWN_TARGET),
-        (false, _) => None,
-        (true, form) => form.cloned(),
-    };
-    Ok((target, form))
+    Ok(target)
 }
 
 fn prune(
@@ -1927,24 +1981,17 @@ fn propose_request_hash(
 /// candidates under one key replay the same refusal instead of pretending
 /// the service validated and distinguished them.
 fn unvalidated_request_hash(
-    operation: LiveOperation,
     expected_generation: u64,
     expected_result_hash: Option<&str>,
     force: bool,
-    target_generation: Option<u64>,
     reason: ReasonCode,
 ) -> String {
     let mut hasher = FieldHasher::new(REQUEST_HASH_DOMAIN);
-    hasher.text(operation.as_str());
+    hasher.text("propose");
     hasher.u64(expected_generation);
     hasher.optional_text(expected_result_hash);
-    match operation {
-        LiveOperation::Propose => {
-            hasher.bool(force);
-            hasher.text("unvalidated");
-        }
-        LiveOperation::Rollback => hasher.optional_u64(target_generation),
-    }
+    hasher.bool(force);
+    hasher.text("unvalidated");
     hasher.text(reason.as_str());
     hasher.finish()
 }
@@ -2043,6 +2090,10 @@ pub enum LiveError {
     /// nothing was written; the service is not degraded.
     #[error("live-config journal is full")]
     Full,
+    /// One record would exceed the record ceiling or the code ceiling.
+    /// Deterministic and nothing was written.
+    #[error("live-config record is too large")]
+    RecordTooLarge,
     /// The service is in the fail-stop degraded state.
     #[error("live-config is degraded")]
     Degraded,
@@ -2072,14 +2123,20 @@ pub const DEFAULT_MAX_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Frame magic: `ARLC` (Active RPC live config).
 const FRAME_MAGIC: &[u8; 4] = b"ARLC";
-/// Frame format version. A bump is a format change.
-const FRAME_VERSION: u16 = 1;
+/// Frame format version. A bump is a format change. Version 2 adds the
+/// header integrity hash that distinguishes a corrupt length from a torn
+/// append.
+const FRAME_VERSION: u16 = 2;
 /// Magic + version + record length.
-const FRAME_HEADER_BYTES: usize = 4 + 2 + 4;
+const FRAME_HEADER_PREFIX_BYTES: usize = 4 + 2 + 4;
+/// The header prefix plus its 8-byte integrity hash.
+const FRAME_HEADER_BYTES: usize = FRAME_HEADER_PREFIX_BYTES + 8;
 /// The trailing frame integrity hash width.
 const FRAME_HASH_BYTES: usize = 32;
 /// Domain separator for the per-frame integrity hash.
 const FRAME_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/frame/v1\0";
+/// Domain separator for the header integrity hash.
+const FRAME_HEADER_HASH_DOMAIN: &[u8] = b"active-rpc/live-config/frame-header/v1\0";
 
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -2201,7 +2258,7 @@ impl LiveJournal for FileJournal {
         self.check_identity()?;
         let body = encode_record(record)?;
         if body.len() > MAX_JOURNAL_RECORD_BYTES {
-            return Err(LiveError::Journal);
+            return Err(LiveError::RecordTooLarge);
         }
         let frame = FRAME_HEADER_BYTES as u64 + body.len() as u64 + FRAME_HASH_BYTES as u64;
         let length = self.file.metadata().map_err(|_| LiveError::Journal)?.len();
@@ -2212,6 +2269,11 @@ impl LiveJournal for FileJournal {
         header[..4].copy_from_slice(FRAME_MAGIC);
         header[4..6].copy_from_slice(&FRAME_VERSION.to_le_bytes());
         header[6..10].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        let mut header_hasher = blake3::Hasher::new();
+        header_hasher.update(FRAME_HEADER_HASH_DOMAIN);
+        header_hasher.update(&header[..FRAME_HEADER_PREFIX_BYTES]);
+        header[FRAME_HEADER_PREFIX_BYTES..]
+            .copy_from_slice(&header_hasher.finalize().as_bytes()[..8]);
         let mut hasher = blake3::Hasher::new();
         hasher.update(FRAME_HASH_DOMAIN);
         hasher.update(&header);
@@ -2259,6 +2321,19 @@ impl LiveJournal for FileJournal {
                 return Err(LiveError::ChainBroken {
                     sequence: records.len() as u64 + 1,
                     reason: "frame header is invalid",
+                });
+            }
+            let mut header_hasher = blake3::Hasher::new();
+            header_hasher.update(FRAME_HEADER_HASH_DOMAIN);
+            header_hasher.update(&header[..FRAME_HEADER_PREFIX_BYTES]);
+            if header_hasher.finalize().as_bytes()[..8] != header[FRAME_HEADER_PREFIX_BYTES..] {
+                // A corrupted length (or any header bit) is indistinguishable
+                // from a torn append without this check. It is corruption, not
+                // a tail: never truncate a durable record because its length
+                // field was damaged.
+                return Err(LiveError::ChainBroken {
+                    sequence: records.len() as u64 + 1,
+                    reason: "frame header integrity mismatch",
                 });
             }
             let length = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
@@ -2397,7 +2472,7 @@ fn encode_record(record: &JournalRecord) -> Result<Vec<u8>, LiveError> {
     writer.optional_text(receipt.candidate_hash.as_deref());
     writer.optional_u64(receipt.target_generation);
     if receipt.codes.len() > MAX_JOURNAL_CODES {
-        return Err(LiveError::Journal);
+        return Err(LiveError::RecordTooLarge);
     }
     writer.u32(u32::try_from(receipt.codes.len()).map_err(|_| LiveError::Journal)?);
     for code in &receipt.codes {
@@ -2827,6 +2902,7 @@ fn provider_live_error(error: LiveError) -> Error {
         LiveError::Misuse => "live/idempotency-misuse",
         LiveError::Journal => "live/journal",
         LiveError::Full => "live/journal-full",
+        LiveError::RecordTooLarge => "live/record-too-large",
         LiveError::Degraded => "live/degraded",
         LiveError::ChainBroken { .. } => "live/chain-broken",
     };
@@ -4270,6 +4346,12 @@ mod tests {
             config.propose(&actor(), &bad, &budget()),
             Err(LiveError::Shape("idempotency key"))
         );
+        let mut bidi = propose("port = 1\n", 0, "k1");
+        bidi.idempotency_key = "bad\u{202E}key".to_string();
+        assert_eq!(
+            config.propose(&actor(), &bidi, &budget()),
+            Err(LiveError::Shape("idempotency key"))
+        );
 
         let envelope = DocumentEnvelope {
             version: "2.0.0".into(),
@@ -4550,7 +4632,7 @@ mod tests {
         assert_ne!(first.schema_hash, second.schema_hash);
 
         let rolled = config
-            .rollback(&actor(), &rollback(2, Some(1), "r1"))
+            .rollback(&actor(), &rollback(2, None, "r1"))
             .expect("rollback");
         assert_eq!(rolled.outcome, LiveOutcome::RolledBack);
         assert_eq!(rolled.generation_after, 3);
@@ -4747,6 +4829,36 @@ mod tests {
     }
 
     #[test]
+    fn a_full_journal_can_be_archived_and_restarted() {
+        let path = temp_journal_path("rotation");
+        let journal = FileJournal::open(&path)
+            .expect("open journal")
+            .with_max_bytes(1);
+        let config = LiveConfig::open(journal).expect("open service");
+        assert_eq!(
+            config.propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget()),
+            Err(LiveError::Full)
+        );
+        drop(config);
+
+        // Operator recovery for a full journal: archive the file and start a
+        // new chain. The archive keeps the old audit trail; the new service
+        // reports genesis and accepts mutations again.
+        let archive = path.with_extension("archive");
+        std::fs::rename(&path, &archive).expect("archive");
+        let journal = FileJournal::open(&path).expect("new journal");
+        let config = LiveConfig::open(journal).expect("new service");
+        let applied = config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply after rotation");
+        assert_eq!(applied.outcome, LiveOutcome::Applied);
+        assert_eq!(config.status().generation, 1);
+        assert!(archive.exists());
+        drop(config);
+        drop_dir(&path);
+    }
+
+    #[test]
     fn the_record_codec_never_writes_secret_or_tainted_blob_material() {
         let value = Value::Table(indexmap::IndexMap::from([
             (
@@ -4787,6 +4899,55 @@ mod tests {
     }
 
     #[test]
+    fn verify_chain_rejects_unshaped_receipt_fields() {
+        let base = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
+
+        let mut unsorted = base.clone();
+        unsorted.receipt.codes = vec!["b".to_string(), "a".to_string()];
+        let snapshot_hash = unsorted.snapshot.as_ref().unwrap().computed_hash().unwrap();
+        unsorted.receipt.receipt_hash = unsorted
+            .receipt
+            .computed_hash_with_snapshot_hash(Some(&snapshot_hash));
+        assert!(matches!(
+            verify_chain(&[unsorted]),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+
+        let mut empty_key = base.clone();
+        empty_key.receipt.idempotency_key.clear();
+        let snapshot_hash = empty_key
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .computed_hash()
+            .unwrap();
+        empty_key.receipt.receipt_hash = empty_key
+            .receipt
+            .computed_hash_with_snapshot_hash(Some(&snapshot_hash));
+        assert!(matches!(
+            verify_chain(&[empty_key]),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+
+        let mut changed_no_op = receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::NoOp, 0);
+        changed_no_op.result_hash_after = Some("sha256:different".to_string());
+        let record = JournalRecord {
+            receipt: changed_no_op,
+            snapshot: None,
+        };
+        assert!(matches!(
+            verify_chain(&[record]),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+    }
+
+    #[test]
     fn a_journal_byte_ceiling_refuses_without_degrading() {
         let path = temp_journal_path("ceiling");
         let journal = FileJournal::open(&path)
@@ -4809,6 +4970,45 @@ mod tests {
             .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
             .expect("apply under the default ceiling");
         assert_eq!(applied.outcome, LiveOutcome::Applied);
+        drop(config);
+        drop_dir(&path);
+    }
+
+    #[test]
+    fn a_corrupted_frame_length_is_corruption_not_a_torn_tail() {
+        let path = temp_journal_path("length");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("apply");
+        drop(config);
+        let length = std::fs::metadata(&path).expect("metadata").len();
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.seek(SeekFrom::Start(6)).expect("seek");
+        file.write_all(&0x00FF_FFFFu32.to_le_bytes())
+            .expect("inflate length");
+        drop(file);
+
+        let mut journal = FileJournal::open(&path).expect("reopen journal");
+        assert!(matches!(
+            journal.recover(),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+        drop(journal);
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").len(),
+            length,
+            "a damaged length never truncates the file"
+        );
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        let config = LiveConfig::open(journal).expect("degraded open");
+        assert!(config.is_degraded());
+        assert_eq!(config.broken_at(), Some(1));
         drop(config);
         drop_dir(&path);
     }
@@ -4895,7 +5095,10 @@ mod tests {
             receipt,
             snapshot: None,
         };
-        assert_eq!(journal.append_receipt(&record), Err(LiveError::Journal));
+        assert_eq!(
+            journal.append_receipt(&record),
+            Err(LiveError::RecordTooLarge)
+        );
         assert_eq!(std::fs::metadata(&path).expect("metadata").len(), 0);
         drop(journal);
         drop_dir(&path);
@@ -5230,6 +5433,11 @@ mod tests {
         cap: &CapHandle,
         request: &ProposeRequest,
     ) -> crate::Error {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "error-probe-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let promise = agent
             .call_idempotent_as_with_body(
                 None,
@@ -5238,7 +5446,7 @@ mod tests {
                 CONFIG_PROPOSE,
                 propose_args(request),
                 &request.envelope_bytes,
-                "error-probe",
+                &key,
             )
             .expect("queue");
         promise.value().expect_err("proposal is refused")
@@ -5276,6 +5484,29 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_and_a_no_op_are_independent_of_the_callers_budget() {
+        let (agent, provider_id, _status_cap, propose_cap, _rollback, lane, _config) = live_agent();
+        let first = kernel_propose(
+            &agent,
+            lane,
+            &propose_cap,
+            &propose("port = 8080\n", 0, "k1"),
+        );
+        let strict = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_PROPOSE]).with_budget(crate::budget::Budget::strict()),
+            )
+            .expect("strict-budget cap");
+        let reapplied = kernel_propose(&agent, lane, &strict, &propose("port = 8080\n", 1, "k2"));
+        assert_eq!(reapplied.outcome, LiveOutcome::NoOp, "{reapplied:?}");
+        assert_eq!(reapplied.result_hash_after, first.result_hash_after);
+        let replay = kernel_propose(&agent, lane, &strict, &propose("port = 8080\n", 0, "k1"));
+        assert_eq!(replay.receipt_hash, first.receipt_hash);
+    }
+
+    #[test]
     fn a_sender_claim_is_recorded_but_never_becomes_the_actor() {
         let (agent, _provider_id, _status, propose_cap, _rollback, lane, _config) = live_agent();
         let mut request = propose("port = 8080\n", 0, "k1");
@@ -5293,6 +5524,12 @@ mod tests {
         request.envelope_bytes =
             envelope_with_sender("port = 8080\n", &"x".repeat(MAX_SENDER_CLAIM_BYTES + 1));
         let error = kernel_propose_error(&agent, lane, &propose_cap, &request);
+        assert_eq!(error.provider_code(), Some("live/shape"));
+        assert_eq!(config.receipt_count(), 0);
+
+        let mut invisible = propose("port = 8080\n", 0, "k2");
+        invisible.envelope_bytes = envelope_with_sender("port = 8080\n", "x\u{2028}y");
+        let error = kernel_propose_error(&agent, lane, &propose_cap, &invisible);
         assert_eq!(error.provider_code(), Some("live/shape"));
         assert_eq!(config.receipt_count(), 0);
     }

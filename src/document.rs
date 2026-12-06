@@ -99,7 +99,12 @@ pub fn value_to_canonical_bytes(value: &CoreValue) -> Result<Vec<u8>, Error> {
     let mut module = InfinityModule::new();
     let root = push_value(value, &mut module, 0)?;
     module.set_root(Some(root));
-    active_infinity::encode(&module).map_err(|_| Error::Payload("invalid document envelope".into()))
+    let bytes = active_infinity::encode(&module)
+        .map_err(|_| Error::Payload("invalid document envelope".into()))?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(Error::BudgetExceeded("payload"));
+    }
+    Ok(bytes)
 }
 
 /// Decode canonical Infinity bytes back into a bare Active value. Used by

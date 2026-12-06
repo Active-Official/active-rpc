@@ -584,6 +584,7 @@ impl Default for CallActor {
 /// `Debug` is written by hand: the payload is opaque bytes and a derived
 /// formatter would dump them into every provider log line (F-02). Formatting
 /// shows sizes, flags and a bounded method label.
+#[non_exhaustive]
 #[derive(Clone, PartialEq)]
 pub struct Call {
     /// Method name.

@@ -53,6 +53,24 @@ services refuse before evaluating; status publishes atomically; torn-tail
 bytes and the first break are host-facing; and the new decoders have fuzz
 targets.
 
+Round-2 re-review (Token Harbor DeepSeek): retained schema forms now
+carry the root cross-field `check` rules, so C045 can never be bypassed by
+a retained form; content identity is budget-independent (a re-minted or
+attenuated capability still sees a no-op/replay for the same content);
+evaluation depth/value budgets are clamped to the journal/bridge ceiling;
+the frame format adds a header integrity hash (v2), so a corrupted length
+is corruption, not a torn tail; deterministic record-too-large refusals do
+not degrade; rollback fetches only the two forms it needs; `journal()` is
+test-only; keys and sender claims reject invisible/reordering characters;
+`verify_chain` validates the receipt field shape; the schema-form decoder
+enforces its size/entry ceiling; and the documentation matches the
+implementation.
+
+**Breaking (unreleased):** `Call` is now `#[non_exhaustive]` and carries
+`pub actor: CallActor`. A downstream `Call { ... }` literal must use
+`Call::new`/`..`; ADR-0006 classifies this as a source-breaking change, so
+it is not part of the additive list below.
+
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,
 `Event::IntroSkipped`, `Value::memory_bytes`, `Channel::capacity`,

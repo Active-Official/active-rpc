@@ -27,14 +27,17 @@ would require `read-secrets` is refused rather than granted it.
 
 ## Transaction order
 
-A candidate is evaluated **strictly**: a schema, blob-bound, or
-closed-table violation is a receipted rejection, never a diagnostic on an
-applied value. Validate → journal the receipt and fsync → publish the
-pointer → return the receipt. A journal append/fsync error is ambiguous
-and fail-stop: nothing publishes, the service enters degraded state, and
-no further append is attempted until recovery verifies the chain. A
-deterministic byte-ceiling refusal (`live/journal-full`) writes nothing
-and does not degrade the service.
+A candidate is evaluated **strictly**: a schema, blob-bound,
+closed-table, or cross-field `check` violation is a receipted rejection,
+never a diagnostic on an applied value. The evaluator's depth and value
+budgets are clamped to the document bridge's representable ceiling, so a
+candidate cannot evaluate into a value the journal codec cannot decode.
+Validate → journal the receipt and fsync → publish the pointer → return
+the receipt. A journal append/fsync error is ambiguous and fail-stop:
+nothing publishes, the service enters degraded state, and no further
+append is attempted until recovery verifies the chain. A deterministic
+byte-ceiling or record-ceiling refusal (`live/journal-full`,
+`live/record-too-large`) writes nothing and does not degrade the service.
 
 A degraded service refuses every mutation before parsing or evaluating.
 
@@ -65,8 +68,11 @@ Provider refusals travel as the transport class `rpc/provider`; the
 inner code is available as `Error::provider_code()` and on the wire error
 envelope. The live-config codes are `live/shape`, `live/object`,
 `live/read-only`, `live/redact`, `live/path-scope`, `live/no-actor`,
-`live/degraded`, `live/journal`, `live/chain-broken`, and
-`live/idempotency-misuse`.
+`live/degraded`, `live/journal`, `live/journal-full`,
+`live/record-too-large`, and `live/idempotency-misuse`.
+`live/chain-broken` is a host-open error from `LiveConfig::open`, not a
+provider code: a broken chain opens degraded and mutations answer
+`live/degraded`.
 
 The client helpers `config_status`, `propose_config`, and
 `rollback_config` mint a descriptor for their own method name
@@ -98,11 +104,14 @@ and every mutation is refused with `live/no-actor` before a receipt.
 `FileJournal` is the durable journal: one append-only file, one framed
 record per receipt.
 
-- Frame: `ARLC` magic, format version (u16), record length (u32), record
-  bytes, and a 32-byte BLAKE3 integrity hash over the domain, header, and
-  record. A record is capped at 96 MiB before allocation or write; the
-  whole journal defaults to a 1 GiB ceiling (`with_max_bytes`), and an
-  append that would cross it returns `live/journal-full` without writing.
+- Frame: `ARLC` magic, format version (u16), record length (u32), an
+  8-byte header integrity hash, the record bytes, and a 32-byte BLAKE3
+  frame integrity hash over the domain, header, and record. The header
+  hash distinguishes a damaged length field (corruption) from a short
+  append (torn tail). A record is checked against the 96 MiB ceiling
+  before the write; the whole journal defaults to a 1 GiB ceiling
+  (`with_max_bytes`), and an append that would cross it returns
+  `live/journal-full` without writing.
 - Every append seeks to the end, writes one frame, fsyncs the file, and
   asks the platform to flush the parent directory. The service holds the
   exclusive single-writer lock for its lifetime; a second opener refuses
@@ -112,13 +121,14 @@ record per receipt.
   world-writable. New unix files are created with mode 0600. The file
   identity is pinned at open and rechecked before every append, so a
   swapped path is detected rather than written through.
-- Recovery walks frames from the start, verifies every integrity hash and
-  the receipt chain, and truncates only a **short** final frame (header,
-  body, or hash not fully present): that record was never published. A
-  complete final frame whose integrity hash mismatches, an invalid header,
-  or an undecodable record is chain corruption and is never deleted;
-  mutations are refused. Torn-tail repair reports the truncated byte count
-  through a host-facing accessor.
+- Recovery walks frames from the start, verifies every header and frame
+  integrity hash and the receipt chain, and truncates only a **short**
+  final frame (header, body, or hash not fully present): that record was
+  never published. A complete final frame whose integrity hash mismatches,
+  a damaged header (including a corrupted length), an invalid magic or
+  version, or an undecodable record is chain corruption and is never
+  deleted; mutations are refused. Torn-tail repair reports the truncated
+  byte count through a host-facing accessor.
 - A chain that fails verification opens the service in the fail-stop
   degraded state rather than aborting the start: status reports
   `degraded = true`, generation 0, and the genesis head, while
@@ -126,8 +136,15 @@ record per receipt.
   `live/degraded`. The unverified prefix is not republished.
 - The journal carries redacted snapshot payloads only: the canonical
   redacted value plus the schema-only extraction. Source text, comments,
-  and secret literals never reach the file. A refused secret-bearing
-  candidate leaves only its code receipt.
+  and secret literals never reach the file; schema contract text (names,
+  patterns, descriptions, versions, check sources) is retained by design
+  and swept for material. A refused secret-bearing candidate leaves only
+  its code receipt.
+- There is no automatic rotation or pruning in v1. When the byte ceiling
+  is reached, an operator archives the file and starts a new chain; the
+  archive keeps the old audit trail and the new service reports genesis.
+  Recovery is O(journal) and retains a receipt per key for the life of the
+  chain.
 
 `MemoryJournal` remains for tests and for explicitly non-durable use; its
 constructor name carries that truth.
