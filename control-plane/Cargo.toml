@@ -24,3 +24,9 @@ ureq = { version = "2", features = ["json"] }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+# Development-only: resolve the unpublished core/Infinity APIs from the
+# sibling trees, exactly as the root manifest does.
+[patch.crates-io]
+active-core = { path = "../../../SOLID/active-core" }
+active-infinity = { path = "../../Active-Infinity" }

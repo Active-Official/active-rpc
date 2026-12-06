@@ -19,3 +19,9 @@ quic = ["active-rpc/quic"]
 
 [dependencies]
 active-rpc = { path = "../..", version = "2.3.0", default-features = false }
+
+# Development-only: resolve the unpublished core/Infinity APIs from the
+# sibling trees, exactly as the root manifest does.
+[patch.crates-io]
+active-core = { path = "../../../../SOLID/active-core" }
+active-infinity = { path = "../../../Active-Infinity" }
