@@ -4257,6 +4257,29 @@ mod tests {
     }
 
     #[test]
+    fn a_candidate_deeper_than_the_bridge_is_receipted_refused() {
+        let config = LiveConfig::open(MemoryJournal::new()).expect("open");
+        let depth = crate::wire::MAX_VALUE_DEPTH + 8;
+        let source = format!("v = {}1{}\n", "[".repeat(depth), "]".repeat(depth));
+        let receipt = config
+            .propose(&actor(), &propose(&source, 0, "k1"), &budget())
+            .expect("receipt");
+        assert_eq!(receipt.outcome, LiveOutcome::Rejected);
+        assert!(!receipt.codes.is_empty());
+        assert!(config.current().is_none());
+        verify_chain(config.journal().records()).expect("chain verifies");
+    }
+
+    #[test]
+    fn a_value_past_the_canonical_ceiling_is_refused_without_a_journal() {
+        let value = Value::String("x".repeat(crate::document::MAX_DOCUMENT_BYTES + 1));
+        assert!(matches!(
+            crate::document::value_to_canonical_bytes(&value),
+            Err(crate::Error::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
     fn a_schema_invalid_candidate_is_rejected_in_strict_mode() {
         let config = LiveConfig::open(MemoryJournal::new()).expect("open");
         let receipt = config

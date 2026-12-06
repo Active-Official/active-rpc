@@ -193,6 +193,11 @@ would be an oracle). Two different malformed candidates under one key
 therefore replay the same refusal, and the key is burned: a later valid
 candidate must use a new key.
 
+`LivePolicy` returns stable identifiers from a host namespace, never
+data. Codes are validated to a bounded ASCII charset and are sorted and
+deduplicated before hashing; a host that derives a code from a value is a
+host defect outside the service's trust boundary.
+
 ## Rollback re-validation
 
 Compatibility compares the current schema to the target, the direction

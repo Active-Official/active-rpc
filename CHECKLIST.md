@@ -262,3 +262,18 @@
   `Active-Official/active-rpc` and `RatioArtificiosa/active-rpc` at signed tag
   `v1.1.5` with a CycloneDX SBOM attached to the release.
 - Reserved names: `active-infinity-cli` 0.1.0 and `active-rpc-cli` 0.1.0.
+
+---
+
+## Relay 8 - L-P59 live config (2026-12-06)
+
+- [x] **L-P59.C** Transactions, receipt chain, CAS, idempotency, rollback,
+  status, unit and concurrency tests.
+- [x] **L-P59.D** Durable `FileJournal` (framing, header + frame hashes,
+  fsync, security, recovery, torn tail, degraded open), canaries.
+- [x] **L-P59.E** Provider, exact wire shapes, client helpers, actor
+  derivation, capability suite, TCP loopback.
+- [x] **L-P59.F** Docs/changelog, schema-check retention, two independent
+  Token Harbor DeepSeek review rounds with every finding closed, codec
+  canary, fuzz targets. CI: SOLID green; RPC red only on the Infinity
+  sibling clone until the 320 push.

@@ -140,3 +140,13 @@ enforces both halves.
     Each is a documented gap rather than untested behaviour being claimed as
     tested (round 9, R-09 #8-#10).
 
+
+## Relay 8 - L-P59 live config
+
+| Phase | State | Evidence |
+|---|---|---|
+| C state machine | complete | `src/live_config.rs`; 59 unit/provider/client/TCP tests |
+| D journal | complete | framed v2 journal, header+frame hashes, fsync, security, recovery, canaries |
+| E provider/wire | complete | three grants, exact maps, client helpers, `CallActor`, TCP loopback |
+| F review | complete | two Token Harbor DeepSeek rounds; HIGH/MEDIUM/LOW closed; codec canary; fuzz targets |
+| Release | pending | RPC CI remains red on the old Infinity sibling clone until the 320 alignment push; no version bump or publish |
