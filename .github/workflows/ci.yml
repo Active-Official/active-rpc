@@ -312,19 +312,6 @@ jobs:
           repository: Active-Official/active-infinity
           ref: main
           path: active-infinity
-      # RELAY-7: the document adapter patches active-core and active-infinity
-      # to the local sibling trees, so both are cloned at the relative paths
-      # the manifest names (../../SOLID and ../Active-Infinity).
-      - name: Checkout sibling Active trees (RELAY-7)
-        shell: bash
-        run: |
-          if command -v cygpath >/dev/null 2>&1; then
-            WS="$(cygpath -u "$GITHUB_WORKSPACE")"
-          else
-            WS="$GITHUB_WORKSPACE"
-          fi
-          git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - name: Shared scripts agree with active-infinity
         run: python3 scripts/check_shared_scripts.py --other-repo active-infinity
 
