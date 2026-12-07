@@ -71,6 +71,21 @@ implementation.
 `Call::new`/`..`; ADR-0006 classifies this as a source-breaking change, so
 it is not part of the additive list below.
 
+Round-3 re-review (Token Harbor DeepSeek): `LiveConfig::open_with_head`
+pins an externally learned chain head, so a wipe, valid-prefix truncation,
+transplant, or forged append is refused (the unkeyed chain has no other
+external anchor); the journal refuses a group-writable parent and compares
+the pre-open and opened file identity, closing the lstat/open swap; actors
+are validated before a receipt (empty/control/invisible stable or
+correlation is refused); the evaluator's total value size is clamped to
+the Infinity node ceiling and encode failures are deterministic
+`live/record-too-large`; the default journal ceiling is 128 MiB and open
+moves receipts instead of cloning them; a target pruned during rollback is
+a receipted refusal; a refusal always carries a stable code; a poisoned
+meta/writer guard marks the service degraded; record lengths are checked
+before writing; and the content-identity budget is frozen with a golden
+hash vector.
+
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,
 `Event::IntroSkipped`, `Value::memory_bytes`, `Channel::capacity`,

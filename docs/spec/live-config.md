@@ -16,7 +16,10 @@ and operators see. The Rust API documentation is normative for shapes.
 | `config_propose` | `["config_propose"]` | `false` | canonical `DocumentEnvelope` bytes |
 | `config_rollback` | `["config_rollback"]` | `false` | empty |
 
-The three grants are disjoint; attenuation narrows only. A proposal
+Status is separated from both mutations by `read_only`; propose and
+rollback are separate methods that a host may grant together, but neither
+implies the other and the code never requires a combined grant.
+Attenuation narrows only. A proposal
 envelope declares exactly `capabilities = ["evaluate"]`, and the
 evaluator holds exactly that authority for candidate evaluation. A
 candidate that reads a secret or the environment (`secret(...)`,
@@ -72,7 +75,8 @@ envelope. The live-config codes are `live/shape`, `live/object`,
 `live/record-too-large`, and `live/idempotency-misuse`.
 `live/chain-broken` is a host-open error from `LiveConfig::open`, not a
 provider code: a broken chain opens degraded and mutations answer
-`live/degraded`.
+`live/degraded`. The provider error mapping keeps the code as a defensive
+arm, unreachable after a successful open.
 
 The client helpers `config_status`, `propose_config`, and
 `rollback_config` mint a descriptor for their own method name
