@@ -43,6 +43,7 @@ dependencies = [
  "active-infinity",
  "active-rpc-dir-sync",
  "active-rpc-file-identity",
+ "active-rpc-key-acl",
  "active-rpc-liveness",
  "active-rpc-process-tree",
  "blake3",
@@ -86,6 +87,13 @@ dependencies = [
  "blake3",
  "libfuzzer-sys",
  "rustls-pki-types",
+]
+
+[[package]]
+name = "active-rpc-key-acl"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

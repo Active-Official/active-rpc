@@ -1,16 +1,22 @@
-//! The Windows half of the receipt-key permission check (XPL-RPC-09).
+//! The Windows half of the receipt-key and live-config journal permission
+//! handling (XPL-RPC-09, L-P59).
 //!
 //! The CLI refuses a receipt key other accounts can read: on unix the mode
 //! must be `0600` (`mode & 0o077 == 0`); on Windows the file's DACL must
 //! grant read access to nobody but the file's owner — plus `SYSTEM` and
 //! `Administrators`, explicitly allow-listed, because a file created by an
 //! ordinary account normally carries their ACEs too and they are the
-//! machine's own accounts, not other users. Stable `std` exposes no ACL,
-//! so the one probe lives in this crate — the boundary for it — with a safe
-//! API, one function, and the `unsafe` confined to that function and its
-//! helpers, each with its safety argument (same shape as `file-identity`,
-//! XPL-RPC-08). Nothing else in the workspace needs an
-//! ACL check through FFI, so nothing else needs this crate.
+//! machine's own accounts, not other users. Stable `std` exposes no ACL, so
+//! the probe and the owner-only rewrite live in this crate — the boundary
+//! for them — with safe APIs and the `unsafe` confined to their functions
+//! and helpers, each with its safety argument (same shape as `file-identity`,
+//! XPL-RPC-08).
+//!
+//! [`restrict_key_file_acl`] is the creation-side companion: it replaces an
+//! inherited DACL (for example a `%TEMP%` directory that grants
+//! `BUILTIN\Users` read) with a protected DACL whose only ACE grants the
+//! file's owner full access. A live-config journal calls it at open before
+//! any journal data is written, then verifies with [`check_key_file_acl`].
 //!
 //! Contract of [`check_key_file_acl`]: `Ok(())` when no ACE in the file's
 //! DACL grants read access to any SID but the owner, `SYSTEM`

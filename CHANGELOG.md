@@ -45,7 +45,7 @@ not a torn tail, and is never deleted; undecodable records open degraded;
 the record encoder and decoder share the code-count ceiling; the chain
 binds the payload result hash, candidate hash, schema form hash, and
 rollback target; a rollback whose value matches but whose schema form
-differs mints instead of reporting no-op; `FileJournal` has a 1 GiB byte
+differs mints instead of reporting no-op; `FileJournal` has a byte
 ceiling with a non-degrading `live/journal-full`; the stable actor uses
 only a **verified** fingerprint; the correlation field is an opaque hash
 of the capability id; sender claims are capped at 256 bytes; degraded
