@@ -86,9 +86,11 @@ provider code: a broken chain opens degraded and mutations answer
 arm, unreachable after a successful open.
 
 The client helpers `config_status`, `propose_config`, and
-`rollback_config` mint a descriptor for their own method name
-(`descriptor_for`), set `read_only` correctly, carry the envelope bytes
-as the propose payload, and decode the exact response map.
+`rollback_config` mint a descriptor narrowed to their own method, set
+`read_only` correctly, carry the envelope bytes as the propose payload,
+and decode the exact response map. They accept a lane for API symmetry;
+the request is a prebuilt envelope, so lane budget accounting remains the
+host's responsibility.
 
 A receipt's `sender_claim` is the envelope `sender.id` verbatim, capped at
 256 bytes; a longer claim is a provider shape refusal before any receipt.
