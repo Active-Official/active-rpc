@@ -492,7 +492,7 @@ unsafe fn sid_string(sid: PSID) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::check_key_file_acl;
+    use super::{check_key_file_acl, restrict_key_file_acl};
     #[cfg(windows)]
     use super::{DACL_SECURITY_INFORMATION, SE_FILE_OBJECT};
 
@@ -562,6 +562,36 @@ mod tests {
         restrict_to_owner(&path);
         let file = std::fs::File::open(&path).expect("open");
         assert_eq!(check_key_file_acl(&file), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The production setter removes an inherited/added `Users` read ACE.
+    /// The file is opened with `WRITE_DAC` (what `SetSecurityInfo` needs);
+    /// the check refuses before the rewrite and passes after it.
+    #[cfg(windows)]
+    #[test]
+    fn restrict_rewrites_a_users_readable_acl_to_owner_only() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = sandbox("restrict");
+        let path = dir.join("key.txt");
+        std::fs::write(
+            &path,
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .expect("write");
+        let path_arg = path.to_str().expect("path");
+        icacls(&[path_arg, "/grant", "*S-1-5-32-545:(R)"]);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .access_mode(0x8000_0000 | 0x4000_0000 | 0x0004_0000)
+            .open(&path)
+            .expect("open with WRITE_DAC");
+        assert!(check_key_file_acl(&file).is_err(), "Users can read it");
+
+        restrict_key_file_acl(&file).expect("owner-only DACL");
+        assert_eq!(check_key_file_acl(&file), Ok(()));
+        drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
