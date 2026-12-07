@@ -44,6 +44,13 @@ byte-ceiling or record-ceiling refusal (`live/journal-full`,
 
 A degraded service refuses every mutation before parsing or evaluating.
 
+Idempotency is consulted after evaluation: a replay must be evaluable under
+the present grant. Replaying a validated request under a narrower grant
+that cannot evaluate it returns `live/idempotency-misuse`, not the
+original receipt; retry with the original grant or a new key. A replay
+under a grant that can evaluate the same content returns the stored
+receipt.
+
 ## Wire shapes
 
 All operations take exactly one argument, a map with exactly the listed
@@ -113,7 +120,7 @@ record per receipt.
   frame integrity hash over the domain, header, and record. The header
   hash distinguishes a damaged length field (corruption) from a short
   append (torn tail). A record is checked against the 96 MiB ceiling
-  before the write; the whole journal defaults to a 1 GiB ceiling
+  before the write; the whole journal defaults to a 128 MiB ceiling
   (`with_max_bytes`), and an append that would cross it returns
   `live/journal-full` without writing.
 - Every append seeks to the end, writes one frame, fsyncs the file, and
@@ -150,8 +157,19 @@ record per receipt.
   Recovery is O(journal) and retains a receipt per key for the life of the
   chain.
 
-`MemoryJournal` remains for tests and for explicitly non-durable use; its
-constructor name carries that truth.
+`MemoryJournal` is a test journal. Its constructor name says `Memory`: it
+loses the chain on restart. Use `FileJournal` for a durable service.
+
+### Pinning the head
+
+The chain is unkeyed. A host that must detect a wipe, a valid-prefix
+truncation, a transplant from another journal, or a forged append pins the
+head it last observed (from `chain_head()`) outside the journal and opens
+with `LiveConfig::open_with_head`. Re-pin after every mutation; a stale
+pin rejects later legitimate generations, and a host that never pins gets
+accidental-corruption detection only. A privileged operator who can write
+the journal and choose a new chain is outside the v1 threat model
+(relay §11.1).
 
 ## Receipt chain
 
@@ -182,7 +200,7 @@ budget, and compatibility codes keep their existing meanings (`E0xx`,
 | `live/pruned-target` | rejection | A rollback named a generation older than the retained window. |
 | `live/unknown-target` | rejection | A rollback named a generation that never existed, or no previous distinct generation exists. |
 | `live/policy-denied` | rejection | Host policy refused the candidate without supplying a more specific code. |
-| `live/journal-full` | provider error | The append would cross the journal byte ceiling (default 1 GiB). Nothing was written and the service is not degraded. |
+| `live/journal-full` | provider error | The append would cross the journal byte ceiling (default 128 MiB). Nothing was written and the service is not degraded. |
 | `C048` | info | A schema block appeared where the previous generation declared none. Never blocks. |
 | `C049` | error | A schema block was removed. Breaking; refused unless policy allows breaking changes. |
 

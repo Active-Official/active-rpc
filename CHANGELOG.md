@@ -86,6 +86,17 @@ meta/writer guard marks the service degraded; record lengths are checked
 before writing; and the content-identity budget is frozen with a golden
 hash vector.
 
+Final verification round (Token Harbor DeepSeek): on Windows the journal's
+DACL is rewritten to a protected owner-only DACL and checked with the same
+helper as the receipt key; `LiveConfig::open` republishes the verified
+chain rather than trusting a journal-reported current; a replay under a
+narrower grant is documented `live/idempotency-misuse`; `verify_chain`
+validates the actor, the outcome/operation pairing, and the retained form
+size; a pruned auto-picked target reports `live/pruned-target`; the client
+helpers narrow the descriptor to the called method; the schema-form arena
+count is bounded by the remaining bytes; docs state the 128 MiB ceiling,
+the pinned-head procedure, and the replay ordering.
+
 Additive API (minor bump per ADR-0006): `Event::ReceiptsDropped`,
 `Event::ReceiptsDisabled`, `Event::ReceiptsEnabled`,
 `Event::IntroSkipped`, `Value::memory_bytes`, `Channel::capacity`,

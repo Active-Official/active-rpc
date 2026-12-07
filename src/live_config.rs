@@ -459,8 +459,8 @@ pub struct RecoveredState {
     pub truncated_bytes: u64,
 }
 
-/// An in-memory journal for tests and explicitly non-durable use. Loses the
-/// chain on restart; the constructor name carries that truth.
+/// An in-memory journal for tests and explicitly non-durable use. Its name
+/// says `Memory`: it loses the chain on restart.
 #[derive(Debug, Default)]
 pub struct MemoryJournal {
     records: Vec<JournalRecord>,
@@ -597,8 +597,9 @@ impl<J: LiveJournal> std::fmt::Debug for LiveConfig<J> {
 
 impl<J: LiveJournal> LiveConfig<J> {
     /// Open over a journal after verifying its chain, with the default
-    /// policy and retention. A broken chain refuses to open; the caller
-    /// reports the first break.
+    /// policy and retention. A broken chain opens degraded so status can
+    /// report it; use `open_with_head` to refuse it outright. History is
+    /// never truncated.
     pub fn open(journal: J) -> Result<Self, LiveError> {
         Self::with_policy(journal, std::sync::Arc::new(DefaultPolicy))
     }
@@ -677,10 +678,13 @@ impl<J: LiveJournal> LiveConfig<J> {
         };
         let RecoveredState {
             records,
-            current: recovered_current,
+            current: _,
             truncated_bytes,
         } = recovered;
         let receipt_count = records.len() as u64;
+        // Publish only the generation the verified receipt chain republished;
+        // a third-party LiveJournal cannot inject a mismatched `current`.
+        let current = republish(&records);
         let chain_head = records
             .last()
             .map(|record| record.receipt.receipt_hash.clone())
@@ -714,7 +718,7 @@ impl<J: LiveJournal> LiveConfig<J> {
         }
         prune(&mut history, &mut forms, retention);
         Ok(Self {
-            current: RwLock::new(recovered_current.map(std::sync::Arc::new)),
+            current: RwLock::new(current.map(std::sync::Arc::new)),
             meta: Mutex::new(Meta {
                 history,
                 forms,
@@ -1530,10 +1534,7 @@ impl<J: LiveJournal> LiveConfig<J> {
                     .map(|snapshot| snapshot.generation)
                     .min()
                     .unwrap_or(0);
-                let code = if request
-                    .target_generation
-                    .is_some_and(|requested| requested < earliest)
-                {
+                let code = if target.generation < earliest {
                     CODE_PRUNED_TARGET
                 } else {
                     CODE_UNKNOWN_TARGET
@@ -1857,6 +1858,11 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
             if &payload.result_hash != after {
                 return fail("payload result hash disagrees with the receipt");
             }
+            if payload.schema_form.len()
+                > active_core::convert::schema_extract::MAX_SCHEMA_FORM_BYTES
+            {
+                return fail("retained schema form exceeds its size ceiling");
+            }
             match &payload.schema_hash {
                 Some(hash) => {
                     if hash
@@ -1873,11 +1879,15 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
                     }
                 }
             }
-            match (receipt.operation, receipt.target_generation) {
-                (LiveOperation::Propose, None) => {}
-                (LiveOperation::Rollback, Some(target))
+            match (
+                receipt.outcome,
+                receipt.operation,
+                receipt.target_generation,
+            ) {
+                (LiveOutcome::Applied, LiveOperation::Propose, None) => {}
+                (LiveOutcome::RolledBack, LiveOperation::Rollback, Some(target))
                     if minted.contains(&target) && target < receipt.generation_after => {}
-                _ => return fail("a minted generation has an invalid target"),
+                _ => return fail("a minted generation has an invalid outcome/operation"),
             }
             minted.insert(receipt.generation_after);
         } else if record.snapshot.is_some() {
@@ -1895,8 +1905,8 @@ pub fn verify_chain(records: &[JournalRecord]) -> Result<(), LiveError> {
         if validate_key(&receipt.idempotency_key).is_err() {
             return fail("receipt idempotency key is invalid");
         }
-        if receipt.actor.stable.is_empty() || receipt.actor.correlation.is_empty() {
-            return fail("receipt actor identity is empty");
+        if validate_actor(&receipt.actor).is_err() {
+            return fail("receipt actor identity is invalid");
         }
         if let Some(claim) = &receipt.sender_claim {
             if claim.len() > MAX_SENDER_CLAIM_BYTES
@@ -2316,7 +2326,12 @@ impl FileJournal {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            // GENERIC_READ | GENERIC_WRITE | WRITE_DAC: the journal needs the
+            // DACL right to replace an inherited read-for-Users ACE with an
+            // owner-only one.
+            options
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .access_mode(0x8000_0000 | 0x4000_0000 | 0x0004_0000);
         }
         let file = options.open(&path).map_err(|_| LiveError::Journal)?;
         let meta = file.metadata().map_err(|_| LiveError::Journal)?;
@@ -2326,6 +2341,12 @@ impl FileJournal {
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(LiveError::Journal);
             }
+            // A file created under an inherited DACL (for example a Users:RX
+            // temp directory) is rewritten to owner-only before any journal
+            // data is written, then verified with the same check the CLI uses
+            // for its receipt key.
+            active_rpc_key_acl::restrict_key_file_acl(&file).map_err(|_| LiveError::Journal)?;
+            active_rpc_key_acl::check_key_file_acl(&file).map_err(|_| LiveError::Journal)?;
         }
         if !meta.file_type().is_file() {
             return Err(LiveError::Journal);
@@ -3007,7 +3028,7 @@ impl<J: LiveJournal + 'static> crate::kernel::Provider for LiveConfigProvider<J>
                 }
                 let actor = self.actor(call)?;
                 if call.payload.len() > crate::document::MAX_DOCUMENT_BYTES {
-                    return Err(Error::BudgetExceeded("payload"));
+                    return Err(provider_error("live/record-too-large"));
                 }
                 let request = propose_request(call)?;
                 let receipt = self
@@ -3452,10 +3473,15 @@ fn exchange(
 ) -> RpcResult<RpcValue> {
     static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let request_id = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let descriptor = agent.descriptor_for(cap, method)?;
+    // A descriptor is permission for this call, not a copy of every method
+    // the capability holds: advertise exactly the method on the wire.
+    let mut descriptor = descriptor;
+    descriptor.methods = std::iter::once(method.to_string()).collect();
     let mut request =
         crate::wire::Envelope::request(request_id, method, vec![Arg::Value(RpcValue::Map(map))]);
     request.payload = payload;
-    request.caps = vec![agent.descriptor_for(cap, method)?];
+    request.caps = vec![descriptor];
     request.read_only = read_only;
     request.redact = false;
     transport.send(&request)?;
@@ -5039,6 +5065,17 @@ mod tests {
         drop_dir(&path);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_created_journal_has_an_owner_only_acl() {
+        // `FileJournal::open` rewrites an inherited DACL to an owner-only,
+        // protected one; the check would refuse the journal otherwise.
+        let path = temp_journal_path("acl");
+        let journal = FileJournal::open(&path).expect("owner-only journal");
+        drop(journal);
+        drop_dir(&path);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_group_writable_parent_is_refused() {
@@ -5075,6 +5112,75 @@ mod tests {
             Err(LiveError::Shape("actor"))
         );
         assert_eq!(config.receipt_count(), 0);
+    }
+
+    #[test]
+    fn a_valid_prefix_truncation_and_a_transplant_are_refused_by_the_pin() {
+        let path = temp_journal_path("prefix");
+        let journal = FileJournal::open(&path).expect("open journal");
+        let config = LiveConfig::open(journal).expect("open service");
+        config
+            .propose(&actor(), &propose("port = 8080\n", 0, "k1"), &budget())
+            .expect("first");
+        config
+            .propose(&actor(), &propose("port = 9090\n", 1, "k2"), &budget())
+            .expect("second");
+        let head = config.chain_head();
+        drop(config);
+
+        let bytes = std::fs::read(&path).expect("read");
+        let first_len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as u64;
+        let first_end = FRAME_HEADER_BYTES as u64 + first_len + FRAME_HASH_BYTES as u64;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_len(first_end)
+            .expect("truncate to a frame boundary");
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        assert!(matches!(
+            LiveConfig::open_with_head(journal, &head),
+            Err(LiveError::ChainBroken { .. })
+        ));
+
+        let other = temp_journal_path("transplant");
+        let journal = FileJournal::open(&other).expect("open other");
+        let config = LiveConfig::open(journal).expect("open other service");
+        config
+            .propose(&actor(), &propose("port = 7070\n", 0, "k9"), &budget())
+            .expect("other");
+        let other_head = config.chain_head();
+        drop(config);
+        let journal = FileJournal::open(&path).expect("reopen journal");
+        assert!(matches!(
+            LiveConfig::open_with_head(journal, &other_head),
+            Err(LiveError::ChainBroken { .. })
+        ));
+        drop_dir(&path);
+        drop_dir(&other);
+    }
+
+    #[test]
+    fn the_client_helpers_narrow_the_descriptor_to_their_method() {
+        let (agent, provider_id, _status_cap, _propose_cap, _rollback, lane, _config) =
+            live_agent();
+        let wide = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_STATUS, CONFIG_PROPOSE]).read_only(),
+            )
+            .expect("wide cap");
+        let reported = kernel_status(&agent, lane, &wide);
+        let mut transport = CannedTransport {
+            value: status_value(&reported).expect("status value"),
+            request: None,
+            queued: None,
+        };
+        let _ = config_status(&agent, lane, &wide, &mut transport).expect("status");
+        let descriptor = &transport.request.expect("request").caps[0];
+        assert_eq!(descriptor.methods.len(), 1);
+        assert!(descriptor.methods.contains(CONFIG_STATUS));
     }
 
     #[test]
@@ -5186,12 +5292,57 @@ mod tests {
 
         let mut changed_no_op = receipt(1, GENESIS_RECEIPT_HASH, None, LiveOutcome::NoOp, 0);
         changed_no_op.result_hash_after = Some("sha256:different".to_string());
-        let record = JournalRecord {
+        let changed_record = JournalRecord {
             receipt: changed_no_op,
             snapshot: None,
         };
         assert!(matches!(
-            verify_chain(&[record]),
+            verify_chain(&[changed_record]),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+
+        let mut wrong_pair = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
+        wrong_pair.receipt.operation = LiveOperation::Rollback;
+        wrong_pair.receipt.target_generation = Some(0);
+        let snapshot_hash = wrong_pair
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .computed_hash()
+            .unwrap();
+        wrong_pair.receipt.receipt_hash = wrong_pair
+            .receipt
+            .computed_hash_with_snapshot_hash(Some(&snapshot_hash));
+        assert!(matches!(
+            verify_chain(&[wrong_pair]),
+            Err(LiveError::ChainBroken { sequence: 1, .. })
+        ));
+
+        let mut oversized_actor = record(receipt(
+            1,
+            GENESIS_RECEIPT_HASH,
+            None,
+            LiveOutcome::Applied,
+            0,
+        ));
+        oversized_actor.receipt.actor.stable = "x".repeat(MAX_ACTOR_BYTES + 1);
+        let snapshot_hash = oversized_actor
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .computed_hash()
+            .unwrap();
+        oversized_actor.receipt.receipt_hash = oversized_actor
+            .receipt
+            .computed_hash_with_snapshot_hash(Some(&snapshot_hash));
+        assert!(matches!(
+            verify_chain(&[oversized_actor]),
             Err(LiveError::ChainBroken { sequence: 1, .. })
         ));
     }
@@ -5766,6 +5917,32 @@ mod tests {
             Some("sha256:98639a661534f9876fadabd8b7af84ff1e24d820bcf39cf07c27481d5f2bcbb5"),
             "the content identity must not drift with budget defaults or the caller's grant"
         );
+    }
+
+    #[test]
+    fn a_replay_under_a_narrower_grant_is_documented_misuse() {
+        let (agent, provider_id, _status_cap, propose_cap, _rollback, lane, _config) = live_agent();
+        let source = format!("v = \"{}\"\n", "x".repeat(1536 * 1024));
+        kernel_propose(&agent, lane, &propose_cap, &propose(&source, 0, "k1"));
+        let strict = agent
+            .mint(
+                provider_id,
+                LIVE_CONFIG_OBJECT,
+                CapAttrs::new(&[CONFIG_PROPOSE]).with_budget(crate::budget::Budget {
+                    max_calls: 1_000,
+                    max_bytes: 8 << 20,
+                    max_wall_ms: 5_000,
+                    max_nodes: 100_000,
+                    max_depth: 256,
+                    max_array_len: 100_000,
+                    max_value_size: 1 << 20,
+                }),
+            )
+            .expect("strict cap");
+        // Evaluation precedes the idempotency lookup; a replay that cannot
+        // be evaluated under the present grant is misuse, not a replay.
+        let error = kernel_propose_error(&agent, lane, &strict, &propose(&source, 0, "k1"));
+        assert_eq!(error.provider_code(), Some("live/idempotency-misuse"));
     }
 
     #[test]

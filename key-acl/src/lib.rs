@@ -51,14 +51,15 @@ use windows_sys::Win32::NetworkManagement::NetManagement::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
-    AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, IsWellKnownSid,
-    LookupAccountSidW, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE,
+    AclSizeInformation, AddAccessAllowedAce, CreateWellKnownSid, EqualSid, GetAce,
+    GetAclInformation, GetLengthSid, InitializeAcl, IsWellKnownSid, LookupAccountSidW,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+    ACL_REVISION, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
@@ -75,6 +76,87 @@ use windows_sys::Win32::System::SystemServices::{
     SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE, SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE,
     SYSTEM_SCOPED_POLICY_ID_ACE_TYPE,
 };
+
+/// Restrict an existing file's DACL to the file's owner (plus the
+/// administrative accounts the check allow-lists implicitly through
+/// ownership). This is the creation-side companion to
+/// [`check_key_file_acl`]: a file created under a directory whose inherited
+/// DACL grants other local accounts read is rewritten to an owner-only
+/// DACL before the caller writes any key or journal data.
+///
+/// On any other platform this is a no-op; the unix caller creates with
+/// `0600`.
+#[cfg(windows)]
+pub fn restrict_key_file_acl(file: &std::fs::File) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: `GetSecurityInfo` reads the owner SID and security descriptor
+    // from a live handle; the descriptor is freed before returning.
+    // `InitializeAcl` initializes a zeroed, 4-byte-aligned buffer sized for
+    // the ACL header plus one ACCESS_ALLOWED_ACE and the owner SID;
+    // `AddAccessAllowedAce` writes that one ACE; `SetSecurityInfo` applies
+    // the buffer as the file's DACL. Every pointer is to a live local or to
+    // the buffer; none outlives the call.
+    unsafe {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if status != 0 || owner.is_null() {
+            let _ = LocalFree(descriptor);
+            return Err(format!(
+                "cannot read the file owner (GetSecurityInfo error {status}); refusing to leave a key readable by other accounts"
+            ));
+        }
+        let sid_len = GetLengthSid(owner) as usize;
+        let acl_len = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        let words = acl_len.div_ceil(std::mem::size_of::<u32>());
+        let mut buffer = vec![0u32; words];
+        let acl = buffer.as_mut_ptr() as *mut ACL;
+        let initialized = InitializeAcl(acl, acl_len as u32, ACL_REVISION);
+        let added =
+            initialized != 0 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, owner) != 0;
+        let status = if added {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null_mut(),
+            )
+        } else {
+            u32::MAX
+        };
+        let _ = LocalFree(descriptor);
+        if !added {
+            return Err("cannot build an owner-only DACL for the file".to_string());
+        }
+        if status != 0 {
+            return Err(format!(
+                "cannot set the file's owner-only DACL (SetSecurityInfo error {status})"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// See the Windows implementation: no ACL exists here, so the unix mode is
+/// the whole restriction.
+#[cfg(not(windows))]
+pub fn restrict_key_file_acl(_file: &std::fs::File) -> Result<(), String> {
+    Ok(())
+}
 
 /// The Windows half of the receipt-key permission check: `Ok(())` when
 /// only the file's owner (plus `SYSTEM`, `Administrators`, and members of
