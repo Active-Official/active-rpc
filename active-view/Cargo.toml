@@ -1,0 +1,31 @@
+[package]
+name = "active-view"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Active multi-modal views: human formatter, agent JSON wrapper, and canonical machine image"
+repository = "https://github.com/Active-Official/active-rpc"
+
+[workspace]
+
+[lib]
+name = "active_view"
+path = "src/lib.rs"
+
+[[bin]]
+name = "active-view"
+path = "src/main.rs"
+
+[dependencies]
+active-core = { path = "../../../SOLID/active-core", version = "1.4.0" }
+active-rpc = { path = "..", version = "2.3.0", default-features = false }
+serde_json = { version = "1.0", features = ["preserve_order", "unbounded_depth"] }
+
+[dev-dependencies]
+proptest = "1"
+
+[patch.crates-io]
+active-core = { path = "../../../SOLID/active-core" }
+active-infinity = { path = "../../Active-Infinity" }

@@ -428,7 +428,7 @@ jobs:
           cargo install cargo-audit --version 0.22.2 --locked
           cargo install cargo-deny --version 0.20.2 --locked
       # The script runs `cargo deny check` + `cargo audit` for the root AND
-      # every sub-crate (cli, control-plane, fuzz), each with the root
+      # every sub-crate (cli, control-plane, fuzz, active-view), each with the root
       # deny.toml plus that crate's overlay (scripts/supply-chain/). A
       # root-only run never sees the sub-crates' lockfiles, so a banned
       # crate or unapproved license in a sub-crate passed silently
@@ -515,6 +515,52 @@ jobs:
         run: python -m pip install --quiet pillow==12.3.0
       - name: README, theme-pair and logo integrity gate
         run: python scripts/check_presentation.py
+  active-view:
+    runs-on: ubuntu-latest
+    env:
+      SOLID_ANCESTOR: 5a6d985cd94df60c9f588c78de83457638e39bf2
+      INFINITY_ANCESTOR: 009aba1b84cc3d4fea75d568b0401770be739fcf
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Checkout sibling Active trees (L-P56)
+        shell: bash
+        run: |
+          if command -v cygpath >/dev/null 2>&1; then
+            WS="$(cygpath -u "$GITHUB_WORKSPACE")"
+          else
+            WS="$GITHUB_WORKSPACE"
+          fi
+          if [ "${{ github.repository_owner }}" = "Active-Official" ]; then SOLID_REPO=active; elif [ "${{ github.repository_owner }}" = "RatioArtificiosa" ]; then SOLID_REPO=active-lang; else echo "unknown owner" >&2; exit 1; fi
+          git clone "https://github.com/${{ github.repository_owner }}/${SOLID_REPO}.git" "$WS/../../SOLID"
+          git clone "https://github.com/${{ github.repository_owner }}/active-infinity.git" "$WS/../Active-Infinity"
+      - name: Checkout ancestors (L-P56)
+        shell: bash
+        run: |
+          if command -v cygpath >/dev/null 2>&1; then
+            WS="$(cygpath -u "$GITHUB_WORKSPACE")"
+          else
+            WS="$GITHUB_WORKSPACE"
+          fi
+          git -C "$WS/../../SOLID" merge-base --is-ancestor "$SOLID_ANCESTOR" origin/main
+          git -C "$WS/../Active-Infinity" merge-base --is-ancestor "$INFINITY_ANCESTOR" origin/main || git -C "$WS/../Active-Infinity" merge-base --is-ancestor "$INFINITY_ANCESTOR" origin/active-core-compat
+          git -C "$WS/../../SOLID" checkout --detach "$SOLID_ANCESTOR"
+          git -C "$WS/../Active-Infinity" checkout --detach "$INFINITY_ANCESTOR"
+          test "$(git -C "$WS/../../SOLID" rev-parse HEAD)" = "$SOLID_ANCESTOR"
+          test "$(git -C "$WS/../Active-Infinity" rev-parse HEAD)" = "$INFINITY_ANCESTOR"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - name: Active view format
+        run: cargo fmt --check
+        working-directory: active-view
+      - name: Active view lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: active-view
+      - name: Active view tests
+        run: cargo test --locked
+        working-directory: active-view
+
   control-plane:
     runs-on: ubuntu-latest
     steps:

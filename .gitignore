@@ -20,6 +20,7 @@ __pycache__/
 *.pyc
 
 control-plane/target/
+active-view/target/
 
 # Helper crates keep no build outputs: their target/ is root-anchored out by
 # /target, so without these lines a `cargo fmt` run from inside a helper

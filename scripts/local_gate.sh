@@ -50,6 +50,10 @@ run "fuzz-check" cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 run "fuzz-clippy" cargo clippy --locked --manifest-path fuzz/Cargo.toml --bins -- -D warnings
 run "control-plane-test" cargo test --locked --manifest-path control-plane/Cargo.toml
 run "control-plane-clippy" cargo clippy --locked --manifest-path control-plane/Cargo.toml --all-targets -- -D warnings
+# active-view is mirror-only in the RPC tree; never run in the live SOLID tree.
+run "active-view-test" cargo test --locked --manifest-path active-view/Cargo.toml
+run "active-view-clippy" cargo clippy --locked --manifest-path active-view/Cargo.toml --all-targets -- -D warnings
+run "active-view-fmt" cargo fmt --manifest-path active-view/Cargo.toml --check
 run "cli-test" cargo test --locked --manifest-path cli/active-rpc-cli/Cargo.toml
 run "cli-clippy" cargo clippy --locked --manifest-path cli/active-rpc-cli/Cargo.toml --all-targets -- -D warnings
 run "hardening-status" python scripts/hardening_status.py --check

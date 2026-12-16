@@ -18,6 +18,7 @@ exclude = [
     "fuzz/corpus/**",
     "fuzz/artifacts/**",
     "fuzz/target/**",
+    "active-view/**",
 ]
 
 [features]

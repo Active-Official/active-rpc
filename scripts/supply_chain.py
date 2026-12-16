@@ -2,7 +2,7 @@
 """Supply-chain gate: `cargo deny check` + `cargo audit` for the root AND
 every sub-crate (R2-SUPPLY-02).
 
-The repo is not a Cargo workspace: the root, cli, control-plane, and fuzz
+The repo is not a Cargo workspace: the root, cli, control-plane, fuzz and active-view
 crates are standalone packages, each with its own Cargo.lock, and the root
 deny.toml / audit.toml exist only at the repo root. A root-only
 `cargo deny check` + `cargo audit` (what CI used to run) never sees the
@@ -55,6 +55,7 @@ CRATES = [
     ("control-plane", "control-plane/Cargo.toml",
      "scripts/supply-chain/deny-control-plane.toml"),
     ("fuzz", "fuzz/Cargo.toml", "scripts/supply-chain/deny-fuzz.toml"),
+    ("active-view", "active-view/Cargo.toml", None),
 ]
 
 
@@ -144,7 +145,7 @@ def main():
         for failure in failures:
             print(f"  - {failure}")
         return 1
-    print("SUPPLY-CHAIN GATE OK: all 4 crates pass cargo deny + cargo audit")
+    print("SUPPLY-CHAIN GATE OK: all 5 crates pass cargo deny + cargo audit")
     return 0
 
 
