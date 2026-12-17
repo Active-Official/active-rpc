@@ -217,6 +217,20 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// The live schema-form header (L-P56/L-P22): magic then a u32 LE version.
+const SCHEMA_FORM_MAGIC: &[u8] = b"active-live-schema\0";
+
+/// Read the emitted schema-form version from the bytes, never a hardcode
+/// (the encoder raises it to 3 for contracts or per-table checks).
+fn schema_form_version(bytes: &[u8]) -> Result<u32, ViewError> {
+    if bytes.len() < 23 || &bytes[..19] != SCHEMA_FORM_MAGIC {
+        return Err(ViewError::Extract("schema form header is invalid"));
+    }
+    Ok(u32::from_le_bytes([
+        bytes[19], bytes[20], bytes[21], bytes[22],
+    ]))
+}
+
 pub(crate) fn schema_json(
     module: &Module,
     profile: &SecretProfile,
@@ -225,11 +239,12 @@ pub(crate) fn schema_json(
         Err(message) => Err(ViewError::Extract(message)),
         Ok(None) => Ok(None),
         Ok(Some(bytes)) => {
+            let version = schema_form_version(&bytes)?;
             let encoded = base64_encode(&bytes);
             Ok(Some(serde_json::json!({
                 "bytes_b64": encoded,
                 "format": "active-live-schema",
-                "version": 2,
+                "version": version,
             })))
         }
     }
@@ -243,6 +258,7 @@ pub(crate) fn schema_value(
         Err(message) => Err(ViewError::Extract(message)),
         Ok(None) => Ok(None),
         Ok(Some(bytes)) => {
+            let version = schema_form_version(&bytes)?;
             let encoded = base64_encode(&bytes);
             Ok(Some(table(vec![
                 ("bytes_b64".to_string(), Value::String(encoded)),
@@ -250,7 +266,7 @@ pub(crate) fn schema_value(
                     "format".to_string(),
                     Value::String("active-live-schema".to_string()),
                 ),
-                ("version".to_string(), Value::Int(2)),
+                ("version".to_string(), Value::Int(version as i64)),
             ])))
         }
     }

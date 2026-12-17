@@ -607,6 +607,65 @@ fn view_design_exception_3() {
 }
 
 #[test]
+fn schema_block_version_tracks_the_contract_feature() {
+    // A feature-free schema emits the v2 form; the view must report the
+    // emitted version, never a hardcoded one.
+    let plain = "schema { x = Int }\nx = 1\n";
+    let (module, value, profile, budget) = eval(plain, "schema-v2");
+    let mut metadata = strict_metadata(&profile);
+    metadata.budget = budget;
+    metadata.schema_version = active_core::envelope::document_schema_version(&module);
+    let options = ViewOptions {
+        style: Style::Preserve,
+        max_view_bytes: 16 * 1024 * 1024,
+    };
+    let agent =
+        render_view(&module, Some(&value), &metadata, View::Agent, &options).expect("agent");
+    let json: serde_json::Value = serde_json::from_slice(&agent.bytes).expect("json");
+    assert_eq!(json["metadata"]["schema"]["version"], 2, "{json}");
+    let form = base64_decode_test(
+        json["metadata"]["schema"]["bytes_b64"]
+            .as_str()
+            .expect("schema bytes"),
+    );
+    assert_eq!(
+        u32::from_le_bytes([form[19], form[20], form[21], form[22]]),
+        2,
+        "the v2 form version"
+    );
+
+    // A per-table contract raises the form to v3. The reported version is
+    // read from the bytes, and the block still decodes with the contract.
+    let contracted = "schema = { contract = Table { tls = Bool } }\ntls = true\n";
+    let (module, value, profile, budget) = eval(contracted, "schema-v3");
+    let mut metadata = strict_metadata(&profile);
+    metadata.budget = budget;
+    metadata.schema_version = active_core::envelope::document_schema_version(&module);
+    let agent =
+        render_view(&module, Some(&value), &metadata, View::Agent, &options).expect("agent");
+    let json: serde_json::Value = serde_json::from_slice(&agent.bytes).expect("json");
+    assert_eq!(json["metadata"]["schema"]["version"], 3, "{json}");
+    let form = base64_decode_test(
+        json["metadata"]["schema"]["bytes_b64"]
+            .as_str()
+            .expect("schema bytes"),
+    );
+    assert_eq!(
+        u32::from_le_bytes([form[19], form[20], form[21], form[22]]),
+        3,
+        "the v3 form version"
+    );
+    let decoded = active_core::convert::schema_extract::module_from_schema_form(&form)
+        .expect("the v3 block decodes");
+    let root = decoded.schema.expect("root");
+    let contracts = match decoded.get(root) {
+        Some(active_core::Node::SchemaTable { contracts, .. }) => contracts.len(),
+        _ => panic!("root table"),
+    };
+    assert_eq!(contracts, 1, "the contract survives the RPC block");
+}
+
+#[test]
 fn view_design_exception_4() {
     let source = "x = env.FOO\n";
     let module = parse(source, "exception-4").expect("parse");
