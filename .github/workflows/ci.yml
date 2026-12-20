@@ -41,7 +41,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
         with:
           components: rustfmt, clippy
@@ -105,7 +105,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
         with:
           components: rustfmt, clippy
@@ -158,7 +158,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
         with:
           components: rustfmt, clippy
@@ -198,7 +198,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Run the machine-portable perf gate
         run: |
@@ -227,7 +227,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88.0, pinned 2026-11-07 (R-20 round 5, F11)
       # 1.88 is the floor because the patched `time` (RUSTSEC-2026-0009) and
       # `proptest` 1.12 both require it; see docs/adr/0007-msrv.md.
@@ -252,7 +252,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Package (the tarball must build on its own)
         run: cargo package --locked
@@ -275,7 +275,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - name: Validate the hardening matrix
         run: python3 scripts/hardening_status.py --check
 
@@ -306,7 +306,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: Active-Official/active-infinity
@@ -331,7 +331,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       # A security test that still passes on a broken build proves nothing.
       - name: Every security-critical check must fail on a broken build
@@ -356,7 +356,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Install clang (libFuzzer runtime)
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -419,7 +419,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Install audit tools
         # Pinned: an unpinned install runs whatever the registry published
@@ -456,7 +456,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Generate and verify the SBOM
         run: |
@@ -484,7 +484,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly, pinned 2026-11-07 (R-20 round 5, F11)
       # The authoritative check: the resolved public API, not a text scan.
       - name: Generate rustdoc JSON
@@ -507,7 +507,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: "3.12"
@@ -532,7 +532,7 @@ jobs:
           fi
           if [ "${{ github.repository_owner }}" = "Active-Official" ]; then SOLID_REPO=active; elif [ "${{ github.repository_owner }}" = "RatioArtificiosa" ]; then SOLID_REPO=active-lang; else echo "unknown owner" >&2; exit 1; fi
           git clone "https://github.com/${{ github.repository_owner }}/${SOLID_REPO}.git" "$WS/../../SOLID"
-          git clone "https://github.com/${{ github.repository_owner }}/active-infinity.git" "$WS/../Active-Infinity"
+          git clone --branch active-core-compat "https://github.com/${{ github.repository_owner }}/active-infinity.git" "$WS/../Active-Infinity"
       - name: Checkout ancestors (L-P56)
         shell: bash
         run: |
@@ -577,7 +577,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
         with:
           components: rustfmt, clippy
@@ -610,7 +610,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
         with:
           components: clippy
@@ -649,7 +649,7 @@ jobs:
             WS="$GITHUB_WORKSPACE"
           fi
           git clone --depth 1 https://github.com/Active-Official/active.git "$WS/../../SOLID"
-          git clone --depth 1 https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
+          git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Facade tests
         run: cargo test --manifest-path "facades/${{ matrix.crate }}/Cargo.toml"
