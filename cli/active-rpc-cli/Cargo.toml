@@ -34,3 +34,9 @@ active-rpc-key-acl = { path = "../../key-acl", version = "0.1.0" }
 [[bin]]
 name = "active-rpc-cli"
 path = "src/main.rs"
+
+# The CLI is its own Cargo workspace, so the root's development patch does
+# not reach it. Resolve the same local sibling trees the library uses.
+[patch.crates-io]
+active-core = { path = "../../../../SOLID/active-core" }
+active-infinity = { path = "../../../Active-Infinity" }
