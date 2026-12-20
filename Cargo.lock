@@ -29,6 +29,7 @@ version = "2.4.2"
 dependencies = [
  "active-core",
  "blake3",
+ "rustix",
  "serde_json",
  "thiserror 1.0.69",
  "zeroize",
