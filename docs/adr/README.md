@@ -42,6 +42,7 @@
 | [0038](0038-process-pin-is-content-and-the-unix-group-kill-is-a-guarded-killpg.md) | Process pinning is content, not just path; the Unix group kill is a guarded `killpg` |
 | [0039](0039-wire-grammar-by-kind-and-descriptor-method-validity.md) | Wire grammar by kind and descriptor method validity |
 | [0040](0040-yank-rule-retrospective.md) | Retrospective: yank of active-infinity 2.0.0; the yank rule |
+| [0041](0041-msrv-1.89.md) | Minimum supported Rust version 1.89 |
 
 ## Reading order and supersessions
 
@@ -51,8 +52,8 @@
   remains as the Connect/gRPC-compatible adapter. Read 0012 for the current
   design, 0003 for why the transports were chosen, and 0023 for the io_uring
   decision.
-- **MSRV:** 0007 is the source of truth and supersedes point 4 of 0006. A change
-  to the minimum supported Rust version is a change to 0007.
+- **MSRV:** 0041 is the source of truth and supersedes 0007. A change
+  to the minimum supported Rust version is a change to 0041.
 - **Yank rule:** 0006 states the original versioning rules; 0040 amends point 5
   (the yank rule) and is the retrospective record for the active-infinity
   2.0.0 yank. A change to the yank rule is a change to 0040.

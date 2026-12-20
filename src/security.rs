@@ -394,8 +394,14 @@ pub fn redact_module_within(bytes: &[u8], deadline: Option<std::time::Instant>) 
         return Err(Error::BudgetExceeded("wall"));
     }
 
-    let redacted = active_infinity::encode(&module)
-        .map_err(|error| Error::Payload(error.code().to_string()))?;
+    let redacted = active_infinity::encode_with(
+        &module,
+        active_infinity::EncodeOpts {
+            drop_unreachable: true,
+            ..active_infinity::EncodeOpts::default()
+        },
+    )
+    .map_err(|error| Error::Payload(error.code().to_string()))?;
     if deadline_expired(deadline) {
         return Err(Error::BudgetExceeded("wall"));
     }

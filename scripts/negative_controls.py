@@ -226,7 +226,9 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent.parent
     base = Path(tempfile.mkdtemp(prefix="active-negative-"))
-    tree = base / "tree"
+    # Keep the sibling copies inside the disposable base directory:
+    # ../../SOLID from tree is base/SOLID, ../Active-Infinity is base/repo/Active-Infinity.
+    tree = base / "repo" / "tree"
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(base / "target")
     env["CARGO_TERM_COLOR"] = "never"
@@ -244,7 +246,30 @@ def main() -> int:
             ),
             symlinks=True,
         )
-
+        # The manifest patches resolve sibling Active trees by relative
+        # path, so copy them next to the temp tree for the control run.
+        solid_src = root.parent.parent / "SOLID"
+        infinity_src = root.parent / "Active-Infinity"
+        if not solid_src.is_dir() or not infinity_src.is_dir():
+            raise SystemExit(
+                f"negative controls require sibling checkouts: {solid_src}, {infinity_src}"
+            )
+        shutil.copytree(
+            solid_src,
+            tree.parent.parent / "SOLID",
+            ignore=shutil.ignore_patterns(
+                ".git", "target", ".scratch", "__pycache__"
+            ),
+            symlinks=True,
+        )
+        shutil.copytree(
+            infinity_src,
+            tree.parent / "Active-Infinity",
+            ignore=shutil.ignore_patterns(
+                ".git", "target", ".scratch", "__pycache__"
+            ),
+            symlinks=True,
+        )
         print("== baseline: the unmutated checks must pass ==")
         for control in selected:
             result = run_test(tree, env, control)

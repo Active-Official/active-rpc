@@ -672,9 +672,9 @@ fn fixture_with(fields: usize) -> InfinityModule {
 fn redacted_probe() -> bool {
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(SecretBytes::from(SECRET_CANARY)));
-    let copy = module.push(Inode::Str(SECRET_CANARY.into()));
+    let copy = module.push(Inode::Str(format!("copy-{SECRET_CANARY}")));
     let root = module.push(Inode::Table {
-        fields: vec![(SECRET_CANARY.into(), secret), ("copy".into(), copy)],
+        fields: vec![("secret".into(), secret), ("copy".into(), copy)],
     });
     module.set_root(Some(root));
     // Fail closed: a projection that errors tells us nothing about redaction, so
@@ -2460,9 +2460,9 @@ impl PlaneCore {
         self.redaction_ok = false;
         let mut module = InfinityModule::new();
         let secret = module.push(Inode::Secret(SecretBytes::from(SECRET_CANARY)));
-        let copy = module.push(Inode::Str(SECRET_CANARY.into()));
+        let copy = module.push(Inode::Str(format!("copy-{SECRET_CANARY}")));
         let root = module.push(Inode::Table {
-            fields: vec![(SECRET_CANARY.into(), secret), ("copy".into(), copy)],
+            fields: vec![("secret".into(), secret), ("copy".into(), copy)],
         });
         module.set_root(Some(root));
         let start = Instant::now();

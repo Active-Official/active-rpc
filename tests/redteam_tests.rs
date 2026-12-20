@@ -802,7 +802,7 @@ fn review_module_payloads_redact_a_secret_copy() {
     const CANARY: &str = "red-team-copy-canary";
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(CANARY.into()));
-    let copy = module.push(Inode::Str(CANARY.to_string()));
+    let copy = module.push(Inode::Str(format!("copy-{CANARY}")));
     let app = module.push(Inode::Table {
         fields: vec![("copy".to_string(), copy)],
     });

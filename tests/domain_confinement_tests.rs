@@ -550,11 +550,12 @@ fn a_deep_constraint_chain_is_followed() {
 fn a_scoped_cone_reply_carries_no_annotation_text() {
     let mut module = hostile_module();
     let app = active_infinity::interop::resolve_path(&module, "app").expect("app");
+    let leaf = active_infinity::interop::resolve_path(&module, "ops.secret").expect("leaf");
     module.annotate(
         app,
         AnnotationKind::Constraint {
             source: "OUTSIDE-SOURCE-MARKER".to_string(),
-            expr: app,
+            expr: leaf,
         },
     );
 
@@ -1036,7 +1037,7 @@ fn copying_module() -> InfinityModule {
     use active_infinity::{Constraint, Provenance};
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(PROBE_SECRET.into()));
-    let copy = module.push(Inode::Str(PROBE_SECRET.to_string()));
+    let copy = module.push(Inode::Str(format!("copy-{PROBE_SECRET}")));
     let in_scope = module.push(Inode::Str("in".to_string()));
     let outside = module.push(Inode::Str("outside".to_string()));
     let app = module.push(Inode::Table {

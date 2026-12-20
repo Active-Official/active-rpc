@@ -106,7 +106,7 @@ fuzz_target!(|data: &[u8]| {
                     .expect_err("three failures freeze the transfer");
                 assert_eq!(error.code(), "rpc/bulk");
                 let mut paid = Call::new("finish", Vec::new()).with_payload(finish);
-                paid.budget.max_wall_ms = 60_000;
+                paid.budget.max_wall_ms = transfer.plan().assembly_wall_ms().max(60_000);
                 provider
                     .invoke(0, &paid)
                     .expect("a paid grant still finishes after the freeze");

@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use active_infinity::interop::subgraph;
 use active_infinity::{
-    decode, encode, AnnotationKind, InfinityModule, Inode, InterpPart, NodeId, PatchOp, Provenance,
-    SchemaFieldSpec,
+    decode, encode, encode_with, AnnotationKind, EncodeOpts, InfinityModule, Inode, InterpPart,
+    NodeId, PatchOp, Provenance, SchemaFieldSpec,
 };
 
 use crate::cap::CapId;
@@ -292,8 +292,14 @@ impl ModuleProvider {
                 extra.extend(slot.hash);
                 crate::security::sanitize_tainted_blobs(&mut redacted, &extra)
                     .map_err(redaction_fault)?;
-                let redacted_bytes = encode(&redacted)
-                    .map_err(|error| redaction_fault(Error::Payload(error.code().to_string())))?;
+                let redacted_bytes = encode_with(
+                    &redacted,
+                    EncodeOpts {
+                        drop_unreachable: true,
+                        ..EncodeOpts::default()
+                    },
+                )
+                .map_err(|error| redaction_fault(Error::Payload(error.code().to_string())))?;
                 crate::security::assert_module_bytes(&redacted_bytes, &extra)
                     .map_err(redaction_fault)?;
                 let hash = active_infinity::content_hash(&redacted_bytes)
@@ -744,8 +750,14 @@ impl ModuleProvider {
                 // replaces an ancestor orphans the old subtree, and an orphaned
                 // secret node made the module look secret forever while the
                 // canonical image was public (round 21, #3).
-                let canonical =
-                    encode(&patched).map_err(|error| Error::Payload(error.code().to_string()))?;
+                let canonical = encode_with(
+                    &patched,
+                    EncodeOpts {
+                        drop_unreachable: true,
+                        ..EncodeOpts::default()
+                    },
+                )
+                .map_err(|error| Error::Payload(error.code().to_string()))?;
                 active_infinity::validate_canonical(&canonical, active_infinity::Limits::default())
                     .map_err(|error| Error::Payload(error.code().to_string()))?;
                 // Both fields change together: a failure between the two
@@ -1990,8 +2002,14 @@ fn redacted_module_bytes(module: &InfinityModule) -> Result<Vec<u8>> {
     // An encode fault here is the provider's own reply, not the caller's
     // payload: blaming `rpc/payload` misreported a redaction collision as bad
     // input (round 32, #9; round 34, M-2 also maps the library redactor).
-    let bytes = encode(module)
-        .map_err(|error| redaction_fault(Error::Payload(error.code().to_string())))?;
+    let bytes = encode_with(
+        module,
+        EncodeOpts {
+            drop_unreachable: true,
+            ..EncodeOpts::default()
+        },
+    )
+    .map_err(|error| redaction_fault(Error::Payload(error.code().to_string())))?;
     security::redact_module(&bytes).map_err(redaction_fault)
 }
 
