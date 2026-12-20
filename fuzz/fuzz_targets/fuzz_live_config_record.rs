@@ -57,14 +57,32 @@ fuzz_target!(|data: &[u8]| {
     // A one-record chain either verifies or is refused; it never panics.
     if verify_chain(std::slice::from_ref(&record)).is_ok() {
         // A verified one-record chain is the first record: the genesis link,
-        // an applied mint and its snapshot, and the stored hash matches the
-        // fields and the snapshot (verify_chain checked the last).
+        // and the stored hash matches the fields and the snapshot
+        // (verify_chain checked the last). A first record may be an applied
+        // mint (with its snapshot) or a NoOp/Rejected decision (without one);
+        // a RolledBack record needs a prior minted generation and cannot
+        // verify alone.
         assert_eq!(record.receipt.sequence, 1);
         assert_eq!(
             record.receipt.prev_receipt_hash,
             active_rpc::live_config::GENESIS_RECEIPT_HASH
         );
-        assert_eq!(record.receipt.outcome, LiveOutcome::Applied);
-        assert!(record.snapshot.is_some());
+        match record.receipt.outcome {
+            LiveOutcome::Applied => assert!(record.snapshot.is_some()),
+            LiveOutcome::NoOp | LiveOutcome::Rejected => {
+                assert!(record.snapshot.is_none());
+                assert_eq!(
+                    record.receipt.generation_after,
+                    record.receipt.generation_before
+                );
+                assert_eq!(
+                    record.receipt.result_hash_after,
+                    record.receipt.result_hash_before
+                );
+            }
+            LiveOutcome::RolledBack => {
+                panic!("a one-record chain cannot verify a rollback")
+            }
+        }
     }
 });

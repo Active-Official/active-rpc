@@ -1261,41 +1261,23 @@ fn check_wall_budget(started: std::time::Instant, call: &Call) -> Result<()> {
     Ok(())
 }
 
-/// Direct dependency and dependent adjacency, built in one pass over the edges.
+/// Direct dependency and dependent adjacency over the combined graph.
+///
+/// `InfinityModule::edges` is the wire graph and omits the `(expr, subject)`
+/// edge of a `Constraint` annotation; a subject's rule depends on its
+/// expression, so a metadata walk, a scope closure, a subgraph cone and taint
+/// propagation all read `edges_including_annotations` (R2-INF-DEC02-OPT-C).
+/// `stats` still reports the structural wire edge count.
 ///
 /// The interop helpers rebuild this per call, which makes a walk over `n` nodes
 /// quadratic; a metadata query gets it once and then walks it.
 fn adjacency(module: &InfinityModule) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
-    adjacency_from(module, module.edges())
-}
-
-/// Structural and annotation-expression adjacency, for walks that must follow
-/// a constraint's expression edge.
-///
-/// `InfinityModule::edges` is the wire graph: it omits the `(expr, subject)`
-/// edge of a `Constraint` annotation, so a cone built over it can hold a
-/// subject whose expression is outside the cone. `edges_including_annotations`
-/// is the combined graph (R2-INF-DEC02-OPT-C); a projection that carries a
-/// subject must carry its rule's expression, and taint spreads from a secret
-/// expression to the subject it guards.
-fn adjacency_including_annotations(
-    module: &InfinityModule,
-) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
-    adjacency_from(module, module.edges_including_annotations())
-}
-
-/// Build dependency and dependent adjacency from one edge list.
-///
-/// Each edge is `(dependency, dependent)`: a child (or a constraint's
-/// expression) comes before the node that holds (or is annotated by) it.
-fn adjacency_from(
-    module: &InfinityModule,
-    edges: Vec<(NodeId, NodeId)>,
-) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
     let count = module.node_count();
     let mut dependencies = vec![Vec::new(); count];
     let mut dependents = vec![Vec::new(); count];
-    for (dependency, dependent) in edges {
+    // Each edge is `(dependency, dependent)`: a child (or a constraint's
+    // expression) comes before the node that holds (or is annotated by) it.
+    for (dependency, dependent) in module.edges_including_annotations() {
         if dependency.index() < count && dependent.index() < count {
             dependencies[dependent.index()].push(dependency);
             dependents[dependency.index()].push(dependent);
@@ -1776,10 +1758,11 @@ fn structural_resolve(module: &InfinityModule, path: &str) -> Option<NodeId> {
 /// Whether a scoped read closure reaches a node named outside `scope`, and
 /// whether it reads the host environment.
 ///
-/// `transitive` walks value edges only; a constraint's expression is stored text
-/// the cone carries, so it joins the closure here. `Env` resolves against the
-/// process environment at evaluation time and has no path at all, so a scope
-/// always refuses it.
+/// `transitive` walks the combined graph, so a constraint's expression joins
+/// the closure with its subject; the annotation sweep below stays the
+/// wall-charged scan of a hostile annotation count (round 24, F1). `Env`
+/// resolves against the process environment at evaluation time and has no path
+/// at all, so a scope always refuses it.
 fn scope_closure(
     module: &InfinityModule,
     node: NodeId,
@@ -1790,10 +1773,11 @@ fn scope_closure(
     let (dependencies, dependents) = adjacency(module);
     let mut closure = transitive_with(&dependencies, &dependents, node, true);
     closure.insert(node);
-    // A constraint chain can be arbitrarily deep, so iterate until nothing new
-    // arrives; the closure is bounded by the node count, and every round is
-    // charged against the wall ceiling because each one scans every annotation
-    // (round 23, #5).
+    // The annotation sweep is charged against the wall ceiling because each
+    // round scans every annotation, and a module may hold more annotations
+    // than nodes (round 23, #5). Iterate to a fixpoint as well: the closure is
+    // bounded by the node count and the combined adjacency already follows
+    // subject -> expression, so the sweep only confirms the closure.
     loop {
         check_wall_budget(started, call)?;
         let before = closure.len();
@@ -2091,7 +2075,7 @@ fn keep_annotations_outside(module: &mut InfinityModule, tainted: &BTreeSet<Node
 /// Node ids that are secrets or contain one, transitively.
 fn tainted_nodes(module: &InfinityModule) -> BTreeSet<NodeId> {
     let count = module.node_count();
-    let (_, dependents) = adjacency_including_annotations(module);
+    let (_, dependents) = adjacency(module);
     // A monotone worklist: a node is tainted once, and taint only spreads to
     // its dependents. Constraint-expression edges are included, so a rule that
     // reads a secret taints the subject it guards. The earlier Kahn pass
@@ -2327,15 +2311,14 @@ fn mark_secret_texts(
 fn restrict(module: &InfinityModule, node: NodeId) -> Result<InfinityModule> {
     // A constraint is part of the rule, not decoration: its expression node
     // travels with the annotated node, or a projected module would state a
-    // constraint whose expression is missing. `InfinityModule::edges` omits
-    // the annotation edge, so the cone is built over
+    // constraint whose expression is missing. `adjacency` reads
     // `edges_including_annotations`, which adds `(expr, subject)` per
     // constraint; one BFS covers the whole chain. `interop::subgraph` is
     // deliberately not used: its adjacency reads only value children, so it
     // dropped every expression and the old code compensated with a fixpoint
     // that rebuilt that adjacency per newly discovered root with no ceiling
     // (round 25, #1).
-    let (dependencies, _) = adjacency_including_annotations(module);
+    let (dependencies, _) = adjacency(module);
     let mut cone: BTreeSet<NodeId> = BTreeSet::new();
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {

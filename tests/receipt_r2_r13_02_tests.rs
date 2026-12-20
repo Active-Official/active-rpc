@@ -12,6 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -73,13 +74,16 @@ fn lock_path_of(log: &std::path::Path) -> PathBuf {
 /// A path swap during a large append either lands the batch in the validated
 /// file or is refused — never an `Ok` with the batch nowhere (R2-R13-02).
 ///
-/// The swapper swaps once, 100 ms after the writer's lock appears (validation
-/// of a 200-record log is microseconds; the 50,000-receipt encode is hundreds
-/// of milliseconds, so the swap lands inside the encode window), and holds the
-/// empty decoy at the path until the append returns, so the write's open
-/// deterministically meets the decoy. Three rounds: the property must hold in
-/// every round, and at least one round must have swapped, so the test cannot
-/// pass vacuously by the swapper never running.
+/// The swapper swaps once, 1 ms after the writer's lock appears: the lock is
+/// created at the start of the append and the 50,000-receipt encode runs for
+/// tens of milliseconds, so the swap lands inside the append on any host. A
+/// longer delay could outlast a fast runner's encode and swap only after the
+/// append had already returned, which made the test pass vacuously. The
+/// swapper reports the swap through a channel before holding the empty decoy
+/// at the path until the append returns, so the write's open deterministically
+/// meets the decoy. Three rounds: the property must hold in every round, and
+/// at least one round must have swapped in-window, so the test cannot pass
+/// vacuously by the swapper never running during the append.
 #[test]
 fn a_path_swap_during_append_is_never_silently_lost() {
     let mut swapped_rounds = 0;
@@ -90,37 +94,45 @@ fn a_path_swap_during_append_is_never_silently_lost() {
         assert_eq!(log.records().expect("records").len(), 200);
         let saved = dir.join("saved.arrl");
         let stop = Arc::new(AtomicBool::new(false));
-        let swapped = Arc::new(AtomicBool::new(false));
         let lock_path = lock_path_of(&path);
-        let (sd, st) = (Arc::clone(&swapped), Arc::clone(&stop));
+        let (swap_tx, swap_rx) = mpsc::channel::<()>();
+        let st = Arc::clone(&stop);
         let (rp, sv) = (path.clone(), saved.clone());
         let swapper = std::thread::spawn(move || {
+            // The lock exists only while the append is running: build_log
+            // removes it when its last append finishes.
             for _ in 0..10_000 {
-                if lock_path.exists() {
+                if st.load(Ordering::SeqCst) || lock_path.exists() {
                     break;
                 }
                 std::thread::sleep(Duration::from_micros(200));
             }
-            std::thread::sleep(Duration::from_millis(100));
-            if rp.exists() {
+            std::thread::sleep(Duration::from_millis(1));
+            let mut swapped = false;
+            if !st.load(Ordering::SeqCst) && rp.exists() {
                 let _ = std::fs::rename(&rp, &sv);
                 let _ = std::fs::File::create(&rp);
-                sd.store(true, Ordering::SeqCst);
+                swapped = true;
+                let _ = swap_tx.send(());
             }
             while !st.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            // Restore the real log over the decoy.
-            let _ = std::fs::remove_file(&rp);
-            let _ = std::fs::rename(&sv, &rp);
+            // Restore the real log over the decoy, but only if we swapped:
+            // removing the path otherwise would delete the real log.
+            if swapped {
+                let _ = std::fs::remove_file(&rp);
+                let _ = std::fs::rename(&sv, &rp);
+            }
         });
 
         let result = log.append_all(&batch(201, 201, 50_000));
-        // The swapper still holds the decoy at the path until it is told to
-        // stop, so a decoy length read now is the file the batch would have
-        // landed in — but only when the swap actually happened; otherwise the
-        // path still holds the real log.
-        let did_swap = swapped.load(Ordering::SeqCst);
+        // The swap is in-window only if it was reported before the append
+        // returned; the swapper still holds the decoy at the path until it is
+        // told to stop, so a decoy length read now is the file the batch would
+        // have landed in — but only when the swap happened during the append;
+        // otherwise the path still holds the real log.
+        let did_swap = swap_rx.try_recv().is_ok();
         let decoy_len = if did_swap {
             std::fs::metadata(&path)
                 .map(|m| m.len())

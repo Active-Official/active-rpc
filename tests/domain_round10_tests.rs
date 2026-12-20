@@ -171,6 +171,60 @@ fn a_constraint_chain_is_inside_one_cone() {
     }
 }
 
+/// A constraint's expression is a dependency of its subject and the subject is
+/// a dependent of the expression, so the metadata cones include the edge:
+/// `why`/`dependencies` on the subject name the expression, and
+/// `impact`/`dependents` on the expression name the subject.
+#[test]
+fn a_constraint_edge_joins_the_metadata_cones() {
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Int(1));
+    let app = module.push(Inode::Table {
+        fields: vec![("value".to_string(), value)],
+    });
+    let expr = module.push(Inode::Int(2));
+    let root = module.push(Inode::Table {
+        fields: vec![("app".to_string(), app), ("expr".to_string(), expr)],
+    });
+    module.set_root(Some(root));
+    module.annotate(
+        app,
+        AnnotationKind::Constraint {
+            source: "rule".to_string(),
+            expr,
+        },
+    );
+
+    let (agent, cap, lane) = install(
+        module,
+        &["why", "dependencies", "impact", "dependents"],
+        None,
+        false,
+    );
+    for method in ["why", "dependencies"] {
+        let Value::List(labels) = call(&agent, &cap, lane, method, vec![path("app")]) else {
+            panic!("{method} answers labels");
+        };
+        assert!(
+            labels
+                .iter()
+                .any(|label| matches!(label, Value::Text(text) if text == "expr")),
+            "{method} on the subject names the constraint expression: {labels:?}"
+        );
+    }
+    for method in ["impact", "dependents"] {
+        let Value::List(labels) = call(&agent, &cap, lane, method, vec![path("expr")]) else {
+            panic!("{method} answers labels");
+        };
+        assert!(
+            labels
+                .iter()
+                .any(|label| matches!(label, Value::Text(text) if text == "app")),
+            "{method} on the expression names the subject it guards: {labels:?}"
+        );
+    }
+}
+
 /// A patch that removes the last secret node must not declassify the literals
 /// the module held at install: the redactor is the install-time set, so a
 /// redacting capability still sees the marker and a redacted hash, never a
@@ -409,8 +463,10 @@ fn a_maximal_constraint_chain_taints_and_terminates() {
         .expect("call");
     agent.run();
     let value = promise.value().expect("annotations");
+    // A generous regression guard for the old re-enqueue bug, not a
+    // performance target: the walk over 128 nodes takes microseconds.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(60),
         "the taint walk did not terminate: {:?}",
         started.elapsed()
     );

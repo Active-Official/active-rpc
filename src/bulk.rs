@@ -3677,20 +3677,32 @@ mod throttle_tests {
 
     /// The audit's own fixture exercises the secret-free branch of the
     /// redaction: decode, the own-address hash and the canonical proof,
-    /// with no `redact_image`. A 50 ms grant must still degrade to `wall`
-    /// rather than run the ~0.5 s pass to completion past the deadline
-    /// (R2-R10-02; probe `f1-r2r1002-probe3-native.log`: 521 ms, 5.2x
-    /// against a 100 ms grant). The grant sits far above the ~6 ms
-    /// assembly and far below the ~90 ms decode alone, so the deadline
-    /// expires inside the first phase on any hardware in this class.
+    /// with no `redact_image`. A grant sized from one verification pass
+    /// must still degrade to `wall` rather than run the full pass to
+    /// completion past the deadline (R2-R10-02; probe
+    /// `f1-r2r1002-probe3-native.log`: 521 ms, 5.2x against a 100 ms grant).
+    /// The finish assembly and verification cost a few verification passes,
+    /// while the classification costs far more for this 20,000-entry image,
+    /// so sizing the grant from the measured pass keeps the deadline inside
+    /// the classification window on a loaded runner too: a fixed 50 ms grant
+    /// once expired during assembly on macOS and turned the call into a
+    /// budget error before classification started.
     #[test]
     fn a_plain_dense_image_past_its_deadline_degrades_to_wall() {
         let image = audit_plain_image();
         let plan = BulkPlan::new(&image, 256 * 1024).expect("plan");
         let estimate = plan.assembly_wall_ms();
-        let (elapsed, reply, provider) = drive_finish(&image, 50);
+        let verify_started = std::time::Instant::now();
+        plan.verify(&image).expect("the image matches the plan");
+        let verify_ms = u64::try_from(verify_started.elapsed().as_millis()).unwrap_or(50);
+        // Ten verification passes give the assembly and verification several
+        // times the grant they need; the 150 ms floor absorbs a scheduling
+        // hiccup on a fast host without reaching the classification pass
+        // (521 ms on the reference host for this fixture).
+        let grant = verify_ms.saturating_mul(10).max(150);
+        let (elapsed, reply, provider) = drive_finish(&image, grant);
         println!(
-            "R2-R10-02 plain finish: bytes={} estimate={estimate}ms grant=50ms elapsed={elapsed:?}",
+            "R2-R10-02 plain finish: bytes={} estimate={estimate}ms grant={grant}ms (verify={verify_ms}ms) elapsed={elapsed:?}",
             image.len()
         );
         let Response::Value(Value::Map(entries)) = reply else {
