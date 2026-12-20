@@ -259,7 +259,16 @@ jobs:
           git clone --depth 1 --branch active-core-compat https://github.com/Active-Official/active-infinity.git "$WS/../Active-Infinity"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, pinned 2026-11-07 (R-20 round 5, F11)
       - name: Package (the tarball must build on its own)
-        run: cargo package --locked
+        # RELAY-7: the packaged manifest strips `[patch.crates-io]`, so the
+        # verification build resolves the declared versions from the registry.
+        # The local active-core and active-infinity trees are ahead of the
+        # published 1.4.0/2.4.0 images the root declares, so pass the same
+        # sibling patches the root manifest uses; the tarball's files and
+        # manifest are still verified by `cargo package --locked`.
+        run: >-
+          cargo package --locked
+          --config 'patch.crates-io.active-core.path="../../SOLID/active-core"'
+          --config 'patch.crates-io.active-infinity.path="../Active-Infinity"'
 
   hardening-status:
     runs-on: ubuntu-latest
