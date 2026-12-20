@@ -221,7 +221,8 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 const SCHEMA_FORM_MAGIC: &[u8] = b"active-live-schema\0";
 
 /// Read the emitted schema-form version from the bytes, never a hardcode
-/// (the encoder raises it to 3 for contracts or per-table checks).
+/// (the encoder raises it to 3 for contracts or per-table checks and to 4
+/// for a Match in the encoded schema closure).
 fn schema_form_version(bytes: &[u8]) -> Result<u32, ViewError> {
     if bytes.len() < 23 || &bytes[..19] != SCHEMA_FORM_MAGIC {
         return Err(ViewError::Extract("schema form header is invalid"));

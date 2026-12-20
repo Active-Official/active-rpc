@@ -663,6 +663,104 @@ fn schema_block_version_tracks_the_contract_feature() {
         _ => panic!("root table"),
     };
     assert_eq!(contracts, 1, "the contract survives the RPC block");
+
+    // A Match in a schema slot raises the form to v4. The RPC view reads
+    // the emitted version, and the block still decodes with the Match in
+    // exactly the `code.default` slot (not merely somewhere in the arena).
+    let matched = "schema = { state = Enum(\"idle\", \"running\"), code = Int(default = match state { \"idle\" => 0, _ => 1 }) }\nstate = \"idle\"\ncode = 0\n";
+    let (module, value, profile, budget) = eval(matched, "schema-v4");
+    let mut metadata = strict_metadata(&profile);
+    metadata.budget = budget;
+    metadata.schema_version = active_core::envelope::document_schema_version(&module);
+    let agent =
+        render_view(&module, Some(&value), &metadata, View::Agent, &options).expect("agent");
+    let json: serde_json::Value = serde_json::from_slice(&agent.bytes).expect("json");
+    assert_eq!(json["metadata"]["schema"]["version"], 4, "{json}");
+    assert_eq!(
+        json["metadata"]["schema"]["format"], "active-live-schema",
+        "{json}"
+    );
+    let form = base64_decode_test(
+        json["metadata"]["schema"]["bytes_b64"]
+            .as_str()
+            .expect("schema bytes"),
+    );
+    assert_eq!(&form[..19], b"active-live-schema\0", "schema magic");
+    assert_eq!(
+        u32::from_le_bytes([form[19], form[20], form[21], form[22]]),
+        4,
+        "the v4 form version"
+    );
+    let decoded = active_core::convert::schema_extract::module_from_schema_form(&form)
+        .expect("the v4 block decodes");
+    let root = decoded.schema.expect("root");
+    let fields = match decoded.get(root) {
+        Some(active_core::Node::SchemaTable { fields, .. }) => fields,
+        _ => panic!("root table"),
+    };
+    assert_eq!(fields.len(), 2, "the root keeps both slots");
+    assert!(fields.contains_key("state") && fields.contains_key("code"));
+    let code = *fields.get("code").expect("code slot");
+    let default = match decoded.get(code) {
+        Some(active_core::Node::SchemaField { field }) => field.default,
+        _ => panic!("code schema field"),
+    }
+    .expect("code default");
+    let matched = match decoded.get(default) {
+        Some(active_core::Node::Match { path, arms, .. }) => {
+            assert_eq!(path, &vec!["state".to_string()]);
+            assert_eq!(arms.len(), 2);
+            arms
+        }
+        _ => panic!("the Match belongs to code.default"),
+    };
+    assert_eq!(matched[0].member.as_deref(), Some("idle"));
+    assert_eq!(matched[1].member, None);
+
+    // The machine projection carries the same schema version and format.
+    let machine =
+        render_view(&module, Some(&value), &metadata, View::Machine, &options).expect("machine");
+    let machine =
+        active_rpc::document::value_from_canonical_bytes(&machine.bytes).expect("machine decode");
+    let Value::Table(machine_root) = machine else {
+        panic!("machine root table");
+    };
+    let Some(Value::Table(machine_meta)) = machine_root.get("metadata") else {
+        panic!("machine metadata");
+    };
+    let Some(Value::Table(machine_schema)) = machine_meta.get("schema") else {
+        panic!("machine schema");
+    };
+    assert!(matches!(machine_schema.get("version"), Some(Value::Int(4))));
+    assert!(matches!(
+        machine_schema.get("format"),
+        Some(Value::String(format)) if format == "active-live-schema"
+    ));
+
+    // Causality control: the same slot shape without a Match stays v2.
+    let plain_slot = "schema = { state = Enum(\"idle\", \"running\"), code = Int(default = 0) }\nstate = \"idle\"\ncode = 0\n";
+    let (module, value, profile, budget) = eval(plain_slot, "schema-v2-slot");
+    let mut metadata = strict_metadata(&profile);
+    metadata.budget = budget;
+    metadata.schema_version = active_core::envelope::document_schema_version(&module);
+    let agent =
+        render_view(&module, Some(&value), &metadata, View::Agent, &options).expect("agent");
+    let json: serde_json::Value = serde_json::from_slice(&agent.bytes).expect("json");
+    assert_eq!(json["metadata"]["schema"]["version"], 2, "{json}");
+    let form = base64_decode_test(
+        json["metadata"]["schema"]["bytes_b64"]
+            .as_str()
+            .expect("schema bytes"),
+    );
+    let decoded = active_core::convert::schema_extract::module_from_schema_form(&form)
+        .expect("the v2 block decodes");
+    assert!(
+        !decoded
+            .arena
+            .iter()
+            .any(|node| matches!(node, active_core::Node::Match { .. })),
+        "the v2 control carries no Match"
+    );
 }
 
 #[test]

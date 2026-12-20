@@ -518,8 +518,8 @@ jobs:
   active-view:
     runs-on: ubuntu-latest
     env:
-      SOLID_ANCESTOR: d3ad009afb0efe1fa7303dc9115079b788d9563d
-      INFINITY_ANCESTOR: dce55672d9dd4963e85bad143f68218ce6eb8684
+      SOLID_ANCESTOR: 0ce44252b16d4762ebacbb63afb3d3a695b46c33
+      INFINITY_ANCESTOR: cf3f802da809266690616f8ffc00fdaca1fb8375
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Checkout sibling Active trees (L-P56)
