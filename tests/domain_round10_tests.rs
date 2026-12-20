@@ -120,15 +120,18 @@ fn a_redacting_annotation_answer_names_no_arena_index() {
     }
 }
 
-/// One subgraph pass follows a whole constraint chain: `edges()` lists every
-/// expression as a dependency of its subject, so the old fixpoint was
-/// redundant work, not a correctness requirement (round 25, #1).
+/// One subgraph pass follows a whole constraint chain:
+/// `edges_including_annotations()` lists every expression as a dependency of
+/// its subject, so the cone carries the whole chain in one BFS and the old
+/// fixpoint was redundant work, not a correctness requirement (round 25, #1).
+/// The chain uses the format's full 128 annotation edges, the deepest chain a
+/// canonical image can carry.
 #[test]
 fn a_constraint_chain_is_inside_one_cone() {
     let mut module = InfinityModule::new();
     let first = module.push(Inode::Int(0));
     let mut previous = first;
-    for index in 1..200 {
+    for index in 1..=128 {
         let node = module.push(Inode::Int(index));
         module.annotate(
             previous,
@@ -158,7 +161,7 @@ fn a_constraint_chain_is_inside_one_cone() {
             let tail = cone
                 .nodes()
                 .iter()
-                .any(|node| matches!(node, Inode::Int(value) if *value == 199));
+                .any(|node| matches!(node, Inode::Int(value) if *value == 128));
             assert!(
                 tail,
                 "the last constraint expression is missing from the cone"
@@ -178,7 +181,7 @@ fn a_patch_cannot_declassify_an_install_time_secret() {
 
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(SECRET.into()));
-    let copy = module.push(Inode::Str(SECRET.into()));
+    let copy = module.push(Inode::Str(format!("copy-{SECRET}")));
     let app = module.push(Inode::Table {
         fields: vec![("s".to_string(), secret), ("c".to_string(), copy)],
     });
@@ -279,10 +282,10 @@ fn a_scoped_evaluate_keeps_secret_and_public_fields_apart() {
     const SECRET: &str = "round28-placeholder-7c";
 
     let mut module = InfinityModule::new();
-    let _padding = module.push(Inode::Int(0));
-    let a = module.push(Inode::Str(SECRET.into()));
+    let padding = module.push(Inode::Int(0));
+    let a = module.push(Inode::Str(format!("copy-a-{SECRET}")));
     let b = module.push(Inode::Secret(SECRET.into()));
-    let c = module.push(Inode::Str(SECRET.into()));
+    let c = module.push(Inode::Str(format!("copy-c-{SECRET}")));
     let d = module.push(Inode::Str("public-d".into()));
     let e = module.push(Inode::Str("public-e".into()));
     let app = module.push(Inode::Table {
@@ -295,7 +298,7 @@ fn a_scoped_evaluate_keeps_secret_and_public_fields_apart() {
         ],
     });
     let root = module.push(Inode::Table {
-        fields: vec![("app".to_string(), app)],
+        fields: vec![("app".to_string(), app), ("pad".to_string(), padding)],
     });
     module.set_root(Some(root));
 
@@ -323,12 +326,11 @@ fn a_scoped_evaluate_keeps_secret_and_public_fields_apart() {
     }
 }
 
-/// A constraint whose expression is its own subject used to re-enqueue forever:
-/// the walk must terminate.
+/// A constraint whose expression is its own subject is a cycle in the
+/// annotation graph: the canonical image refuses it at install
+/// (`infinity/cycle`), so no arena can reach the metadata walks with one.
 #[test]
-fn a_self_referential_constraint_terminates() {
-    use std::time::{Duration, Instant};
-
+fn a_self_referential_constraint_is_refused_at_install() {
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(CANARY.into()));
     let leaf = module.push(Inode::Table {
@@ -346,6 +348,58 @@ fn a_self_referential_constraint_terminates() {
         },
     );
 
+    let mut provider = ModuleProvider::new();
+    let error = provider
+        .install(module)
+        .expect_err("a self-referential constraint is not canonical");
+    assert_eq!(error.code(), "rpc/payload", "{error}");
+    assert!(
+        error.to_string().contains("infinity/cycle"),
+        "the refusal names the cycle: {error}"
+    );
+}
+
+/// A legal constraint chain at the format's full annotation depth still
+/// taints its head from the secret at its tail, and the redacting walk
+/// terminates: the combined annotation edges are followed in one monotone
+/// pass, so the walk that used to re-enqueue on a constraint cycle is bounded.
+#[test]
+fn a_maximal_constraint_chain_taints_and_terminates() {
+    use std::time::{Duration, Instant};
+
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(CANARY.into()));
+    // 128 constraint edges (the annotation-depth ceiling): chain[0] is the
+    // head, chain[127]'s expression is the secret at the tail.
+    let mut chain = Vec::with_capacity(128);
+    for _ in 0..128 {
+        chain.push(module.push(Inode::Bool(false)));
+    }
+    for index in 0..127 {
+        module.annotate(
+            chain[index],
+            AnnotationKind::Constraint {
+                source: format!("rule {index}"),
+                expr: chain[index + 1],
+            },
+        );
+    }
+    module.annotate(
+        chain[127],
+        AnnotationKind::Constraint {
+            source: "tail".to_string(),
+            expr: secret,
+        },
+    );
+    let app = module.push(Inode::Table {
+        fields: vec![("a".to_string(), chain[0])],
+    });
+    let root = module.push(Inode::Table {
+        fields: vec![("app".to_string(), app)],
+    });
+    module.set_root(Some(root));
+    module.annotate(chain[0], AnnotationKind::Intent(format!("{CANARY}-INTENT")));
+
     let (agent, cap, lane) = install(module, &["annotations"], None, true);
     let mut call = Call::new("annotations", Vec::new());
     call.redact = true;
@@ -354,12 +408,25 @@ fn a_self_referential_constraint_terminates() {
         .call(lane, &cap, "annotations", Vec::new())
         .expect("call");
     agent.run();
-    promise.value().expect("annotations");
+    let value = promise.value().expect("annotations");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the taint walk did not terminate: {:?}",
         started.elapsed()
     );
+    let Value::List(entries) = value else {
+        panic!("a list: {value:?}");
+    };
+    for entry in &entries {
+        if let Value::Map(fields) = entry {
+            if let Some(Value::Text(text)) = fields.get("text") {
+                assert!(
+                    !text.contains(CANARY),
+                    "a redacting answer carried the tainted intent: {text}"
+                );
+            }
+        }
+    }
 }
 
 /// A binding can name the module root, and the label resolves back to it, so a
@@ -471,7 +538,7 @@ fn a_redacting_annotation_answer_collapses_the_hidden_set() {
         app,
         AnnotationKind::Constraint {
             source: "three".to_string(),
-            expr: app,
+            expr: secret,
         },
     );
 

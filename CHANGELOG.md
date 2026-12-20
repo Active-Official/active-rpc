@@ -320,7 +320,8 @@ Hardening from the R-09 (transports), R-10 (bulk), R-11 (identity), R-12
   `abort` is the
   mutating method that discards the object's transfer, untaken body and digest
   reply, answering one constant shape so it reveals nothing about another
-  capability's state. `assembly_wall_ms()` (bytes, a per-chunk term and slack) is
+  capability's state. `assembly_wall_ms()` (bytes, a per-chunk term, the
+  node-bound redaction term and slack) is
   the wall each attempt is judged against and `required_wall_ms()` the sizing to
   mint, which never asks for less than the default grant; a deployment that mints
   narrow grants can still finish a small body.

@@ -265,7 +265,7 @@ fn patched_away_secret_copy_stays_hidden_but_empty_is_text() {
     const SECRET: &str = "r06-01-copy-canary-41bd";
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(SECRET.into()));
-    let copy = module.push(Inode::Str(SECRET.into()));
+    let copy = module.push(Inode::Str(format!("copy-{SECRET}")));
     let public = module.push(Inode::Str(String::new()));
     let app = module.push(Inode::Table {
         fields: vec![

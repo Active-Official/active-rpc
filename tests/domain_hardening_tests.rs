@@ -287,9 +287,11 @@ fn provenance_redacts_secret_literals() {
     let secret = module.push(active_infinity::Inode::Secret(
         active_infinity::SecretBytes::new("shared-canary"),
     ));
-    let root = module.root().expect("root");
+    let app = module.root().expect("root");
+    let root = module.push(active_infinity::Inode::Table {
+        fields: vec![("app".to_string(), app), ("token".to_string(), secret)],
+    });
     module.set_root(Some(root));
-    let _ = secret;
     let bytes = active_infinity::encode(&module).expect("encode");
     let mut provider = ModuleProvider::new();
     let object = provider

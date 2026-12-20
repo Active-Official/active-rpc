@@ -104,7 +104,8 @@ fn every_event_name_is_documented_and_projected() {
     let doc = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spec/observability.md"),
     )
-    .expect("observability doc");
+    .expect("observability doc")
+    .replace("\r\n", "\n");
     assert!(doc.contains(SCHEMA));
     assert!(doc.contains(METRICS_SCHEMA));
     // The doc check parses the spec table into whole names (rework 2, F2):
@@ -144,7 +145,9 @@ fn every_event_name_is_documented_and_projected() {
 #[test]
 fn event_enum_and_enumerator_agree() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let kernel = std::fs::read_to_string(root.join("src/kernel.rs")).expect("kernel.rs");
+    let kernel = std::fs::read_to_string(root.join("src/kernel.rs"))
+        .expect("kernel.rs")
+        .replace("\r\n", "\n");
     // Variant identifiers: lines with exactly four spaces of indent inside
     // `pub enum Event`, an uppercase identifier, then `{`, `(` or `,`.
     // Doc comments start with `/` and field lines are indented eight

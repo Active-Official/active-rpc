@@ -1,10 +1,10 @@
 # Fuzzing
 
-Nineteen targets cover framing, authorization, promises, budgets, tools, channels,
+Twenty targets cover framing, authorization, promises, budgets, tools, channels,
 bulk transfer, replay packages, topics, receipts, the WASM sandbox, the module
-provider, the durable record parser, transports, the QUIC handshake, TCP
-framing and identity binding. Every target drives the real
-kernel or adapter and asserts an invariant, not only "did not crash".
+provider, the durable record parser, live config journal records, transports,
+the QUIC handshake, TCP framing and identity binding. Every target drives the
+real kernel or adapter and asserts an invariant, not only "did not crash".
 
 | Target | Surface | Invariant |
 |---|---|---|
@@ -27,6 +27,7 @@ kernel or adapter and asserts an invariant, not only "did not crash".
 | `fuzz_quic_handshake` | QUIC handshake, mutual TLS, identity binding | a mutated trust root or client credential is refused; two peers get distinct verified identities; a mutated payload gets one well-formed frame or a catalogued refusal |
 | `fuzz_tcp_framing` | TCP length-prefix framing over `TcpTransport` | framing is total and a fixed point; a hostile frame is answered or the peer closes, and the listener still serves; an answer for another request is refused |
 | `fuzz_identity_binding` | identity, fingerprint binding, introduction | a claim never verifies; admission is exactly the policy matrix; fingerprints never confuse two peers; an introduction is canonical |
+| `fuzz_live_config_record` | live-config journal record bodies | decode is total and fail-closed; receipt and snapshot hashes are total; a one-record chain verifies only when its hashes and minted-generation fields agree |
 
 The transplant invariant holds across kernels with **different** secrets. Two
 kernels sharing a secret are one authority domain and derive the same ids by
@@ -78,6 +79,8 @@ Seeds are committed under `fuzz/corpus/<target>/`:
   the topic target;
 - a real `ARRL` log with header-only and truncated variants, plus the input that
   found the writer/reader disagreement, for the receipt target;
+- real journal record bodies (applied generations, a no-op, a rejection and a
+  rollback) for the live-config record target;
 - empty, memory-only, trapping and truncated WebAssembly modules;
 - a small shared-memory frame and a length-prefixed gRPC frame;
 - a mode-selecting byte stream for the QUIC handshake target, a

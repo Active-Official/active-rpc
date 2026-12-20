@@ -307,9 +307,10 @@ Measured on the reference host (release, `BulkSender` frames at 256 KiB):
 | 256 MiB | 1 024 | 339.7 ms | 372.5 ms | ~721 kB/ms |
 
 The cost is linear in the body. `BulkPlan::required_wall_ms` assumes 128 MiB/s
-(about 5x under the measured rate) plus a 100 ms floor, so a documented-grant
-transfer finishes on this host with a wide margin and on a host a few times
-slower.
+(about 5x under the measured rate), a per-chunk term, the node-bound redaction
+term (`total / 64 x 4.0 ms`, calibrated for secret-dense images under loaded
+hosts) and 100 ms of slack, so a documented-grant transfer finishes on this
+host with a wide margin and on a host a few times slower.
 
 ### The gate
 

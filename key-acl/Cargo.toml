@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 description = "One OS primitive for Active RPC: the Windows DACL check and owner-only rewrite for a receipt-key or live-config journal file"
 repository = "https://github.com/Active-Official/active-rpc"
 homepage = "https://github.com/Active-Official/active-rpc"
-publish = false
+publish = true
 
 [lib]
 name = "active_rpc_key_acl"

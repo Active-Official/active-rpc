@@ -46,11 +46,11 @@ target, a vector, a gate or a script that the validator parses out of the tree.
 
 ### H0.2 Fuzz, corpus and coverage
 
-- Sixteen structure-aware targets cover the envelope and capability table,
+- Twenty structure-aware targets cover the envelope and capability table,
   capability lifecycle, promise graph, budget matrix, MCP/HTTP/process tools,
   channel capability transfer, transport framing, bulk plans, replay packages,
-  receipt logs, topic policy, WASM tools, the domain provider and the durable
-  record parser (`fuzz/README.md` is the table).
+  receipt logs, topic policy, WASM tools, the domain provider, the durable
+  record parser and live config journal records (`fuzz/README.md` is the table).
 - Corpora are **committed** under `fuzz/corpus/<target>/` (one directory per
   target; `git ls-files fuzz/corpus | wc -l` counts the seeds) and documented in
   `docs/hardening/CORPUS.md`.

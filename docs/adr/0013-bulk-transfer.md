@@ -132,7 +132,8 @@ carries the hash it was built with, so a retransmission does not re-hash it.
   same-root `plan`
   frame does not clear the freeze. Both rules
   are why the sizing to mint is `required_wall_ms()`: the body's own cost with a
-  per-chunk term and slack, never below the default grant. The stored chunks are
+  per-chunk term, the node-bound redaction term and slack, never below the
+  default grant. The stored chunks are
   never destroyed by a refusal: the non-destructiveness rule outranks the
   throttle, and `abort` is the caller's own way to discard what it no longer
   wants.

@@ -462,14 +462,16 @@ impl BulkPlan {
     /// for 2,000 secrets, probe `f1-r2r1002-probe2-native.log`), and a body
     /// has at most one node per 64 bytes (measured one per ~77). Under the
     /// gate's parallel load the same fixture took 3.72 s (1.54 ms/node, the
-    /// nodft leg), so the worst case the model must cover is the under-load
-    /// one. The term is `total / 64 x 2.0 ms`, rounded up: that worst case
-    /// plus ~1.3x margin -- the old 12 us/node model under-priced
+    /// nodft leg); on the ubuntu-26.04 CI runner the funded-estimate finish
+    /// took 5.39 s against the 4.82 s redaction term (run 50607621087,
+    /// 2d2ba3a), and the docker-default leg saw 6.1 s. The term is
+    /// `total / 64 x 4.0 ms`, rounded up: ~1.6x margin over the slowest
+    /// observed loaded pass -- the old 12 us/node model under-priced
     /// secret-dense redaction ~100x, so a caller paying the funded estimate
     /// got `wall` after the full phase instead of the address
-    /// (R2-R10-02 review, F2).
+    /// (R2-R10-02 review, F2; CI recalibration 2026-12-20).
     fn classification_wall_ms_for(total: u64) -> u64 {
-        total.div_ceil(64).saturating_mul(2_000).div_ceil(1_000)
+        total.div_ceil(64).saturating_mul(4_000).div_ceil(1_000)
     }
 
     /// Milliseconds the classification of this body can need.
@@ -1590,7 +1592,7 @@ struct FinishedTransfer {
 ///
 /// The old rule clamped the grant to `MAX_TRANSFER_LIFETIME_MS` (1 h), so a
 /// funded grant for a body whose model exceeds 1 h -- a 1 GiB plan prices at
-/// 33,562,550 ms (~9.3 h) -- was silently cut to 1 h and the classification
+/// 67,116,982 ms (~18.6 h) -- was silently cut to 1 h and the classification
 /// degraded to `wall` after the host had spent up to the model's CPU
 /// (R2-R10-02 rework 2, F1). The 1 h bound is the transfer *slot* lifetime,
 /// enforced at finish entry by `expire_for_finish`; it is not a bound on the
@@ -1604,8 +1606,9 @@ struct FinishedTransfer {
 /// above the model still buys caller-funded slack for a slow host or
 /// model error -- cutting a grant to the model was the first rework-2
 /// shape and the docker-default leg proved it wrong (a 60 s grant cut to
-/// the ~4.9 s model walled the classification-bound test while the pass
-/// took ~5.2 s under load) -- but the slack is bounded to half the model
+/// the model of the day, ~4.9 s, walled the classification-bound test
+/// while the pass took ~5.2 s under load) -- but the slack is bounded to
+/// half the model
 /// (at least 1,000 ms), never the whole grant. A grant below the model is
 /// the deadline too: the caller is under-funded and the reply degrades
 /// to `wall`. An unbounded `u64::MAX` grant buys the same proportional
@@ -2357,7 +2360,7 @@ impl BulkProvider {
                 .max(1);
             // The recompute is a body-sized classification, so it runs under
             // the replay's own grant: the old clamp to the absolute lifetime
-            // cut a funded grant to 1 h while the model prices up to ~9.3 h
+            // cut a funded grant to 1 h while the model prices up to ~18.6 h
             // (R2-R10-02 rework 2, F1), and cutting a grant to the model was
             // itself wrong -- a grant above `needed_ms` is caller-funded
             // slack for a slow host. A grant above the model is now bounded
@@ -3720,17 +3723,17 @@ mod throttle_tests {
 
     /// The finish deadline is the caller's grant, not the 1 h transfer
     /// lifetime (R2-R10-02 rework 2, F1): the 1 GiB plan prices at
-    /// 33,562,550 ms (~9.3 h), which the old clamp cut to 3,600,000 ms. A
+    /// 67,116,982 ms (~18.6 h), which the old clamp cut to 3,600,000 ms. A
     /// grant above the model is bounded to the model's proportional bound,
-    /// not honored in full (CAND-R10-02-R2-F1). No 9 h run: the helper is
+    /// not honored in full (CAND-R10-02-R2-F1). No 18 h run: the helper is
     /// pure.
     #[test]
     fn a_funded_grant_is_not_clamped_to_the_transfer_lifetime() {
         let mut hashes = vec![[0u8; 32]; (1usize << 30) / (256 * 1024)];
         hashes[0] = [1u8; 32];
         let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
-        assert_eq!(large.assembly_wall_ms(), 33_562_550);
-        assert_eq!(large.required_wall_ms(), 33_562_550);
+        assert_eq!(large.assembly_wall_ms(), 67_116_982);
+        assert_eq!(large.required_wall_ms(), 67_116_982);
         // The model itself exceeds the old 1 h clamp.
         assert!(
             large.required_wall_ms() > MAX_TRANSFER_LIFETIME_MS,
@@ -3738,11 +3741,11 @@ mod throttle_tests {
         );
         // A u64::MAX grant buys the plan's proportional bound, not the
         // lifetime (rework 1, F1): the sentinel used to clamp to the model.
-        assert_eq!(finish_deadline_for(&large, u64::MAX), 50_343_825);
+        assert_eq!(finish_deadline_for(&large, u64::MAX), 100_675_473);
         // A grant at the advertised estimate buys the whole model.
         assert_eq!(
             finish_deadline_for(&large, large.required_wall_ms()),
-            33_562_550
+            67_116_982
         );
         // A grant below the model is the deadline: under-funded, degrades.
         assert_eq!(finish_deadline_for(&large, 100), 100);
@@ -3751,7 +3754,7 @@ mod throttle_tests {
         // is caller-funded slack for a slow host or model error, capped at
         // half the model (at least 1,000 ms). The first rework-2 shape cut
         // it to the model, and the docker-default leg proved that wrong (a
-        // 60 s grant cut to the ~4.9 s model walled the
+        // 60 s grant cut to the model of the day, ~4.9 s, walled the
         // classification-bound test while the pass took ~5.2 s under load);
         // the rework-2 correction then honored the whole grant, and that
         // pinned the bug this test used to assert
@@ -3766,9 +3769,9 @@ mod throttle_tests {
             "the small model is under a minute"
         );
         let small_model = small.assembly_wall_ms();
-        assert_eq!(small_model, 8_295);
+        assert_eq!(small_model, 16_487);
         let small_bound = small_model + (small_model / 2).max(1_000);
-        assert_eq!(small_bound, 12_442);
+        assert_eq!(small_bound, 24_730);
         assert_eq!(finish_deadline_for(&small, 60_000), small_bound);
         // The sentinel buys the small plan's bound, not its model
         // (rework 1, F1).
@@ -3790,9 +3793,9 @@ mod throttle_tests {
         hashes[0] = [1u8; 32];
         let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
         let model = large.assembly_wall_ms();
-        assert_eq!(model, 33_562_550);
+        assert_eq!(model, 67_116_982);
         let bound = model + (model / 2).max(1_000);
-        assert_eq!(bound, 50_343_825);
+        assert_eq!(bound, 100_675_473);
         // The filed missing test: a u64::MAX grant and a 10^12 ms grant
         // both stay inside [model, 2 * model].
         for grant in [u64::MAX, 10u64.pow(12)] {
@@ -3809,8 +3812,8 @@ mod throttle_tests {
         assert_eq!(finish_deadline_for(&large, u64::MAX - 1), bound);
         // The proportional shape, exactly: above the bound clamps to it,
         // below it the grant is honored in full.
-        assert_eq!(finish_deadline_for(&large, 60_000_000), bound);
-        assert_eq!(finish_deadline_for(&large, 40_000_000), 40_000_000);
+        assert_eq!(finish_deadline_for(&large, bound + 1), bound);
+        assert_eq!(finish_deadline_for(&large, 60_000_000), 60_000_000);
         assert_eq!(finish_deadline_for(&large, model), model);
     }
 
@@ -3827,9 +3830,9 @@ mod throttle_tests {
         hashes[0] = [1u8; 32];
         let large = BulkPlan::from_hashes(256 * 1024, 1 << 30, hashes).expect("1 GiB plan");
         let model = large.assembly_wall_ms();
-        assert_eq!(model, 33_562_550);
+        assert_eq!(model, 67_116_982);
         let bound = model + (model / 2).max(1_000);
-        assert_eq!(bound, 50_343_825);
+        assert_eq!(bound, 100_675_473);
         let mut previous = 0u64;
         for grant in [
             0,
@@ -4247,7 +4250,7 @@ mod throttle_tests {
         // purpose: the funding boundary is the recompute-once test's job,
         // this test is about the rescan counter, and funding it at the model
         // walled it in the docker-default leg when the pass took 6.1 s
-        // against a 4.8 s model under load.
+        // against the model of the day (4.8 s) under load.
         let mut paid = Call::new("finish", Vec::new()).with_payload(marker.clone());
         paid.now_ms = 1;
         paid.budget.max_wall_ms = 60_000;

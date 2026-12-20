@@ -25,7 +25,7 @@ shape as committed seeds so libFuzzer starts from valid structure.
 
 ## Fuzz targets
 
-Nineteen structure-aware targets. `fuzz/README.md` is the primary table; this one
+Twenty structure-aware targets. `fuzz/README.md` is the primary table; this one
 records the corpus each target starts from. `tests/fuzz_manifest_tests.rs`
 fails if a lane (a workflow, the fuzz README, this file or the runner script)
 omits a target the manifest declares.
@@ -51,6 +51,7 @@ omits a target the manifest declares.
 | `fuzz_quic_handshake` | `fuzz_targets/fuzz_quic_handshake.rs` | mode-selecting byte stream | mutated trust root or client credential refused, two peers distinct and verified, mutated payload one frame or a catalogued refusal |
 | `fuzz_tcp_framing` | `fuzz_targets/fuzz_tcp_framing.rs` | length-prefixed frame | framing total and a fixed point, hostile frame answered or peer closes with the listener still serving, wrong-id answer refused |
 | `fuzz_identity_binding` | `fuzz_targets/fuzz_identity_binding.rs` | 32-byte admit-matrix input | a claim never verifies, admission exactly the policy matrix, fingerprints never confuse two peers, introduction canonical |
+| `fuzz_live_config_record` | `fuzz_targets/fuzz_live_config_record.rs` | applied, no-op, rejected and rollback record bodies | decode is total and fail-closed; receipt and snapshot hashes are total; a one-record chain verifies only when its hashes and minted-generation fields agree |
 
 `common.rs` holds the deterministic `Echo` provider and budget helpers; it is
 not a target. `fuzz/Cargo.toml` declares each binary.

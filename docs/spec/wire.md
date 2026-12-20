@@ -843,7 +843,7 @@ because the kernel meters a call against the narrower of the two
 (`required_lane_wall_ms()` is the same number). The finish deadline is that
 grant bounded proportionally to the model -- `min(grant, model + max(model / 2, 1_000))` --
 never by the 1 h transfer lifetime: a grant at `required_wall_ms()` buys the whole model, even when
-the model prices past 1 h (a 1 GiB plan prices at ~9.3 h), and a grant above
+the model prices past 1 h (a 1 GiB plan prices at ~18.6 h), and a grant above
 the model buys bounded slack for a slow host -- the model plus half the
 model, at least 1,000 ms -- never the whole grant; an unbounded `u64::MAX` grant buys the same proportional bound,
 so the deadline is monotone in the grant and an attenuated child never buys
@@ -852,7 +852,7 @@ transfer slot's lifetime, enforced when a finish starts, not a bound on the
 finish's own wall. That is the recommended sizing;
 `BulkPlan::assembly_wall_ms()` is the estimate the freeze is judged against — the
 body's own cost at the documented rate, a per-chunk term, the node-bound
-redaction term (`total / 64 x 2.0 ms`, the measured worst case for secret-dense images) and 100 ms of slack —
+redaction term (`total / 64 x 4.0 ms`, the measured worst case for secret-dense images with margin for loaded hosts) and 100 ms of slack —
 so a deployment that mints narrow grants can still finish a small body. The lane's cumulative
 `max_bytes` must cover `BulkPlan::required_lane_bytes()`. A provider built with
 `with_max_live_bytes` refuses with `rpc/budget-exceeded` anything that would push

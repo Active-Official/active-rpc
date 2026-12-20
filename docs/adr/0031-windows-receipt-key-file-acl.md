@@ -35,8 +35,10 @@ accounts) can read it — with the `unsafe` confined to a one-function
 helper crate instead of a carve-out in the CLI (same shape as
 `file-identity`, XPL-RPC-08):
 
-- New crate `key-acl/` (package `active-rpc-key-acl`, v0.1.0,
-  `publish = false`), whose whole public API is one safe function,
+- New crate `key-acl/` (package `active-rpc-key-acl`, v0.1.0, published to
+  crates.io like the sibling helpers: `active-rpc` declares it as a versioned
+  dependency, so `cargo package --locked` resolves it from the registry while
+  the local build uses the path), whose whole public API is one safe function,
   `check_key_file_acl(file: &std::fs::File) -> Result<(), String>`,
   returning `Ok(())` when no ACE grants read to any SID but the owner,
   `SYSTEM` (`S-1-5-18`), `Administrators` (`S-1-5-32-544`), or a member

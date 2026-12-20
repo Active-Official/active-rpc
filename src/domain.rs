@@ -1266,12 +1266,36 @@ fn check_wall_budget(started: std::time::Instant, call: &Call) -> Result<()> {
 /// The interop helpers rebuild this per call, which makes a walk over `n` nodes
 /// quadratic; a metadata query gets it once and then walks it.
 fn adjacency(module: &InfinityModule) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
+    adjacency_from(module, module.edges())
+}
+
+/// Structural and annotation-expression adjacency, for walks that must follow
+/// a constraint's expression edge.
+///
+/// `InfinityModule::edges` is the wire graph: it omits the `(expr, subject)`
+/// edge of a `Constraint` annotation, so a cone built over it can hold a
+/// subject whose expression is outside the cone. `edges_including_annotations`
+/// is the combined graph (R2-INF-DEC02-OPT-C); a projection that carries a
+/// subject must carry its rule's expression, and taint spreads from a secret
+/// expression to the subject it guards.
+fn adjacency_including_annotations(
+    module: &InfinityModule,
+) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
+    adjacency_from(module, module.edges_including_annotations())
+}
+
+/// Build dependency and dependent adjacency from one edge list.
+///
+/// Each edge is `(dependency, dependent)`: a child (or a constraint's
+/// expression) comes before the node that holds (or is annotated by) it.
+fn adjacency_from(
+    module: &InfinityModule,
+    edges: Vec<(NodeId, NodeId)>,
+) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {
     let count = module.node_count();
     let mut dependencies = vec![Vec::new(); count];
     let mut dependents = vec![Vec::new(); count];
-    // `edges()` yields (dependency, dependent): a child comes before the node
-    // that holds it.
-    for (dependency, dependent) in module.edges() {
+    for (dependency, dependent) in edges {
         if dependency.index() < count && dependent.index() < count {
             dependencies[dependent.index()].push(dependency);
             dependents[dependency.index()].push(dependent);
@@ -2067,12 +2091,13 @@ fn keep_annotations_outside(module: &mut InfinityModule, tainted: &BTreeSet<Node
 /// Node ids that are secrets or contain one, transitively.
 fn tainted_nodes(module: &InfinityModule) -> BTreeSet<NodeId> {
     let count = module.node_count();
-    let (_, dependents) = adjacency(module);
+    let (_, dependents) = adjacency_including_annotations(module);
     // A monotone worklist: a node is tainted once, and taint only spreads to
-    // its dependents. The earlier Kahn pass counted `children()` but walked
-    // `edges()`, which also carries constraint edges, so a self-referential
-    // constraint never reached zero and re-enqueued forever; a butterfly DAG
-    // re-enqueued exponentially (R-07 round 10, high).
+    // its dependents. Constraint-expression edges are included, so a rule that
+    // reads a secret taints the subject it guards. The earlier Kahn pass
+    // counted `children()` but walked the combined edges, so a
+    // self-referential constraint never reached zero and re-enqueued forever;
+    // a butterfly DAG re-enqueued exponentially (R-07 round 10, high).
     let mut tainted = vec![false; count];
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     for (index, node) in module.nodes().iter().enumerate() {
@@ -2302,14 +2327,15 @@ fn mark_secret_texts(
 fn restrict(module: &InfinityModule, node: NodeId) -> Result<InfinityModule> {
     // A constraint is part of the rule, not decoration: its expression node
     // travels with the annotated node, or a projected module would state a
-    // constraint whose expression is missing. `InfinityModule::edges` lists
-    // each expression as a dependency of its subject, and `adjacency` reads
-    // those edges, so one BFS covers the whole chain. `interop::subgraph` is
+    // constraint whose expression is missing. `InfinityModule::edges` omits
+    // the annotation edge, so the cone is built over
+    // `edges_including_annotations`, which adds `(expr, subject)` per
+    // constraint; one BFS covers the whole chain. `interop::subgraph` is
     // deliberately not used: its adjacency reads only value children, so it
     // dropped every expression and the old code compensated with a fixpoint
     // that rebuilt that adjacency per newly discovered root with no ceiling
     // (round 25, #1).
-    let (dependencies, _) = adjacency(module);
+    let (dependencies, _) = adjacency_including_annotations(module);
     let mut cone: BTreeSet<NodeId> = BTreeSet::new();
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {

@@ -391,7 +391,7 @@ fn the_throttle_freezes_and_a_paid_grant_still_finishes() {
     assert_eq!(error.code(), "rpc/bulk", "{error}");
     // A paid grant is one at the body's wall, read off the plan: a fixed
     // 60 s grant stopped being funded when the redaction model was corrected
-    // (8 MiB needs ~262 s at 2.0 ms/node; R2-R10-02 review, F2).
+    // (8 MiB needs ~524 s at 4.0 ms/node; R2-R10-02 review, F2).
     let wall = transfer.plan().assembly_wall_ms();
     provider
         .invoke(0, &with_wall("finish", transfer.finish_frame(), wall))
