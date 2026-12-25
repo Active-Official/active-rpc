@@ -41,6 +41,25 @@ fn budget_table(budget: &Budget) -> Value {
     ])
 }
 
+fn contains_instant(value: &Value) -> bool {
+    // Exhaustive on purpose: a new container variant must be a compile
+    // error here, never a silent bypass of the X009 refusal.
+    match value {
+        Value::Instant(_) => true,
+        Value::Array(items) => items.iter().any(contains_instant),
+        Value::Table(fields) => fields.values().any(contains_instant),
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::DurationMs(_)
+        | Value::Quantity(..)
+        | Value::Secret(_)
+        | Value::Blob { .. } => false,
+    }
+}
+
 pub(crate) fn render(
     module: &Module,
     value: &Value,
@@ -50,6 +69,13 @@ pub(crate) fn render(
     let redacted = redact_value(metadata.secret_profile, value);
     let collapsed = collapse_tainted(redacted.as_value());
     let stripped = active_core::convert::strip_blob_payloads(&collapsed);
+    // L-P63 (CN-6): machine view refuses X009 if the value contains
+    // Instant at any depth, BEFORE marshalling/ceiling measure (so an
+    // over-ceiling machine value with Instant refuses X009, never X008;
+    // an over-ceiling value with no Instant still refuses X008).
+    if contains_instant(&stripped) {
+        return Err(ViewError::X009);
+    }
 
     let mut meta_entries = vec![("budget".to_string(), budget_table(&metadata.budget))];
     if let Some(capability) = metadata.capability {

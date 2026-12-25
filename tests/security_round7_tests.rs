@@ -178,3 +178,146 @@ fn the_depth_walk_agrees_with_the_conversion() {
         "a synthetic map at the cap cannot encode its entries"
     );
 }
+
+/// L-P63: an Instant crosses the RPC value layer as the agent wire wrapper
+/// (`{"$active.instant": {"epoch_s": <epoch>}}`); Active Infinity has no
+/// Instant value, so the wrapper is the only representation a caller sees.
+#[test]
+fn an_instant_crosses_as_the_agent_wire_wrapper() {
+    let converted = from_active_value(&ActiveValue::Instant(1_796_688_000));
+    let Value::Map(map) = converted else {
+        panic!("instant converts to a map");
+    };
+    assert_eq!(map.len(), 1);
+    let Value::Map(inner) = map.get("$active.instant").expect("wrapper key") else {
+        panic!("inner wrapper is a map");
+    };
+    assert_eq!(inner.get("epoch_s"), Some(&Value::Int(1_796_688_000)));
+
+    // Nested inside arrays and tables keeps the same wrapper.
+    let nested = from_active_value(&ActiveValue::Array(vec![ActiveValue::Table(
+        indexmap::IndexMap::from([("t".to_string(), ActiveValue::Instant(0))]),
+    )]));
+    let Value::List(items) = nested else {
+        panic!("array converts to a list");
+    };
+    let Value::Map(row) = &items[0] else {
+        panic!("table converts to a map");
+    };
+    let Value::Map(wrapper) = row.get("t").expect("t") else {
+        panic!("nested wrapper is a map");
+    };
+    let Value::Map(inner) = wrapper.get("$active.instant").expect("wrapper key") else {
+        panic!("nested inner wrapper is a map");
+    };
+    assert_eq!(inner.get("epoch_s"), Some(&Value::Int(0)));
+
+    // The depth walk accounts for the wrapper's two levels: at `limit - 1`
+    // arrays the inner map's child would sit one past the wire ceiling, while
+    // `limit - 2` arrays still convert and encode.
+    let limit = active_rpc::wire::MAX_VALUE_DEPTH;
+    let mut deep = ActiveValue::Instant(0);
+    for _ in 0..limit {
+        deep = ActiveValue::Array(vec![deep]);
+    }
+    assert!(active_value_too_deep(&deep, limit));
+    let mut edge = ActiveValue::Instant(0);
+    for _ in 0..limit - 1 {
+        edge = ActiveValue::Array(vec![edge]);
+    }
+    assert!(
+        active_value_too_deep(&edge, limit),
+        "a two-level wrapper at limit - 1 cannot encode its inner map"
+    );
+    fn leaf_of(mut value: &Value) -> &Value {
+        while let Value::List(items) = value {
+            value = items.first().expect("list non-empty");
+        }
+        value
+    }
+    // Direct conversion truncates the synthetic wrapper past the ceiling
+    // instead of emitting frames the wire reader rejects.
+    let truncated = from_active_value(&edge);
+    assert!(
+        matches!(leaf_of(&truncated), Value::Null),
+        "the limit - 1 Instant leaf is truncated to Null, got {:?}",
+        leaf_of(&truncated)
+    );
+    let envelope = active_rpc::wire::Envelope::request(
+        1,
+        "value",
+        vec![active_rpc::value::Arg::Value(truncated)],
+    );
+    envelope
+        .encode()
+        .expect("a truncated synthetic wrapper encodes");
+    let mut legal = ActiveValue::Instant(0);
+    for _ in 0..limit - 2 {
+        legal = ActiveValue::Array(vec![legal]);
+    }
+    assert!(
+        !active_value_too_deep(&legal, limit),
+        "a two-level wrapper at limit - 2 is wire-legal"
+    );
+    let converted = from_active_value(&legal);
+    match leaf_of(&converted) {
+        Value::Map(outer) => {
+            assert_eq!(outer.len(), 1);
+            let Some(Value::Map(inner)) = outer.get("$active.instant") else {
+                panic!("the limit - 2 leaf keeps the wrapper map: {outer:?}");
+            };
+            assert_eq!(inner.get("epoch_s"), Some(&Value::Int(0)));
+        }
+        other => panic!("the limit - 2 leaf must stay the wrapper, got {other:?}"),
+    }
+    let envelope = active_rpc::wire::Envelope::request(
+        1,
+        "value",
+        vec![active_rpc::value::Arg::Value(converted)],
+    );
+    envelope
+        .encode()
+        .expect("a limit - 2 instant wrapper encodes");
+
+    // The untainted Blob wrapper is two levels too: same boundary.
+    let blob = ActiveValue::Blob {
+        hash: [1u8; 32],
+        size: 3,
+        tainted: false,
+        media_type: "text/plain".to_string(),
+        payload: None,
+    };
+    let mut blob_edge = blob.clone();
+    for _ in 0..limit - 1 {
+        blob_edge = ActiveValue::Array(vec![blob_edge]);
+    }
+    assert!(
+        active_value_too_deep(&blob_edge, limit),
+        "a two-level blob wrapper at limit - 1 is refused"
+    );
+    assert!(
+        matches!(leaf_of(&from_active_value(&blob_edge)), Value::Null),
+        "the limit - 1 blob leaf is truncated to Null"
+    );
+    let mut blob_legal = blob;
+    for _ in 0..limit - 2 {
+        blob_legal = ActiveValue::Array(vec![blob_legal]);
+    }
+    assert!(
+        !active_value_too_deep(&blob_legal, limit),
+        "a two-level blob wrapper at limit - 2 is wire-legal"
+    );
+    let blob_converted = from_active_value(&blob_legal);
+    match leaf_of(&blob_converted) {
+        Value::Map(outer) => {
+            assert!(outer.contains_key("$active.blob"), "{outer:?}");
+        }
+        other => panic!("the limit - 2 blob leaf keeps its wrapper, got {other:?}"),
+    }
+    let envelope = active_rpc::wire::Envelope::request(
+        1,
+        "value",
+        vec![active_rpc::value::Arg::Value(blob_converted)],
+    );
+    envelope.encode().expect("a limit - 2 blob wrapper encodes");
+}

@@ -80,7 +80,8 @@ pub fn from_canonical_bytes(bytes: &[u8]) -> Result<DocumentEnvelope, Error> {
 /// Convert a result envelope to the one RPC `Value` a response carries.
 ///
 /// Uses the existing Active→RPC conversion: secrets collapse to the marker,
-/// blobs keep their identity, durations and quantities keep their map shape.
+/// blobs keep their identity, durations and quantities keep their map shape,
+/// and Instants cross as the `$active.instant` wrapper map.
 pub fn to_response_value(envelope: &DocumentEnvelope) -> Result<Value, Error> {
     Ok(crate::security::from_active_value(&envelope.to_value()))
 }
@@ -139,6 +140,13 @@ fn push_value(
         CoreValue::Float(number) => Inode::Float(*number),
         CoreValue::String(text) => Inode::Str(text.clone()),
         CoreValue::DurationMs(ms) => Inode::DurationMs(*ms),
+        // L-P63: Active Infinity has no Instant value; the canonical
+        // machine image refuses rather than lossy-encoding the epoch.
+        CoreValue::Instant(_) => {
+            return Err(Error::Payload(
+                "Active Infinity has no Instant value".into(),
+            ));
+        }
         CoreValue::Quantity(amount, unit) => {
             let number = module
                 .try_push(Inode::Float(*amount))
@@ -838,6 +846,46 @@ mod tests {
         let decoded = from_response_value(&rpc).expect("from rpc");
         assert_eq!(decoded, original);
         assert!(!decoded.tainted);
+    }
+
+    /// L-P63: Active Infinity has no Instant value; the canonical image
+    /// refuses rather than lossy-encoding the epoch, at any depth.
+    #[test]
+    fn instant_values_are_refused_by_the_infinity_image() {
+        let refused = Err(Error::Payload(
+            "Active Infinity has no Instant value".into(),
+        ));
+        assert_eq!(
+            value_to_canonical_bytes(&CoreValue::Instant(1_796_688_000)),
+            refused
+        );
+        let nested = CoreValue::Table(indexmap::IndexMap::from([(
+            "arr".to_string(),
+            CoreValue::Array(vec![CoreValue::Instant(0)]),
+        )]));
+        assert_eq!(value_to_canonical_bytes(&nested), refused);
+    }
+
+    /// L-P63: the RPC document adapter has no clock member; a clock.now read
+    /// is E056-requires, carried as a failed envelope (never a clock supplied
+    /// through the envelope, budget, capability or effect).
+    #[test]
+    fn clock_now_over_the_document_adapter_is_e056() {
+        let request = request_envelope("a = clock.now\n");
+        let mut provider = crate::domain::ModuleProvider::new();
+        let result = receive_document(&request, &mut provider, &crate::budget::Budget::default())
+            .expect("receive");
+        let receipt = result.receipt.as_ref().expect("receipt");
+        assert_eq!(receipt.outcome, ReceiptOutcome::Failed);
+        assert_eq!(receipt.failure_class, Some(FailureClass::Validation));
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E056"),
+            "{:?}",
+            result.diagnostics
+        );
+        assert!(matches!(result.payload, CoreValue::Null));
+        assert!(result.result.is_none());
+        assert!(receipt.gas.is_none());
     }
 
     #[test]

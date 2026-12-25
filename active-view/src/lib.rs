@@ -71,6 +71,10 @@ pub enum ViewError {
         len: u64,
         ceiling: u64,
     },
+    /// L-P63 (CN-6): the machine view cannot represent an Instant at any
+    /// depth (Active Infinity has no Instant value); refused before any
+    /// byte is emitted, never lossy-encoded. Unit variant, no fields.
+    X009,
     Format(FormatError),
     Extract(ExtractError),
     Machine(active_rpc::Error),
@@ -81,6 +85,7 @@ impl ViewError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             ViewError::X008 { .. } => Some("X008"),
+            ViewError::X009 => Some("X009"),
             _ => None,
         }
     }
@@ -103,6 +108,10 @@ impl std::fmt::Display for ViewError {
             } => write!(
                 f,
                 "X008: marshalled {surface} output exceeds the {surface} byte ceiling (limit {ceiling} bytes)"
+            ),
+            ViewError::X009 => write!(
+                f,
+                "X009: machine view cannot represent Instant (Active Infinity has no Instant value)"
             ),
             ViewError::Format(error) => write!(f, "{error}"),
             ViewError::Extract(error) => write!(f, "{error}"),
@@ -221,8 +230,9 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 const SCHEMA_FORM_MAGIC: &[u8] = b"active-live-schema\0";
 
 /// Read the emitted schema-form version from the bytes, never a hardcode
-/// (the encoder raises it to 3 for contracts or per-table checks and to 4
-/// for a Match in the encoded schema closure).
+/// (the encoder raises it to 3 for contracts or per-table checks, to 4
+/// for a Match, and to 5 for a Clock/Instant in the encoded schema
+/// closure; L-P63).
 fn schema_form_version(bytes: &[u8]) -> Result<u32, ViewError> {
     if bytes.len() < 23 || &bytes[..19] != SCHEMA_FORM_MAGIC {
         return Err(ViewError::Extract("schema form header is invalid"));

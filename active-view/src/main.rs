@@ -728,7 +728,9 @@ fn run_inner(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) ->
             Err(error) => {
                 return match error {
                     ViewError::Usage(reason) => emit_usage(stderr, &reason),
-                    ViewError::X008 { .. } => emit_terminal(stderr, &error.to_string()),
+                    ViewError::X008 { .. } | ViewError::X009 => {
+                        emit_terminal(stderr, &error.to_string())
+                    }
                     _ => emit_terminal(stderr, &format!("[Error] {error}")),
                 }
             }
@@ -795,7 +797,9 @@ fn run_inner(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) ->
         Err(error) => {
             return match error {
                 ViewError::Usage(reason) => emit_usage(stderr, &reason),
-                ViewError::X008 { .. } => emit_terminal(stderr, &error.to_string()),
+                ViewError::X008 { .. } | ViewError::X009 => {
+                    emit_terminal(stderr, &error.to_string())
+                }
                 _ => emit_terminal(stderr, &format!("[Error] {error}")),
             }
         }
@@ -878,6 +882,47 @@ mod tests {
             stderr,
             "error: --max-nodes is not allowed for the human view\n"
         );
+    }
+
+    #[test]
+    fn view_clock_now_human_unchanged_and_agent_machine_e056() {
+        // L-P63: the human view does not evaluate and renders clock.now
+        // source unchanged; agent and machine views evaluate, and with no
+        // clock channel a clock.now read is E056-requires.
+        let input = temp_input("clock-now", "a = clock.now\n")
+            .to_string_lossy()
+            .to_string();
+        let (code, stdout, stderr) = run(&["human", &input]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout, "a = clock.now\n", "human view keeps source bytes");
+        assert!(stderr.is_empty(), "{stderr}");
+        eprintln!("clock_gate_precedence_matrix#active-view-human-clock-now ok");
+        for view in ["agent", "machine"] {
+            let (code, stdout, stderr) = run(&[view, &input]);
+            assert_eq!(code, 1, "{view}: {stderr}");
+            assert!(stdout.is_empty(), "{view}: {stdout}");
+            assert!(
+                stderr.contains("E056") && stderr.contains("clock.now requires a declared instant"),
+                "{view}: {stderr}"
+            );
+        }
+        eprintln!("clock_gate_precedence_matrix#active-view-agent-machine-e056 ok");
+        // clock.<other> keeps its parse E056 unknown-member diagnostic in
+        // every view, the human view included.
+        let bad_member = temp_input("clock-foo", "a = clock.foo\n")
+            .to_string_lossy()
+            .to_string();
+        for view in ["human", "agent", "machine"] {
+            let (code, stdout, stderr) = run(&[view, &bad_member]);
+            assert_eq!(code, 1, "{view}: {stderr}");
+            assert!(stdout.is_empty(), "{view}: {stdout}");
+            assert!(
+                stderr.contains("E056")
+                    && stderr.contains("unknown clock member 'foo' (only 'now' is admitted)"),
+                "{view}: {stderr}"
+            );
+        }
+        eprintln!("clock_gate_precedence_matrix#active-view-clock-unknown-member ok");
     }
 
     #[test]

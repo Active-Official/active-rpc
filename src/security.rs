@@ -53,11 +53,21 @@ pub fn active_value_too_deep(value: &active_core::Value, limit: usize) -> bool {
                         .map(|(_, item)| (item, depth.saturating_add(1))),
                 );
             }
-            // These two convert into a synthetic map at the Active node's own
+            // These convert into a synthetic map at the Active node's own
             // depth, and the map's entries are one level below it (round 17,
-            // F5): a duration at the cap would need a child past the wire's.
+            // F5): a duration or quantity at the cap would need a child past
+            // the wire's.
             ActiveValue::DurationMs(_) | ActiveValue::Quantity(..)
                 if depth.saturating_add(1) > limit =>
+            {
+                return true;
+            }
+            // L-P63: an Instant is a two-level synthetic wrapper
+            // (`$active.instant` -> `epoch_s`), and an untainted blob is
+            // likewise `$active.blob` -> its fields, so both need two levels
+            // below the node's own depth.
+            ActiveValue::Instant(_) | ActiveValue::Blob { tainted: false, .. }
+                if depth.saturating_add(2) > limit =>
             {
                 return true;
             }
@@ -117,7 +127,22 @@ pub fn from_active_value(value: &active_core::Value) -> Value {
                     work.push(Frame::Value(item, depth + 1));
                 }
             }
-            Frame::Value(scalar, _) => out.push(scalar_value(scalar)),
+            Frame::Value(scalar, depth) => {
+                // A synthetic wrapper needs one level (duration, quantity) or
+                // two (Instant, untainted blob); past the ceiling the shape is
+                // truncated like a container rather than emitting frames the
+                // wire reader rejects.
+                let wrapper_depth = match scalar {
+                    ActiveValue::DurationMs(_) | ActiveValue::Quantity(..) => 1,
+                    ActiveValue::Instant(_) | ActiveValue::Blob { tainted: false, .. } => 2,
+                    _ => 0,
+                };
+                if depth.saturating_add(wrapper_depth) > LIMIT {
+                    out.push(Value::Null);
+                } else {
+                    out.push(scalar_value(scalar));
+                }
+            }
             Frame::Array(count) => {
                 let items = out.split_off(out.len() - count);
                 out.push(Value::List(items));
@@ -143,6 +168,20 @@ fn scalar_value(value: &active_core::Value) -> Value {
         ActiveValue::Int(number) => Value::Int(*number),
         ActiveValue::Float(number) => Value::Float(*number),
         ActiveValue::String(text) => Value::Text(text.clone()),
+        // L-P63: an Instant crosses the RPC value layer as the agent
+        // wire wrapper (there is no Infinity Instant value).
+        ActiveValue::Instant(epoch) => Value::Map(
+            [(
+                "$active.instant".to_string(),
+                Value::Map(
+                    [("epoch_s".to_string(), Value::Int(*epoch))]
+                        .into_iter()
+                        .collect(),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        ),
         ActiveValue::DurationMs(ms) => Value::Map(
             // A duration past `i64::MAX` saturates: a cast wraps negative and a
             // consumer that reads `ms` as a deadline misbehaves.

@@ -761,6 +761,167 @@ fn schema_block_version_tracks_the_contract_feature() {
             .any(|node| matches!(node, active_core::Node::Match { .. })),
         "the v2 control carries no Match"
     );
+
+    // An Instant in the schema closure (L-P63) raises the form to v5. The
+    // RPC view reads the emitted version, the agent view carries the
+    // $active.instant wrapper, and the block still decodes with Instant
+    // and Array<Instant> in their slots.
+    let clocked = "schema = { t = Instant, u = Array<Instant> }\nt = clock.now\nu = [clock.now]\n";
+    let module = parse(clocked, "schema-v5").expect("parse");
+    let mut engine = Engine::hermetic();
+    engine.resilient = false;
+    engine.budget = Budget::strict();
+    engine.clock = Some(1_796_688_000);
+    let (value, diagnostics, seeds) = engine.evaluate_with_seeds(&module).expect("evaluate");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let profile = SecretProfile::for_engine(&module, &engine, &seeds);
+    let mut metadata = strict_metadata(&profile);
+    metadata.budget = Budget::strict();
+    metadata.schema_version = active_core::envelope::document_schema_version(&module);
+    let agent =
+        render_view(&module, Some(&value), &metadata, View::Agent, &options).expect("agent");
+    let json: serde_json::Value = serde_json::from_slice(&agent.bytes).expect("json");
+    assert_eq!(json["metadata"]["schema"]["version"], 5, "{json}");
+    assert_eq!(
+        json["value"]["t"]["$active.instant"]["epoch_s"], 1_796_688_000,
+        "{json}"
+    );
+    assert_eq!(
+        json["value"]["u"][0]["$active.instant"]["epoch_s"], 1_796_688_000,
+        "{json}"
+    );
+    let form = base64_decode_test(
+        json["metadata"]["schema"]["bytes_b64"]
+            .as_str()
+            .expect("schema bytes"),
+    );
+    assert_eq!(
+        u32::from_le_bytes([form[19], form[20], form[21], form[22]]),
+        5,
+        "the v5 form version"
+    );
+    let decoded = active_core::convert::schema_extract::module_from_schema_form(&form)
+        .expect("the v5 block decodes");
+    let root = decoded.schema.expect("root");
+    let fields = match decoded.get(root) {
+        Some(active_core::Node::SchemaTable { fields, .. }) => fields,
+        _ => panic!("root table"),
+    };
+    let t = fields.get("t").expect("t field");
+    assert!(
+        matches!(
+            decoded.get(*t),
+            Some(active_core::Node::SchemaField { field })
+                if matches!(field.typ, active_core::types::ActiveType::Instant)
+        ),
+        "t decodes as an Instant schema field"
+    );
+    let u = fields.get("u").expect("u field");
+    let element = match decoded.get(*u) {
+        Some(active_core::Node::SchemaArray { element }) => *element,
+        other => panic!("u must decode as a schema array: {other:?}"),
+    };
+    assert!(
+        matches!(
+            decoded.get(element),
+            Some(active_core::Node::SchemaField { field })
+                if matches!(field.typ, active_core::types::ActiveType::Instant)
+        ),
+        "u decodes as Array<Instant>"
+    );
+
+    // The machine view of the v5 schema (no Instant value) renders and its
+    // metadata carries schema.version 5.
+    let plain_value = Value::Table(Default::default());
+    let machine = render_view(
+        &module,
+        Some(&plain_value),
+        &metadata,
+        View::Machine,
+        &options,
+    )
+    .expect("machine v5 schema");
+    let decoded_machine =
+        active_rpc::document::value_from_canonical_bytes(&machine.bytes).expect("machine decode");
+    let Value::Table(root) = decoded_machine else {
+        panic!("machine root");
+    };
+    let Some(Value::Table(meta)) = root.get("metadata") else {
+        panic!("machine metadata");
+    };
+    let Some(Value::Table(schema)) = meta.get("schema") else {
+        panic!("machine schema");
+    };
+    assert!(
+        matches!(schema.get("version"), Some(Value::Int(5))),
+        "{schema:?}"
+    );
+}
+
+#[test]
+fn view_x009_material_path_redaction() {
+    // L-P63: a material path holding an Instant redacts to the marker in
+    // every view; a benign path keeps the wrapper in the agent view and is
+    // refused X009 in the machine view. The machine refusal runs after
+    // redaction, so a material-only Instant is marker-only, not X009.
+    let module = parse("port = 8080\n", "x009-material").expect("parse");
+    let mut profile = SecretProfile::default();
+    profile.absorb_material_paths(["mat".to_string()]);
+    let metadata = strict_metadata(&profile);
+    let options = ViewOptions {
+        style: Style::Preserve,
+        max_view_bytes: 16 * 1024 * 1024,
+    };
+    let mixed = Value::Table(
+        [
+            ("mat".to_string(), Value::Instant(1)),
+            ("benign".to_string(), Value::Instant(2)),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let agent = render_view(&module, Some(&mixed), &metadata, View::Agent, &options)
+        .expect("agent renders");
+    let json: serde_json::Value = serde_json::from_slice(&agent.bytes).expect("agent json");
+    assert_eq!(json["value"]["mat"], "***SECRET***", "{json}");
+    assert_eq!(
+        json["value"]["benign"]["$active.instant"]["epoch_s"], 2,
+        "{json}"
+    );
+    let err = render_view(&module, Some(&mixed), &metadata, View::Machine, &options)
+        .expect_err("the benign Instant refuses X009");
+    assert_eq!(err.code(), Some("X009"));
+
+    let material_only = Value::Table(
+        [("mat".to_string(), Value::Instant(1))]
+            .into_iter()
+            .collect(),
+    );
+    let machine = render_view(
+        &module,
+        Some(&material_only),
+        &metadata,
+        View::Machine,
+        &options,
+    )
+    .expect("a material-only Instant redacts before the machine check");
+    assert!(machine.content_hash.is_some());
+    // The machine image carries the marker, never the Instant or its epoch.
+    let decoded_machine =
+        active_rpc::document::value_from_canonical_bytes(&machine.bytes).expect("machine decode");
+    let Value::Table(root) = decoded_machine else {
+        panic!("machine root");
+    };
+    let Some(Value::Table(value_table)) = root.get("value") else {
+        panic!("machine value");
+    };
+    assert_eq!(value_table.len(), 1);
+    assert!(
+        matches!(value_table.get("mat"), Some(Value::Secret(_))),
+        "the material Instant is the secret marker: {value_table:?}"
+    );
+    assert!(!format!("{value_table:?}").contains("$active.instant"));
+    eprintln!("clock_gate_precedence_matrix#active-view-x009-material-redaction ok");
 }
 
 #[test]
@@ -926,4 +1087,136 @@ fn view_error_code_exit_table() {
     );
     assert_eq!(ViewError::Usage("x".into()).code(), None);
     assert_eq!(ViewError::Usage("x".into()).exit_code(), 2);
+}
+
+#[test]
+fn view_x009_machine_instant_refusal_and_agent_wrapper() {
+    // L-P63 (CN-6): the machine view refuses X009 when the value contains
+    // Instant at any depth, before any byte is emitted; the agent view
+    // renders the $active.instant wrapper; X009 is judged before the
+    // ceiling measure (over-ceiling + Instant is X009, over-ceiling with
+    // no Instant stays X008).
+    let module = parse("port = 8080\n", "x009").expect("parse");
+    let profile = SecretProfile::default();
+    let metadata = strict_metadata(&profile);
+    let options = ViewOptions {
+        style: Style::Preserve,
+        max_view_bytes: 16 * 1024 * 1024,
+    };
+    let root_instant = Value::Table(
+        [("t".to_string(), Value::Instant(1796688000))]
+            .into_iter()
+            .collect(),
+    );
+    let err = render_view(
+        &module,
+        Some(&root_instant),
+        &metadata,
+        View::Machine,
+        &options,
+    )
+    .expect_err("machine must refuse X009");
+    assert_eq!(err.code(), Some("X009"));
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(
+        err.to_string(),
+        "X009: machine view cannot represent Instant (Active Infinity has no Instant value)"
+    );
+    assert!(matches!(err, ViewError::X009));
+    eprintln!("clock_gate_precedence_matrix#active-view-x009-root ok");
+    let nested = Value::Table(
+        [(
+            "arr".to_string(),
+            Value::Array(vec![Value::Table(
+                [("t".to_string(), Value::Instant(0))].into_iter().collect(),
+            )]),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let err = render_view(&module, Some(&nested), &metadata, View::Machine, &options)
+        .expect_err("machine must refuse nested X009");
+    assert_eq!(err.code(), Some("X009"));
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(
+        err.to_string(),
+        "X009: machine view cannot represent Instant (Active Infinity has no Instant value)"
+    );
+    eprintln!("clock_gate_precedence_matrix#active-view-x009-nested ok");
+    // A value whose root is the Instant itself (not a table holding one)
+    // refuses the same way and renders the wrapper at the agent root.
+    let root_value = Value::Instant(1796688000);
+    let err = render_view(
+        &module,
+        Some(&root_value),
+        &metadata,
+        View::Machine,
+        &options,
+    )
+    .expect_err("machine must refuse a root Instant");
+    assert_eq!(err.code(), Some("X009"));
+    assert_eq!(err.exit_code(), 1);
+    assert!(matches!(err, ViewError::X009));
+    assert_eq!(
+        err.to_string(),
+        "X009: machine view cannot represent Instant (Active Infinity has no Instant value)"
+    );
+    let agent_root = render_view(&module, Some(&root_value), &metadata, View::Agent, &options)
+        .expect("agent root wrapper");
+    let json: serde_json::Value = serde_json::from_slice(&agent_root.bytes).expect("agent json");
+    assert_eq!(
+        json["value"]["$active.instant"]["epoch_s"], 1796688000,
+        "{json}"
+    );
+    eprintln!("clock_gate_precedence_matrix#active-view-x009-root-direct ok");
+    // The agent view carries the wrapper for the same value.
+    let bytes = render_view(
+        &module,
+        Some(&root_instant),
+        &metadata,
+        View::Agent,
+        &options,
+    )
+    .expect("agent view renders");
+    let json: serde_json::Value = serde_json::from_slice(&bytes.bytes).expect("agent JSON");
+    assert_eq!(json["value"]["t"]["$active.instant"]["epoch_s"], 1796688000);
+    eprintln!("clock_gate_precedence_matrix#active-view-agent-wrapper ok");
+    // Over-ceiling machine value with no Instant refuses X008; the same
+    // over-ceiling value with Instant refuses X009.
+    let tiny = ViewOptions {
+        style: Style::Preserve,
+        max_view_bytes: 1,
+    };
+    let plain = Value::Table(
+        [("port".to_string(), Value::Int(8080))]
+            .into_iter()
+            .collect(),
+    );
+    let err = render_view(&module, Some(&plain), &metadata, View::Machine, &tiny)
+        .expect_err("over-ceiling no-Instant is X008");
+    assert_eq!(err.code(), Some("X008"));
+    match &err {
+        ViewError::X008 {
+            surface, ceiling, ..
+        } => {
+            assert_eq!(*surface, "machine");
+            assert_eq!(*ceiling, 1);
+        }
+        other => panic!("expected X008, got {other}"),
+    }
+    assert_eq!(
+        err.to_string(),
+        "X008: marshalled machine output exceeds the machine byte ceiling (limit 1 bytes)"
+    );
+    eprintln!("clock_gate_precedence_matrix#active-view-x008-ceiling ok");
+    let err = render_view(
+        &module,
+        Some(&root_instant),
+        &metadata,
+        View::Machine,
+        &tiny,
+    )
+    .expect_err("over-ceiling with Instant is X009");
+    assert_eq!(err.code(), Some("X009"));
+    eprintln!("clock_gate_precedence_matrix#active-view-x009-over-ceiling ok");
 }
