@@ -1465,7 +1465,7 @@ fn deliver_pending_drops(cell: &KernelCell, parked: &ParkedCell) {
                         parked.providers.push((provider_id, provider));
                     }
                     parked.markers.push(provider_id);
-                    parked.entries.extend(pending.drain(..));
+                    parked.entries.append(&mut pending);
                 }
                 return;
             }
